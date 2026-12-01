@@ -5,6 +5,7 @@ import { once } from "node:events";
 import { createServer } from "node:https";
 import { readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
+import { waitForBrowser } from "./browser_startup.mjs";
 
 const [chrome, home, profile, mode, fixture] = process.argv.slice(2);
 const origin = "https://localhost:18445";
@@ -17,7 +18,7 @@ const check = (condition, label) => {
 };
 assert.ok(chrome && home && profile && fixture && ["untrusted", "trusted"].includes(mode));
 const browser = spawn(chrome, [
-  "--headless=new", "--no-sandbox", "--disable-dev-shm-usage",
+  "--headless=new", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
   "--disable-background-networking", "--no-first-run", "--no-default-browser-check",
   "--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost",
   "--remote-debugging-pipe", "--user-data-dir=" + profile,
@@ -32,8 +33,9 @@ const rejectAll = () => {
 browser.on("error", rejectAll);
 browser.on("exit", rejectAll);
 browser.stdio[3].on("error", rejectAll);
+browser.stdio[4].setEncoding("utf8");
 browser.stdio[4].on("data", chunk => {
-  buffer += chunk.toString("utf8");
+  buffer += chunk;
   let end;
   while ((end = buffer.indexOf("\0")) !== -1) {
     const message = JSON.parse(buffer.slice(0, end));
@@ -45,13 +47,13 @@ browser.stdio[4].on("data", chunk => {
     else p.resolve(message.result);
   }
 });
-function send(method, params = {}, sessionId) {
+function send(method, params = {}, sessionId, timeoutMs = 12000) {
   return new Promise((resolve, reject) => {
     const id = ++next;
     const timer = setTimeout(() => {
       pending.delete(id);
       reject(new Error("CDP timeout: " + method));
-    }, 12000);
+    }, timeoutMs);
     pending.set(id, { method,
       resolve: v => { clearTimeout(timer); resolve(v); },
       reject: e => { clearTimeout(timer); reject(e); } });
@@ -60,7 +62,8 @@ function send(method, params = {}, sessionId) {
 }
 let server;
 try {
-  const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+  const targetId = await waitForBrowser(send);
+  console.log("Browser startup passed: DevTools responsive and initial page ready");
   const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
   const page = (method, params) => send(method, params, sessionId);
   await page("Page.enable");
