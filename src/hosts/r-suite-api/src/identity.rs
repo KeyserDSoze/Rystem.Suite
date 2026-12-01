@@ -221,6 +221,18 @@ struct LoginRequest {
     password: String,
 }
 
+fn parse_login(body: Result<Json<LoginRequest>, JsonRejection>) -> Result<LoginRequest, StatusCode> {
+    let Json(request) = body.map_err(|rejection| match rejection.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => StatusCode::PAYLOAD_TOO_LARGE,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        _ => StatusCode::BAD_REQUEST,
+    })?;
+    if request.handle.len() > 64 || request.password.len() > 1024 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(request)
+}
+
 async fn login(
     State(state): State<HttpState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -230,19 +242,10 @@ async fn login(
     if headers.contains_key(header::AUTHORIZATION) {
         return error(StatusCode::BAD_REQUEST);
     }
-    let Json(LoginRequest { handle, password }) = match body {
-        Ok(body) => body,
-        Err(rejection) => {
-            return error(match rejection.status() {
-                StatusCode::PAYLOAD_TOO_LARGE => StatusCode::PAYLOAD_TOO_LARGE,
-                StatusCode::UNSUPPORTED_MEDIA_TYPE => StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                _ => StatusCode::BAD_REQUEST,
-            })
-        }
+    let LoginRequest { handle, password } = match parse_login(body) {
+        Ok(request) => request,
+        Err(status) => return error(status),
     };
-    if handle.len() > 64 || password.len() > 1024 {
-        return error(StatusCode::BAD_REQUEST);
-    }
     match state
         .identity
         .guarded

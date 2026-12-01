@@ -221,3 +221,16 @@ timeout 15 tail --pid="$api_pid" -f /dev/null
 wait "$api_pid"
 unset api_pid
 echo "Native identity executable, real TCP session and graceful shutdown verified."
+
+# Browser router contract on a fresh isolated Valkey; no plaintext browser
+# listener is ever started. Actual TLS/browser ingress follows #90.
+docker rm -f "$valkey_cid" >/dev/null 2>&1 || true
+valkey_cid="$(docker run -d -p 127.0.0.1::6379 valkey/valkey:8.1.12-alpine valkey-server --requirepass web-http-fixture-only --maxmemory 128mb --maxmemory-policy noeviction --appendonly yes --appendfsync always)"
+for i in {1..30}; do
+  if docker exec -e REDISCLI_AUTH=web-http-fixture-only "$valkey_cid" valkey-cli PING | grep -qx PONG; then break; fi
+  sleep 1
+done
+docker exec -e REDISCLI_AUTH=web-http-fixture-only "$valkey_cid" valkey-cli PING | grep -qx PONG
+valkey_port="$(docker port "$valkey_cid" 6379/tcp | sed 's/.*://')"
+export R_SUITE_TEST_VALKEY_URL="redis://:web-http-fixture-only@127.0.0.1:$valkey_port/0"
+cargo test --locked -p r-suite-api --test web_identity_contract browser_cookie_and_csrf_contract -- --ignored --exact
