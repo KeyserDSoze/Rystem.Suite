@@ -92,13 +92,13 @@ impl RateLimiter {
         }
         let client = redis::Client::open(url).map_err(|_| LimitError::InvalidConfiguration)?;
         let info = client.get_connection_info();
-        if info.redis.db != 0
-            || info.redis.password.as_ref().is_none_or(String::is_empty)
-        {
+        if info.redis.db != 0 || info.redis.password.as_ref().is_none_or(String::is_empty) {
             return Err(LimitError::InvalidConfiguration);
         }
         match &info.addr {
-            ConnectionAddr::TcpTls { insecure: false, .. } => {}
+            ConnectionAddr::TcpTls {
+                insecure: false, ..
+            } => {}
             ConnectionAddr::Tcp(_, _) if allow_development_plaintext => {}
             _ => return Err(LimitError::InvalidConfiguration),
         }
@@ -107,13 +107,11 @@ impl RateLimiter {
                 .await
                 .map_err(|_| LimitError::Unavailable)?
                 .map_err(|_| LimitError::Unavailable)?;
-        let pong: String = tokio::time::timeout(
-            DEADLINE,
-            redis::cmd("PING").query_async(&mut connection),
-        )
-        .await
-        .map_err(|_| LimitError::Unavailable)?
-        .map_err(|_| LimitError::Unavailable)?;
+        let pong: String =
+            tokio::time::timeout(DEADLINE, redis::cmd("PING").query_async(&mut connection))
+                .await
+                .map_err(|_| LimitError::Unavailable)?
+                .map_err(|_| LimitError::Unavailable)?;
         if pong != "PONG" {
             return Err(LimitError::Unavailable);
         }
