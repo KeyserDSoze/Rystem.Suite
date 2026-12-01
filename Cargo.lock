@@ -942,6 +942,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "r-i-application"
+version = "0.1.0"
+dependencies = [
+ "r-i-domain",
+ "tokio",
+]
+
+[[package]]
+name = "r-i-domain"
+version = "0.1.0"
+
+[[package]]
 name = "r-suite-api"
 version = "0.1.0"
 dependencies = [

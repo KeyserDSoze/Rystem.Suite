@@ -1,5 +1,10 @@
 [workspace]
-members = ["src/hosts/r-suite-api", "src/platform/postgres"]
+members = [
+    "src/hosts/r-suite-api",
+    "src/platform/postgres",
+    "src/domains/identity/domain",
+    "src/domains/identity/application",
+]
 resolver = "2"
 
 [workspace.package]

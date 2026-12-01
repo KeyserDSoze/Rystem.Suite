@@ -57,3 +57,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Real PostgreSQL catalog, permissions and restart contracts
         run: bash scripts/test_catalog.sh
+  organization-red:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: RED organization aggregate contract
+        run: cargo test --locked -p r-i-domain --test organization_contract
