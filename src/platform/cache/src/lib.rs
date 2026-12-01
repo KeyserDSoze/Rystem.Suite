@@ -138,6 +138,37 @@ impl RateLimiter {
         })
     }
 
+    /// Bounded readiness probe on the same connection. Never clears a
+    /// quarantined connection or consumes a security budget.
+    pub async fn check_ready(&self) -> bool {
+        if self.unhealthy.load(Ordering::Acquire) {
+            return false;
+        }
+        let Ok(permit) = self.slots.clone().try_acquire_owned() else {
+            return false;
+        };
+        let mut conn = self.connection.clone();
+        let unhealthy = self.unhealthy.clone();
+        let result = tokio::spawn(async move {
+            let _permit = permit;
+            if unhealthy.load(Ordering::Acquire) {
+                return false;
+            }
+            let ready = matches!(
+                tokio::time::timeout(DEADLINE, redis::cmd("PING").query_async::<String>(&mut conn)).await,
+                Ok(Ok(pong)) if pong == "PONG"
+            );
+            if !ready {
+                unhealthy.store(true, Ordering::Release);
+            }
+            ready
+        }).await;
+        if result.is_err() {
+            self.unhealthy.store(true, Ordering::Release);
+        }
+        matches!(result, Ok(true)) && !self.unhealthy.load(Ordering::Acquire)
+    }
+
     /// The caller must establish the trusted network source and canonical
     /// account identifier. Global identities are not organization-scoped.
     /// Invalid or ambiguous backend results deny admission.

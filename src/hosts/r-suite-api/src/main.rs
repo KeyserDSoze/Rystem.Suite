@@ -1,4 +1,4 @@
-use r_suite_api::{app, Config, Readiness};
+use r_suite_api::{app, identity::IdentityConfig, Config, Readiness};
 use std::{env, io};
 use tokio::net::TcpListener;
 
@@ -16,6 +16,17 @@ async fn main() -> io::Result<()> {
     };
     let config = Config::parse(bind.as_deref())?;
     let readiness = Readiness::new(false);
+    let mode = match env::var("R_SUITE_IDENTITY_MODE") {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid identity mode"));
+        }
+    };
+    let router = match IdentityConfig::parse(mode.as_deref(), config.bind)? {
+        Some(identity) => identity.load().await?.router(readiness.clone()),
+        None => app(readiness.clone()),
+    };
     let listener = TcpListener::bind(config.bind).await?;
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -38,7 +49,7 @@ async fn main() -> io::Result<()> {
     };
     readiness.set(true);
     println!("R-Suite API listening on {}", config.bind);
-    axum::serve(listener, app(readiness))
+    axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(shutdown)
         .await
 }

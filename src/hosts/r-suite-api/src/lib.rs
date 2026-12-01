@@ -73,7 +73,11 @@ async fn ready(State(readiness): State<Readiness>) -> (StatusCode, Json<Value>) 
 }
 
 async fn openapi() -> Json<Value> {
-    Json(json!({
+    Json(openapi_document())
+}
+
+fn openapi_document() -> Value {
+    json!({
         "openapi": "3.1.0",
         "info": {"title": "R-Suite API", "version": env!("CARGO_PKG_VERSION")},
         "paths": {
@@ -96,7 +100,7 @@ async fn openapi() -> Json<Value> {
                 "200": {"description": "OpenAPI document", "content": {"application/json": {"schema": {"type": "object"}}}}
             }}}
         }
-    }))
+    })
 }
 
 pub mod identity;

@@ -171,3 +171,16 @@ docker exec -e REDISCLI_AUTH=admission-fixture-only "$valkey_cid" valkey-cli PIN
 valkey_port="$(docker port "$valkey_cid" 6379/tcp | sed 's/.*://')"
 export R_SUITE_TEST_VALKEY_URL="redis://:admission-fixture-only@127.0.0.1:$valkey_port/0"
 cargo test --locked -p r-i-infrastructure --test admission_contract admission_protects_login_and_recovery_before_side_effects -- --ignored --exact
+
+# Start a fresh isolated security fixture for the HTTP contract; the previous
+# admission test intentionally shut down its own Valkey container.
+docker rm -f "$valkey_cid" >/dev/null 2>&1 || true
+valkey_cid="$(docker run -d -p 127.0.0.1::6379 valkey/valkey:8.1.12-alpine valkey-server --requirepass native-http-fixture-only --maxmemory 128mb --maxmemory-policy noeviction --appendonly yes --appendfsync always)"
+for i in {1..30}; do
+  if docker exec -e REDISCLI_AUTH=native-http-fixture-only "$valkey_cid" valkey-cli PING | grep -qx PONG; then break; fi
+  sleep 1
+done
+docker exec -e REDISCLI_AUTH=native-http-fixture-only "$valkey_cid" valkey-cli PING | grep -qx PONG
+valkey_port="$(docker port "$valkey_cid" 6379/tcp | sed 's/.*://')"
+export R_SUITE_TEST_VALKEY_URL="redis://:native-http-fixture-only@127.0.0.1:$valkey_port/0"
+cargo test --locked -p r-suite-api --test native_identity_contract native_http_session_contract -- --ignored --exact
