@@ -57,7 +57,7 @@ services:
     volumes:
       - valkey-data:/data
     healthcheck:
-      test: ["CMD-SHELL", "VALKEYCLI_AUTH=$$VALKEY_PASSWORD valkey-cli PING | grep -qx PONG"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=$$VALKEY_PASSWORD valkey-cli PING | grep -qx PONG"]
       interval: 5s
       timeout: 3s
       retries: 24

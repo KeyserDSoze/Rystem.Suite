@@ -9,8 +9,14 @@ compose=(docker compose --env-file docker/.env.example -f docker/compose.yml)
 test_compose=("${compose[@]}" -f docker/compose.test.yml)
 tmp="$(mktemp -d)"
 cleanup() {
+  status=$?
+  if [ "$status" -ne 0 ]; then
+    "${test_compose[@]}" ps -a >&2 || true
+    "${test_compose[@]}" logs --tail=80 valkey postgres nats object-storage api >&2 || true
+  fi
   "${test_compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
   rm -rf "$tmp"
+  return "$status"
 }
 trap cleanup EXIT
 "${compose[@]}" config --format json > "$tmp/config.json"
@@ -39,7 +45,7 @@ pg() {
   "${test_compose[@]}" exec -T postgres sh -ec 'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -At' <<< "$1"
 }
 vk() {
-  "${test_compose[@]}" exec -T valkey sh -ec 'VALKEYCLI_AUTH="$VALKEY_PASSWORD" valkey-cli "$@"' sh "$@"
+  "${test_compose[@]}" exec -T valkey sh -ec 'REDISCLI_AUTH="$VALKEY_PASSWORD" valkey-cli "$@"' sh "$@"
 }
 test "$(pg "CREATE TABLE IF NOT EXISTS smoke (id text PRIMARY KEY); INSERT INTO smoke VALUES ('persisted'); SELECT count(*) FROM smoke;" | tail -1)" = 1
 test "$(vk SET rsuite:smoke persisted)" = OK
