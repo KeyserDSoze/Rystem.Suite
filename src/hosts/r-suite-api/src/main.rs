@@ -1,4 +1,9 @@
-use r_suite_api::{app, identity::IdentityConfig, tls::{self, HttpsConfig}, Config, Readiness};
+use r_suite_api::{
+    app,
+    identity::IdentityConfig,
+    tls::{self, HttpsConfig},
+    Config, Readiness,
+};
 use std::{env, io};
 use tokio::net::TcpListener;
 
@@ -30,7 +35,10 @@ async fn main() -> io::Result<()> {
         let (origin, tls_config) = HttpsConfig::from_env(config.bind)?;
         let identity = IdentityConfig::parse(Some("development-loopback"), config.bind)?
             .ok_or_else(|| io::Error::other("identity configuration unavailable"))?;
-        (identity.load().await?.web_router(readiness.clone(), origin), Some(tls_config))
+        (
+            identity.load().await?.web_router(readiness.clone(), origin),
+            Some(tls_config),
+        )
     } else {
         let router = match IdentityConfig::parse(mode.as_deref(), config.bind)? {
             Some(identity) => identity.load().await?.router(readiness.clone()),

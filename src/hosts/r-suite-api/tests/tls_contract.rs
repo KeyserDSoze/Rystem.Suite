@@ -12,10 +12,10 @@ fn https_requires_loopback_and_exact_local_origin() {
     ] {
         assert!(HttpsConfig::validate(bind, origin).is_err());
     }
-    assert!(HttpsConfig::validate(
-        "0.0.0.0:18443".parse().unwrap(),
-        "https://localhost:18443",
-    ).is_err());
+    assert!(
+        HttpsConfig::validate("0.0.0.0:18443".parse().unwrap(), "https://localhost:18443",)
+            .is_err()
+    );
 }
 
 #[test]

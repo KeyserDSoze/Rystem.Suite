@@ -3,9 +3,23 @@ use crate::identity::web::WebOrigin;
 use axum::{body::Body, extract::ConnectInfo, Router};
 use hyper::{server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use rustls::{pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer}, ServerConfig};
-use std::{env, fs::File, future::Future, io::{self, Read}, net::SocketAddr, sync::Arc, time::Duration};
-use tokio::{net::{TcpListener, TcpStream}, task::JoinSet};
+use rustls::{
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    ServerConfig,
+};
+use std::{
+    env,
+    fs::File,
+    future::Future,
+    io::{self, Read},
+    net::SocketAddr,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    task::JoinSet,
+};
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 
@@ -36,15 +50,23 @@ impl HttpsConfig {
     /// DER leaf certificate and PKCS#8 private key. The TLS stack checks
     /// that the key matches the certificate. Clients must verify trust/name.
     pub fn server_config(cert: Vec<u8>, key: Vec<u8>) -> io::Result<Arc<ServerConfig>> {
-        if cert.is_empty() || key.is_empty() || cert.len() as u64 > MAX_FILE || key.len() as u64 > MAX_FILE {
+        if cert.is_empty()
+            || key.is_empty()
+            || cert.len() as u64 > MAX_FILE
+            || key.len() as u64 > MAX_FILE
+        {
             return Err(invalid());
         }
-        let mut config = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|_| invalid())?
-            .with_no_client_auth()
-            .with_single_cert(vec![CertificateDer::from(cert)], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)))
-            .map_err(|_| invalid())?;
+        let mut config =
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|_| invalid())?
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(cert)],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
+                )
+                .map_err(|_| invalid())?;
         // The current Host boundary is HTTP/1.1; do not negotiate HTTP/2.
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         config.max_early_data_size = 0;
@@ -78,7 +100,9 @@ fn read_file(variable: &str, private: bool) -> io::Result<Vec<u8>> {
     #[cfg(not(unix))]
     let _ = private;
     let mut bytes = Vec::new();
-    file.take(MAX_FILE + 1).read_to_end(&mut bytes).map_err(|_| invalid())?;
+    file.take(MAX_FILE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| invalid())?;
     if bytes.is_empty() || bytes.len() as u64 > MAX_FILE {
         return Err(invalid());
     }
@@ -86,7 +110,10 @@ fn read_file(variable: &str, private: bool) -> io::Result<Vec<u8>> {
 }
 
 fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, "invalid development HTTPS configuration")
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "invalid development HTTPS configuration",
+    )
 }
 
 /// Accept at most MAX_CONNECTIONS live tasks, including handshakes. Stop
@@ -119,7 +146,10 @@ pub async fn serve(
     drop(listener);
     if tokio::time::timeout(DRAIN_TIMEOUT, async {
         while tasks.join_next().await.is_some() {}
-    }).await.is_err() {
+    })
+    .await
+    .is_err()
+    {
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
     }
@@ -127,7 +157,8 @@ pub async fn serve(
 }
 
 async fn connection(stream: TcpStream, peer: SocketAddr, acceptor: TlsAcceptor, router: Router) {
-    let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await else {
+    let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
+    else {
         return;
     };
     let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
@@ -137,10 +168,17 @@ async fn connection(stream: TcpStream, peer: SocketAddr, acceptor: TlsAcceptor, 
         async move { router.oneshot(request).await }
     });
     let mut builder = http1::Builder::new();
-    builder.keep_alive(false).max_buf_size(16_384).max_headers(64)
-        .timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(5));
+    builder
+        .keep_alive(false)
+        .max_buf_size(16_384)
+        .max_headers(64)
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(5));
     // A total deadline also bounds slow request bodies and response writes.
     // Errors are deliberately not logged with request or certificate data.
-    let _ = tokio::time::timeout(CONNECTION_TIMEOUT,
-        builder.serve_connection(TokioIo::new(stream), service)).await;
+    let _ = tokio::time::timeout(
+        CONNECTION_TIMEOUT,
+        builder.serve_connection(TokioIo::new(stream), service),
+    )
+    .await;
 }
