@@ -25,3 +25,6 @@ OIDC/OAuth authorization code + PKCE, scoped audiences, JWKS and rotation, refre
 
 ## Performance
 Tokio, Axum, SQLx, streaming bounded payloads, backpressure, connection limits and graceful shutdown. Measure p50/p95/p99, throughput, memory, queue lag and DB pool saturation; no unsupported performance claims. Dedicated repeatable load tests before setting production SLOs.
+
+## User license seats
+A product subscription and a user license are different. Direct license key (organization, product, principal) references both subscription and membership. A Free plan defaults to unlimited seats (NULL), not implicit access; finite quota, including zero, is supported. Assignment and revocation serialize on the subscription row and record audit in the same transaction. Disabled principals/members lose eligibility but retain reserved seats until explicitly revoked. Quota reduction below reservations is rejected. User-level eligibility requires active principal, membership, subscription, organization and compatible schema. Global R-I sign-in remains independent. Group-derived grants and authenticated enforcement follow #74; current internal service does not authenticate actors or revoke existing sessions.

@@ -132,26 +132,27 @@ impl SubscriptionService {
             .map_err(|_| SubscriptionError::Unavailable)?;
             event(&mut tx, id, app, "reactivated", source.code(), Some(actor)).await?;
         } else {
-            let plan: Option<(i32, i64, String)> = sqlx::query_as(
-                "SELECT version,price_minor,currency FROM subscriptions.product_plans
+            let plan: Option<(i32, i64, String, Option<i32>)> = sqlx::query_as(
+                "SELECT version,price_minor,currency,seat_limit FROM subscriptions.product_plans
                  WHERE product=$1 AND plan_key='free' AND available ORDER BY version DESC LIMIT 1",
             )
             .bind(app.schema())
             .fetch_optional(&mut *tx)
             .await
             .map_err(|_| SubscriptionError::Unavailable)?;
-            let (version, price, currency) = plan.ok_or(SubscriptionError::NotEligible)?;
+            let (version, price, currency, seat_limit) = plan.ok_or(SubscriptionError::NotEligible)?;
             approve_free(price, &currency)?;
             sqlx::query(
                 "INSERT INTO subscriptions.organization_subscriptions
-                 (organization_id,product,plan_key,plan_version,price_minor,currency,billing_status,state,last_result,next_attempt_at)
-                 VALUES($1::uuid,$2,'free',$3,$4,$5,'approved_free','pending','requested',clock_timestamp())",
+                 (organization_id,product,plan_key,plan_version,price_minor,currency,billing_status,state,last_result,next_attempt_at,seat_limit)
+                 VALUES($1::uuid,$2,'free',$3,$4,$5,'approved_free','pending','requested',clock_timestamp(),$6)",
             )
             .bind(id.to_string())
             .bind(app.schema())
             .bind(version)
             .bind(price)
             .bind(currency)
+            .bind(seat_limit)
             .execute(&mut *tx)
             .await
             .map_err(|_| SubscriptionError::Unavailable)?;
