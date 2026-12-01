@@ -31,8 +31,8 @@ pub async fn create_organization<R: OrganizationRepository>(
     slug: &str,
     display_name: &str,
 ) -> Result<Organization, CreateOrganizationError> {
-    let organization = Organization::create(id, slug, display_name)
-        .map_err(CreateOrganizationError::Domain)?;
+    let organization =
+        Organization::create(id, slug, display_name).map_err(CreateOrganizationError::Domain)?;
     repository
         .insert(&organization)
         .await

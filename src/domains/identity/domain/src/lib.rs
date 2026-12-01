@@ -175,7 +175,10 @@ impl Organization {
 
     pub fn start_provisioning(&mut self) -> Result<(), OrganizationError> {
         if self.lifecycle != Lifecycle::Pending
-            || !matches!(\n                self.provisioning,\n                Provisioning::Pending | Provisioning::Failed\n            )
+            || !matches!(
+                self.provisioning,
+                Provisioning::Pending | Provisioning::Failed
+            )
         {
             return Err(OrganizationError::InvalidTransition);
         }
