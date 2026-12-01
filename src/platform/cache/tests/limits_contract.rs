@@ -152,6 +152,21 @@ async fn shared_limits_are_atomic_scoped_and_fail_closed() {
         a.admit(Operation::Login, ip3, "carol", policy).await,
         Err(LimitError::Unavailable)
     );
+    // A corrupted response quarantines all clones, not merely this call.
+    assert_eq!(
+        a.clone()
+            .admit(Operation::Recovery, ip2, "carol", policy)
+            .await,
+        Err(LimitError::Unavailable)
+    );
+    let fresh = RateLimiter::connect(&url, true, [71; 32]).await.unwrap();
+    assert_eq!(
+        fresh
+            .admit(Operation::Recovery, ip2, "carol", policy)
+            .await
+            .unwrap(),
+        Decision::Allowed
+    );
     let _: Result<(), _> = redis::cmd("SHUTDOWN")
         .arg("NOSAVE")
         .query_async(&mut conn)

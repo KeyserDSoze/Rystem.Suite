@@ -1,7 +1,15 @@
 //! Distributed, fail-closed security admission. No local fallback.
 use redis::{aio::MultiplexedConnection, ConnectionAddr};
 use ring::hmac;
-use std::{fmt::Write, net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    fmt::Write,
+    net::IpAddr,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::sync::Semaphore;
 
 const DEADLINE: Duration = Duration::from_secs(2);
@@ -77,6 +85,7 @@ pub struct RateLimiter {
     connection: MultiplexedConnection,
     key: hmac::Key,
     slots: Arc<Semaphore>,
+    unhealthy: Arc<AtomicBool>,
 }
 
 impl RateLimiter {
@@ -119,6 +128,7 @@ impl RateLimiter {
             connection,
             key: hmac::Key::new(hmac::HMAC_SHA256, &secret),
             slots: Arc::new(Semaphore::new(64)),
+            unhealthy: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -134,6 +144,9 @@ impl RateLimiter {
     ) -> Result<Decision, LimitError> {
         if subject.is_empty() || subject.len() > 1024 {
             return Err(LimitError::InvalidSubject);
+        }
+        if self.unhealthy.load(Ordering::Acquire) {
+            return Err(LimitError::Unavailable);
         }
         let permit = self
             .slots
@@ -159,24 +172,39 @@ impl RateLimiter {
             command.arg(budget.attempts).arg(budget.seconds * 1000);
         }
         let mut conn = self.connection.clone();
+        let unhealthy = self.unhealthy.clone();
         // Keep admission capacity until the command completes even if its
         // caller disconnects. Timeout is not retried: it may have committed.
+        // Quarantine this shared connection after any ambiguous result.
         let result = tokio::spawn(async move {
             let _permit = permit;
-            tokio::time::timeout(DEADLINE, command.query_async::<(i64, i64)>(&mut conn))
+            if unhealthy.load(Ordering::Acquire) {
+                return Err(LimitError::Unavailable);
+            }
+            match tokio::time::timeout(DEADLINE, command.query_async::<(i64, i64)>(&mut conn))
                 .await
-                .map_err(|_| LimitError::Unavailable)?
-                .map_err(|_| LimitError::Unavailable)
+            {
+                Ok(Ok((1, 0))) => Ok(Decision::Allowed),
+                Ok(Ok((0, wait))) if (1..=86_400_000).contains(&wait) => {
+                    Ok(Decision::Denied {
+                        retry_after_ms: wait as u64,
+                    })
+                }
+                _ => {
+                    unhealthy.store(true, Ordering::Release);
+                    Err(LimitError::Unavailable)
+                }
+            }
         })
         .await
-        .map_err(|_| LimitError::Unavailable)??;
-        match result {
-            (1, 0) => Ok(Decision::Allowed),
-            (0, wait) if (1..=86_400_000).contains(&wait) => Ok(Decision::Denied {
-                retry_after_ms: wait as u64,
-            }),
-            _ => Err(LimitError::Unavailable),
+        .map_err(|_| {
+            self.unhealthy.store(true, Ordering::Release);
+            LimitError::Unavailable
+        })?;
+        if self.unhealthy.load(Ordering::Acquire) {
+            return Err(LimitError::Unavailable);
         }
+        result
     }
 
     fn tag(&self, domain: &str, value: &str) -> String {
