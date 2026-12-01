@@ -51,6 +51,8 @@ bash scripts/test_nginx_edge.sh "$tmp"
 source scripts/test_proxy_rotation.sh
 # Rotate the browser-facing CA separately, with the upstream pin unchanged.
 source scripts/test_edge_ca_rotation.sh
+# Rotate both internal trust directions, preserving the browser-facing CA.
+source scripts/test_upstream_ca_rotation.sh
 kill -TERM "$pid"
 timeout 15 tail --pid="$pid" -f /dev/null
 wait "$pid"
