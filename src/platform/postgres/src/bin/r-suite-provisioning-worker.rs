@@ -1,5 +1,6 @@
 use r_suite_postgres::{
     secrets::FileSecrets,
+    subscriptions::{SubscriptionTick, SubscriptionWorker},
     worker::{ProvisioningWorker, RetryConfig, Tick},
     CatalogPool, PoolConfig,
 };
@@ -31,6 +32,12 @@ async fn run() -> Result<(), ()> {
         .map_err(|_| ())?;
     let cluster = PgConnectOptions::from_str(&cluster_url).map_err(|_| ())?;
     let worker = ProvisioningWorker::new(
+        catalog.pool().clone(),
+        cluster.clone(),
+        secrets.clone(),
+        RetryConfig::new(5, 300).map_err(|_| ())?,
+    );
+    let subscriptions = SubscriptionWorker::new(
         catalog.pool().clone(),
         cluster,
         secrets,
@@ -70,6 +77,16 @@ async fn run() -> Result<(), ()> {
                 Duration::from_secs(5)
             }
         };
+        match subscriptions.tick().await {
+            Ok(SubscriptionTick::Activated(id, app)) => {
+                println!("subscription ready: {id} {}", app.schema());
+            }
+            Ok(SubscriptionTick::Retry(id, app)) => {
+                println!("subscription retry scheduled: {id} {}", app.schema());
+            }
+            Ok(SubscriptionTick::Idle | SubscriptionTick::Busy) => {}
+            Err(_) => eprintln!("subscription reconciliation unavailable"),
+        }
     }
     catalog.pool().close().await;
     Ok(())

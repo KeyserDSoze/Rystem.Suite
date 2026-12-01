@@ -1,7 +1,10 @@
+use r_suite_postgres::subscriptions::approve_free;
+#[cfg(unix)]
 use r_i_domain::OrganizationId;
+#[cfg(unix)]
 use r_suite_postgres::{
     application_access::{Application, ApplicationRouter},
-    subscriptions::{approve_free, ActivationSource, SubscriptionService, SubscriptionState},
+    subscriptions::{ActivationSource, SubscriptionService, SubscriptionState},
     CatalogPool, PoolConfig,
 };
 

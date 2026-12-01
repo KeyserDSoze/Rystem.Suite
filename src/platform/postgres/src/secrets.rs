@@ -1,5 +1,6 @@
 //! Local durable credentials. A trusted private volume is required.
 
+use crate::application_access::Application;
 use r_i_domain::OrganizationId;
 use std::{future::Future, path::PathBuf};
 
@@ -46,7 +47,7 @@ impl FileSecrets {
         {
             let root = self.root.clone();
             let create = self.create;
-            tokio::task::spawn_blocking(move || local::load(&root, id, create))
+            tokio::task::spawn_blocking(move || local::load(&root, &format!("{id}.secret"), create))
                 .await
                 .map_err(|_| SecretError::Unavailable)?
         }
@@ -58,6 +59,40 @@ impl FileSecrets {
     }
 }
 
+/// Separate stable credential for every organization/product pair.
+pub trait ApplicationSecretProvider: Send + Sync {
+    fn load_application(
+        &self,
+        id: OrganizationId,
+        app: Application,
+    ) -> impl Future<Output = Result<String, SecretError>> + Send + '_;
+}
+
+impl FileSecrets {
+    pub async fn load_application(&self, id: OrganizationId, app: Application) -> Result<String, SecretError> {
+        #[cfg(unix)]
+        {
+            let root = self.root.clone();
+            let create = self.create;
+            let name = format!("{}.secret", app.role(id));
+            tokio::task::spawn_blocking(move || local::load(&root, &name, create))
+                .await
+                .map_err(|_| SecretError::Unavailable)?
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (id, app);
+            Err(SecretError::UnsupportedPlatform)
+        }
+    }
+}
+
+impl ApplicationSecretProvider for FileSecrets {
+    async fn load_application(&self, id: OrganizationId, app: Application) -> Result<String, SecretError> {
+        FileSecrets::load_application(self, id, app).await
+    }
+}
+
 impl SecretProvider for FileSecrets {
     async fn load(&self, id: OrganizationId) -> Result<String, SecretError> {
         FileSecrets::load(self, id).await
@@ -66,7 +101,7 @@ impl SecretProvider for FileSecrets {
 
 #[cfg(unix)]
 mod local {
-    use super::{OrganizationId, SecretError};
+    use super::SecretError;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use ring::rand::{SecureRandom, SystemRandom};
     use std::{
@@ -129,11 +164,11 @@ mod local {
 
     pub(super) fn load(
         root: &Path,
-        id: OrganizationId,
+        filename: &str,
         create: bool,
     ) -> Result<String, SecretError> {
         check_root(root)?;
-        let path = root.join(format!("{id}.secret"));
+        let path = root.join(filename);
         if let Some(value) = read(&path)? {
             if create {
                 sync_root(root)?;

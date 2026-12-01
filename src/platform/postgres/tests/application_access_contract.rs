@@ -7,6 +7,17 @@ use r_suite_postgres::{
 use sqlx::{postgres::PgConnectOptions, Connection, PgConnection};
 use std::str::FromStr;
 
+// ACL fixture isolates database-role tests from subscription reconciliation.
+// The subscription contract exercises the actual activation worker.
+async fn entitlement_fixture(catalog: &CatalogPool, id: OrganizationId, app: Application) {
+    sqlx::query("INSERT INTO subscriptions.organization_subscriptions(organization_id,product,plan_key,plan_version,price_minor,currency,billing_status,state,last_result) VALUES($1::uuid,$2,'free',1,0,'EUR','approved_free','active','ready')")
+        .bind(id.to_string())
+        .bind(app.schema())
+        .execute(catalog.pool())
+        .await
+        .unwrap();
+}
+
 #[test]
 fn application_role_names_are_fixed_and_tenant_scoped() {
     let a = OrganizationId::from_bytes([81; 16]).unwrap();
@@ -68,6 +79,7 @@ async fn application_roles_isolate_schemas_and_organizations() {
     ] {
         access.enroll(a, app, secret).await.unwrap();
         access.enroll(a, app, secret).await.unwrap();
+        entitlement_fixture(&catalog, a, app).await;
         let pool = router.connect(a, app, secret, 1).await.unwrap();
         let db: String = sqlx::query_scalar("SELECT current_database()::text")
             .fetch_one(&pool)
@@ -185,6 +197,7 @@ async fn application_roles_isolate_schemas_and_organizations() {
         .enroll(b, Application::Identity, other_secret)
         .await
         .unwrap();
+    entitlement_fixture(&catalog, b, Application::Identity).await;
     assert!(router
         .connect(b, Application::Identity, ri, 1)
         .await
