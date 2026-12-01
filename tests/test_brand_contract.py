@@ -13,9 +13,12 @@ class BrandContract(unittest.TestCase):
     def test_approved_names_and_shared_monogram(self):
         manifest = json.loads((BRAND / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["suite"], "R-Suite")
-        self.assertEqual(set(manifest["products"]), {"R-Suite", "R-I", "R-E"})
+        self.assertEqual(set(manifest["products"]), {"R-Suite", "R-I", "R-E", "R-D", "R-C"})
         self.assertEqual(manifest["products"]["R-I"]["label"], "Identity")
         self.assertEqual(manifest["products"]["R-E"]["label"], "Email Server")
+        self.assertEqual(manifest["products"]["R-D"]["label"], "Drive")
+        self.assertEqual(manifest["products"]["R-C"]["label"], "Connect")
+        self.assertEqual(len({p["asset"] for p in manifest["products"].values()}), 5)
         shapes = []
         for name, product in manifest["products"].items():
             with self.subTest(product=name):
