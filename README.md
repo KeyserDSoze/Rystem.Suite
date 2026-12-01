@@ -1,6 +1,8 @@
+<p align="center"><img src="src/clients/packages/ui/brand/r-suite.svg" width="100" alt="R-Suite R monogram"></p>
+
 # R-Suite — Rystem Suite
 
-Organization-first productivity and collaboration platform. Rust APIs, PostgreSQL, React Native/Expo and Tamagui. Identity and Organizations first, Mail next; Drive and Connect are future contexts.
+Organization-first productivity and collaboration platform. Rust APIs, PostgreSQL, React Native/Expo and Tamagui. **R-I (Identity and Organizations)** first, **R-E (Email Server)** next; Drive and Connect are future contexts.
 
 **Status:** HTTP host foundation only. No operational identity provider, mail server or production deployment.
 
@@ -10,6 +12,7 @@ curl http://127.0.0.1:8080/healthz
 ```
 
 - [Architecture](docs/ARCHITECTURE.md)
+- [Brand](docs/BRAND.md)
 - [Development / TDD](docs/DEVELOPMENT.md)
 - [Roadmap](docs/ROADMAP.md)
 - [Infrastructure](infra/README.md)

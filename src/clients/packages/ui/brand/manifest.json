@@ -1,0 +1,32 @@
+{
+  "suite": "R-Suite",
+  "products": {
+    "R-Suite": {
+      "label": "Rystem Suite",
+      "accent": "#315bd6",
+      "asset": "r-suite.svg"
+    },
+    "R-I": {
+      "label": "Identity",
+      "accent": "#0d9488",
+      "asset": "r-i.svg"
+    },
+    "R-E": {
+      "label": "Email Server",
+      "accent": "#7656cf",
+      "asset": "r-e.svg"
+    }
+  },
+  "themes": {
+    "light": {
+      "background": "#f5f7fb",
+      "foreground": "#172033",
+      "surface": "#ffffff"
+    },
+    "dark": {
+      "background": "#121722",
+      "foreground": "#f1f5f9",
+      "surface": "#202837"
+    }
+  }
+}

@@ -23,11 +23,17 @@ async fn liveness_is_independent_of_readiness() {
     let readiness = Readiness::new(false);
     assert_eq!(
         get(app(readiness.clone()), "/healthz").await,
-        (StatusCode::OK, json!({"status":"ok","service":"r-suite-api"}))
+        (
+            StatusCode::OK,
+            json!({"status":"ok","service":"r-suite-api"})
+        )
     );
     assert_eq!(
         get(app(readiness.clone()), "/readyz").await,
-        (StatusCode::SERVICE_UNAVAILABLE, json!({"status":"not_ready"}))
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"status":"not_ready"})
+        )
     );
     readiness.set(true);
     assert_eq!(
