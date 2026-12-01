@@ -16,7 +16,8 @@ const check = (condition, label) => {
   if (!condition) throw new Error(label);
   console.log("Browser contract passed: " + label);
 };
-assert.ok(chrome && home && profile && fixture && ["untrusted", "trusted"].includes(mode));
+const migration = ["rotation-login", "rotation-untrusted", "rotation-resume"].includes(mode);
+assert.ok(chrome && home && profile && fixture && (migration || ["untrusted", "trusted"].includes(mode)));
 const browser = spawn(chrome, [
   "--headless=new", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
   "--disable-background-networking", "--no-first-run", "--no-default-browser-check",
@@ -88,8 +89,9 @@ try {
     throw new Error("Navigation did not settle");
   }
   const error = await navigate(origin + "/readyz");
-  if (mode === "untrusted") {
-    check(error === "net::ERR_CERT_AUTHORITY_INVALID", "untrusted CA rejected");
+  if (mode === "untrusted" || mode === "rotation-untrusted") {
+    check(error === "net::ERR_CERT_AUTHORITY_INVALID",
+      migration ? "persisted profile with retired CA rejects replacement certificate" : "untrusted CA rejected");
   } else {
     check(!error, "trusted CA navigation");
     check(await evaluate("isSecureContext && location.origin === " + JSON.stringify(origin)),
@@ -98,12 +100,14 @@ try {
       "(async()=>{const r=await fetch(" + JSON.stringify(path) + "," +
       JSON.stringify(options) + ");return {status:r.status,body:await r.text()};})()");
     const headers = { "X-RSuite-CSRF": "1" };
-    const issued = await request(login, { method: "POST",
+    if (mode !== "rotation-resume") {
+      const issued = await request(login, { method: "POST",
       headers: { ...headers, "Content-Type": "application/json" },
       body: JSON.stringify({ handle: "web-alice", password: "fixture rotated web passphrase" }) });
     check(issued.status === 201, "browser login");
     const body = JSON.parse(issued.body);
     check(Object.keys(body).length === 1 && body.expires_in === 3600, "no bearer in login body");
+    }
     const cookies = () => page("Network.getCookies", { urls: [origin + session] });
     const cookie = (await cookies()).cookies.find(c => c.name === name);
     check(cookie && cookie.secure && cookie.httpOnly && cookie.sameSite === "Strict" &&
@@ -111,8 +115,10 @@ try {
       "browser accepted Secure HttpOnly SameSite Strict host cookie");
     check(await evaluate("!document.cookie.includes(" + JSON.stringify(name + "=") + ")"),
       "HttpOnly invisible to JavaScript");
-    check((await request(session, { headers })).status === 200, "authenticated browser GET");
+    check((await request(session, { headers })).status === 200,
+      mode === "rotation-resume" ? "persisted browser session authenticated under new CA without login" : "authenticated browser GET");
     check((await request(session)).status === 403, "missing CSRF header rejected");
+    if (mode === "trusted") {
     // A distinct HTTPS origin on the already trusted localhost hostname,
     // but a different port, is cross-origin and same-site. This exercises
     // CORS even when SameSite alone would not block the session cookie.
@@ -137,6 +143,8 @@ try {
       "}catch(e){return e instanceof TypeError;}})()"), "cross-origin credentialed fetch denied");
     check(!await navigate(origin + "/readyz"), "return to trusted origin");
     check((await request(session, { headers })).status === 200, "foreign origin did not revoke session");
+    }
+    if (mode !== "rotation-login") {
     check((await request(session, { method: "DELETE", headers })).status === 204, "browser logout");
     check(!(await cookies()).cookies.some(c => c.name === name), "browser removed cookie");
     check((await request(session, { headers })).status === 401, "logged-out browser rejected");
@@ -147,6 +155,17 @@ try {
     check(replay.success, "replay fixture cookie installed");
     check((await request(session, { headers })).status === 401, "original cookie replay rejected");
     await page("Network.clearBrowserCookies");
+    }
+  }
+  if (migration) {
+    // Graceful close is required before reusing the actual persistent profile
+    // or editing its isolated NSS store. Never export or reinject a cookie
+    // to restore the session. The only injection is the post-logout replay test.
+    const exited = once(browser, "exit");
+    const closeRequest = send("Browser.close", {}, undefined, 8000).catch(() => {});
+    const status = await Promise.race([exited, delay(8000, null, { ref: false })]);
+    await closeRequest;
+    check(status && status[0] === 0 && status[1] === null, "migration browser closed cleanly");
   }
 } catch (error) {
   // Avoid assertion dumps, DevTools messages, response bodies and credentials.
