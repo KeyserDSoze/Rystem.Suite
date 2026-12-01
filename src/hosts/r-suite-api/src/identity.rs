@@ -298,7 +298,12 @@ async fn session(State(state): State<HttpState>, headers: HeaderMap) -> Response
         Ok(token) => token,
         Err(status) => return error(status),
     };
-    match state.identity.guarded.authenticate_for(token, SessionAudience::Native).await {
+    match state
+        .identity
+        .guarded
+        .authenticate_for(token, SessionAudience::Native)
+        .await
+    {
         Ok(principal) => Json(json!({"principal_id":principal.to_string()})).into_response(),
         Err(failure) => admission_error(failure),
     }
@@ -309,7 +314,12 @@ async fn logout(State(state): State<HttpState>, headers: HeaderMap) -> Response 
         Ok(token) => token,
         Err(status) => return error(status),
     };
-    match state.identity.guarded.logout_for(token, SessionAudience::Native).await {
+    match state
+        .identity
+        .guarded
+        .logout_for(token, SessionAudience::Native)
+        .await
+    {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(failure) => admission_error(failure),
     }

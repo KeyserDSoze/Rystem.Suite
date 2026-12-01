@@ -18,30 +18,79 @@ async fn sessions_are_bound_to_the_issued_audience() {
         .bind(id.to_string()).execute(catalog.pool()).await.unwrap();
     auth.set_password(id, phrase, id).await.unwrap();
     let internal = auth.login("audience-alice", phrase, 3600).await.unwrap();
-    let native = auth.login_for("audience-alice", phrase, 3600, SessionAudience::Native).await.unwrap();
-    let web = auth.login_for("audience-alice", phrase, 3600, SessionAudience::Web).await.unwrap();
+    let native = auth
+        .login_for("audience-alice", phrase, 3600, SessionAudience::Native)
+        .await
+        .unwrap();
+    let web = auth
+        .login_for("audience-alice", phrase, 3600, SessionAudience::Web)
+        .await
+        .unwrap();
     for (issued, audience) in [
         (&internal, SessionAudience::Internal),
         (&native, SessionAudience::Native),
         (&web, SessionAudience::Web),
     ] {
-        for candidate in [SessionAudience::Internal, SessionAudience::Native, SessionAudience::Web] {
+        for candidate in [
+            SessionAudience::Internal,
+            SessionAudience::Native,
+            SessionAudience::Web,
+        ] {
             if candidate == audience {
-                assert_eq!(auth.authenticate_for(issued.token(), candidate).await.unwrap(), id);
+                assert_eq!(
+                    auth.authenticate_for(issued.token(), candidate)
+                        .await
+                        .unwrap(),
+                    id
+                );
             } else {
-                assert_eq!(auth.authenticate_for(issued.token(), candidate).await, Err(AuthError::InvalidSession));
+                assert_eq!(
+                    auth.authenticate_for(issued.token(), candidate).await,
+                    Err(AuthError::InvalidSession)
+                );
                 assert!(!auth.logout_for(issued.token(), candidate).await.unwrap());
-                assert_eq!(auth.authenticate_for(issued.token(), audience).await.unwrap(), id);
+                assert_eq!(
+                    auth.authenticate_for(issued.token(), audience)
+                        .await
+                        .unwrap(),
+                    id
+                );
             }
         }
-        assert!(sqlx::query("UPDATE identity.sessions SET audience='web' WHERE id=$1::uuid")
-            .bind(issued.id()).execute(catalog.pool()).await.is_err());
+        assert!(
+            sqlx::query("UPDATE identity.sessions SET audience='web' WHERE id=$1::uuid")
+                .bind(issued.id())
+                .execute(catalog.pool())
+                .await
+                .is_err()
+        );
     }
-    assert!(auth.logout_for(web.token(), SessionAudience::Web).await.unwrap());
-    assert_eq!(auth.authenticate_for(web.token(), SessionAudience::Web).await, Err(AuthError::InvalidSession));
-    assert_eq!(auth.authenticate_for(native.token(), SessionAudience::Native).await.unwrap(), id);
+    assert!(auth
+        .logout_for(web.token(), SessionAudience::Web)
+        .await
+        .unwrap());
+    assert_eq!(
+        auth.authenticate_for(web.token(), SessionAudience::Web)
+            .await,
+        Err(AuthError::InvalidSession)
+    );
+    assert_eq!(
+        auth.authenticate_for(native.token(), SessionAudience::Native)
+            .await
+            .unwrap(),
+        id
+    );
     assert_eq!(auth.authenticate(internal.token()).await.unwrap(), id);
-    auth.set_password(id, "fixture rotated transport passphrase", id).await.unwrap();
-    assert_eq!(auth.authenticate_for(native.token(), SessionAudience::Native).await, Err(AuthError::InvalidSession));
-    assert_eq!(auth.authenticate(internal.token()).await, Err(AuthError::InvalidSession));
+    auth.set_password(id, "fixture rotated transport passphrase", id)
+        .await
+        .unwrap();
+    assert_eq!(
+        auth.authenticate_for(native.token(), SessionAudience::Native)
+            .await,
+        Err(AuthError::InvalidSession)
+    );
+    assert_eq!(
+        auth.authenticate(internal.token()).await,
+        Err(AuthError::InvalidSession)
+    );
 }

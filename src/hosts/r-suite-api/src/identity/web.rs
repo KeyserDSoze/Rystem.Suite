@@ -234,7 +234,12 @@ async fn session(State(state): State<HttpState>, headers: HeaderMap) -> Response
         Ok(None) => return error(StatusCode::UNAUTHORIZED),
         Err(status) => return error(status),
     };
-    match state.identity.guarded.authenticate_for(token, SessionAudience::Web).await {
+    match state
+        .identity
+        .guarded
+        .authenticate_for(token, SessionAudience::Web)
+        .await
+    {
         Ok(principal) => Json(json!({"principal_id":principal.to_string()})).into_response(),
         Err(failure) => admission_error(failure),
     }
@@ -243,7 +248,12 @@ async fn session(State(state): State<HttpState>, headers: HeaderMap) -> Response
 async fn logout(State(state): State<HttpState>, headers: HeaderMap) -> Response {
     match session_cookie(&headers) {
         Ok(Some(token)) => {
-            if let Err(failure) = state.identity.guarded.logout_for(token, SessionAudience::Web).await {
+            if let Err(failure) = state
+                .identity
+                .guarded
+                .logout_for(token, SessionAudience::Web)
+                .await
+            {
                 return admission_error(failure);
             }
         }

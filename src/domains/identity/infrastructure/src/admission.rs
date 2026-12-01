@@ -2,7 +2,9 @@
 //! not be wired directly to external handlers. No HTTP transport here.
 
 use crate::{
-    authentication::{token_digest, AuthError, AuthService, IssuedSession, PasswordEngine, SessionAudience},
+    authentication::{
+        token_digest, AuthError, AuthService, IssuedSession, PasswordEngine, SessionAudience,
+    },
     recovery::{ChallengeLifetime, IssuedChallenge, RecoveryError, RecoveryService},
 };
 use r_i_domain::{
@@ -105,8 +107,14 @@ impl GuardedIdentity {
         password: &str,
         ttl_seconds: u32,
     ) -> Result<IssuedSession, AdmissionError> {
-        self.login_for(source, handle, password, ttl_seconds, SessionAudience::Internal)
-            .await
+        self.login_for(
+            source,
+            handle,
+            password,
+            ttl_seconds,
+            SessionAudience::Internal,
+        )
+        .await
     }
 
     pub async fn login_for(
@@ -236,7 +244,10 @@ impl GuardedIdentity {
         token: &str,
         audience: SessionAudience,
     ) -> Result<PrincipalId, AdmissionError> {
-        self.auth.authenticate_for(token, audience).await.map_err(AdmissionError::Auth)
+        self.auth
+            .authenticate_for(token, audience)
+            .await
+            .map_err(AdmissionError::Auth)
     }
 
     pub async fn logout_for(
@@ -244,7 +255,10 @@ impl GuardedIdentity {
         token: &str,
         audience: SessionAudience,
     ) -> Result<bool, AdmissionError> {
-        self.auth.logout_for(token, audience).await.map_err(AdmissionError::Auth)
+        self.auth
+            .logout_for(token, audience)
+            .await
+            .map_err(AdmissionError::Auth)
     }
 
     async fn admit(

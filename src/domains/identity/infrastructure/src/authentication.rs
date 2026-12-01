@@ -281,7 +281,8 @@ impl AuthService {
     /// Current global principal only. Organization, license, permission and
     /// session assurance still require separate checks.
     pub async fn authenticate(&self, token: &str) -> Result<PrincipalId, AuthError> {
-        self.authenticate_for(token, SessionAudience::Internal).await
+        self.authenticate_for(token, SessionAudience::Internal)
+            .await
     }
 
     pub async fn authenticate_for(
