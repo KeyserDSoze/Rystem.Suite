@@ -296,4 +296,4 @@ echo "Verified direct HTTPS identity executable and graceful SIGTERM."
 
 # Isolated authenticated proxy hop. Reuse the HTTPS fixture backends;
 # generate a dedicated CA, pinned client leaf, and a different valid leaf.
-bash scripts/test_proxy_mtls.sh
+R_SUITE_TEST_VALKEY_CONTAINER="$valkey_cid" bash scripts/test_proxy_mtls.sh

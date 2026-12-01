@@ -1,5 +1,9 @@
 """Exercise the actual local TLS edge without printing credentials."""
+import hashlib
+import hmac
 import http.client
+import os
+import subprocess
 import json
 import ssl
 import sys
@@ -21,7 +25,7 @@ def call(method, path, body=None, cookie=None, extra=None):
     try:
         connection.request(method, path, body=body, headers=headers)
         response = connection.getresponse()
-        return response.status, dict(response.getheaders()), response.read()
+        return response.status, {name.lower(): value for name, value in response.getheaders()}, response.read()
     finally:
         connection.close()
 
@@ -47,3 +51,23 @@ assert call("DELETE", session, cookie=pair, extra={"Origin": "https://evil.examp
 assert call("DELETE", session, cookie=pair)[0] == 204
 assert call("GET", session, cookie=pair)[0] == 401
 assert call("GET", "/api/v1/identity/session")[0] == 404
+
+# The fixture can read the exact HMAC-pseudonymous source counter. A
+# successful spoofed request must consume the socket IP, not any header IP.
+key = bytes.fromhex(os.environ["R_SUITE_IDENTITY_HMAC_KEY"])
+container = os.environ["R_SUITE_TEST_VALKEY_CONTAINER"]
+
+
+def source_counter(ip):
+    digest = hmac.new(key, b"source\x00" + ip.encode("ascii"), hashlib.sha256).hexdigest()
+    counter = "rsuite:security:v1:login:source:" + digest
+    return subprocess.check_output(
+        ["docker", "exec", "-e", "REDISCLI_AUTH=https-fixture-only", container,
+         "valkey-cli", "--raw", "GET", counter],
+        text=True,
+    ).strip()
+
+
+assert source_counter("127.0.0.1") == "1"
+for forged in ("203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4"):
+    assert source_counter(forged) == ""
