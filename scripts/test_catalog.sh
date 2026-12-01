@@ -234,3 +234,5 @@ docker exec -e REDISCLI_AUTH=web-http-fixture-only "$valkey_cid" valkey-cli PING
 valkey_port="$(docker port "$valkey_cid" 6379/tcp | sed 's/.*://')"
 export R_SUITE_TEST_VALKEY_URL="redis://:web-http-fixture-only@127.0.0.1:$valkey_port/0"
 cargo test --locked -p r-suite-api --test web_identity_contract browser_cookie_and_csrf_contract -- --ignored --exact
+
+cargo test --locked -p r-i-infrastructure --test session_audience_contract sessions_are_bound_to_the_issued_audience -- --ignored --exact
