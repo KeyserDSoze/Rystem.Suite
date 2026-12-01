@@ -1,0 +1,14 @@
+[package]
+name = "r-i-infrastructure"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+r-i-application = { path = "../application" }
+r-i-domain = { path = "../domain" }
+r-suite-postgres = { path = "../../../platform/postgres" }
+sqlx.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

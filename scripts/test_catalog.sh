@@ -48,3 +48,5 @@ cargo test --locked -p r-suite-postgres --test catalog_contract persisted_after_
 cargo test --locked -p r-suite-postgres --test provisioning_contract two_organizations_retry_and_isolate -- --ignored --exact
 
 cargo test --locked -p r-suite-postgres --test router_contract bounded_router_reuses_evicts_and_fails_closed -- --ignored --exact
+
+cargo test --locked -p r-i-infrastructure --test repository_contract real_repository_round_trip_conflicts_and_corrupt_state -- --ignored --exact
