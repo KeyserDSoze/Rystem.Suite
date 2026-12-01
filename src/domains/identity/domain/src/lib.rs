@@ -284,3 +284,5 @@ impl Organization {
 }
 
 pub mod principals;
+
+pub mod invitations;

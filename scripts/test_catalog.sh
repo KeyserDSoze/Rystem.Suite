@@ -153,3 +153,5 @@ rm -rf "$secret_dir"
 cargo test --locked -p r-i-infrastructure --test principal_repository_contract principals_memberships_and_selection_are_isolated -- --ignored --exact
 
 cargo test --locked -p r-suite-postgres --test license_contract licenses_enforce_membership_subscription_and_concurrent_seats -- --ignored --exact
+
+cargo test --locked -p r-i-infrastructure --test invitation_repository_contract invitation_expiry_recipient_race_and_atomic_membership -- --ignored --exact

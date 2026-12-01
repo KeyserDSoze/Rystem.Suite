@@ -957,9 +957,11 @@ version = "0.1.0"
 name = "r-i-infrastructure"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "r-i-application",
  "r-i-domain",
  "r-suite-postgres",
+ "ring",
  "sqlx",
  "tokio",
 ]
