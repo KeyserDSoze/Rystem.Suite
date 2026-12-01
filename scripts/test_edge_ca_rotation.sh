@@ -72,6 +72,8 @@ expect_invalid_replacement "wrong hostname" "$new_ca" "$next/wrong-name.pem" "$n
 expect_invalid_replacement "wrong private key" "$new_ca" "$next/valid.pem" "$next/wrong-name.key"
 expect_invalid_replacement "missing certificate" "$new_ca" "$next/absent.pem" "$next/valid.key"
 
+source scripts/test_browser_ca_migration.sh
+browser_ca_prepare "$old_ca"
 rotate_local_edge_ca "$new_ca" "$next/valid.pem" "$next/valid.key"
 test "$(docker inspect --format '{{.Id}}' "$rotation_edge_name")" != "$old_edge_id"
 for i in {1..30}; do
@@ -80,6 +82,7 @@ for i in {1..30}; do
 done
 expect_rotation_status "replacement CA trusted" 200 edge_ca_request "$new_ca" /readyz
 expect_untrusted_edge_ca "retired CA no longer trusted" "$old_ca"
+browser_ca_finish "$new_ca"
 # Old cookie survives only on a verified connection using the new trust root.
 expect_rotation_status "session survives edge CA rotation" 200 edge_ca_request "$new_ca" /api/v1/identity/web/session --cookie "$cookie_jar"
 expect_rotation_status "logout after edge CA rotation" 204 edge_ca_request "$new_ca" /api/v1/identity/web/session \
