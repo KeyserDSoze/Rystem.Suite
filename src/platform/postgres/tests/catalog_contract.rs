@@ -171,6 +171,20 @@ async fn catalog_rejects_role_and_ownership_drift() {
         .unwrap();
     assert_eq!(migration, Err(CatalogError::WrongIdentity));
     migrate_shared(&owner).await.unwrap();
+
+    let worker = env::var("R_SUITE_TEST_WORKER_CATALOG_URL").unwrap();
+    sqlx::query("GRANT pg_read_all_data TO rsuite_catalog_worker")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let result = WorkerCatalogPool::connect(&worker, config).await;
+    sqlx::query("REVOKE pg_read_all_data FROM rsuite_catalog_worker")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(CatalogError::WrongIdentity)));
+    let healthy = WorkerCatalogPool::connect(&worker, config).await.unwrap();
+    healthy.pool().close().await;
     admin.close().await.unwrap();
 }
 
