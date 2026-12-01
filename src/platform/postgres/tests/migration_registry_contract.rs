@@ -85,6 +85,43 @@ async fn upgrade_v1_preserves_data_and_rejects_drift() {
         ]
     );
     assert!(TenantDatabase::resolve(catalog.pool(), id).await.is_ok());
+    // An older executable cannot downgrade a catalog from a newer release.
+    sqlx::query("UPDATE identity.organizations SET schema_version=3 WHERE id=$1::uuid")
+        .bind(id.to_string())
+        .execute(catalog.pool())
+        .await
+        .unwrap();
+    assert!(TenantDatabase::resolve(catalog.pool(), id).await.is_err());
+    assert_eq!(
+        fleet.upgrade(id).await,
+        Err(SchemaError::IncompatibleRelease)
+    );
+    let version: i32 =
+        sqlx::query_scalar("SELECT schema_version FROM identity.organizations WHERE id=$1::uuid")
+            .bind(id.to_string())
+            .fetch_one(catalog.pool())
+            .await
+            .unwrap();
+    assert_eq!(version, 3);
+    sqlx::query("UPDATE identity.organizations SET schema_version=2 WHERE id=$1::uuid")
+        .bind(id.to_string())
+        .execute(catalog.pool())
+        .await
+        .unwrap();
+    // A competing fleet job cannot pass the catalog-wide admission lock.
+    let mut lock = catalog.pool().begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(0x5253554954450002_i64)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), fleet.upgrade(id))
+            .await
+            .is_err()
+    );
+    lock.rollback().await.unwrap();
+    fleet.upgrade(id).await.unwrap();
     sqlx::query("INSERT INTO r_suite.schema_migrations(application,version,checksum) VALUES('mail',99,'future')")
         .execute(&mut conn).await.unwrap();
     assert_eq!(fleet.upgrade(id).await, Err(SchemaError::UnknownMigration));
