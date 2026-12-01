@@ -22,7 +22,7 @@ for name in proxy other; do
 done
 openssl x509 -in "$tmp/proxy.pem" -outform DER -out "$tmp/proxy.der"
 export R_SUITE_IDENTITY_MODE=development-proxy-mtls R_SUITE_BIND=127.0.0.1:18444
-export R_SUITE_WEB_ORIGIN=https://identity.example.test R_SUITE_PROXY_PEERS=127.0.0.1
+export R_SUITE_WEB_ORIGIN=https://localhost:18445 R_SUITE_PROXY_PEERS=127.0.0.1
 export R_SUITE_TLS_CERT_DER="$tmp/server.der" R_SUITE_TLS_KEY_DER="$tmp/server-key.der"
 export R_SUITE_PROXY_CA_DER="$tmp/ca.der" R_SUITE_PROXY_LEAF_DER="$tmp/proxy.der"
 export R_SUITE_IDENTITY_HMAC_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
@@ -44,6 +44,7 @@ for i in {1..30}; do
   sleep 1
 done
 python3 scripts/test_proxy_mtls.py "$tmp"
+bash scripts/test_nginx_edge.sh "$tmp"
 kill -TERM "$pid"
 timeout 15 tail --pid="$pid" -f /dev/null
 wait "$pid"

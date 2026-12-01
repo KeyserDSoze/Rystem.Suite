@@ -6,7 +6,7 @@ import ssl
 import sys
 
 directory = pathlib.Path(sys.argv[1])
-origin = "https://identity.example.test"
+origin = "https://localhost:18445"
 login = "/api/v1/identity/web/sessions"
 session = "/api/v1/identity/web/session"
 
@@ -22,7 +22,7 @@ def context(name=None):
 def call(ctx, method, path, body=None, cookie=None, extra=None):
     conn = http.client.HTTPSConnection("localhost", 18444, context=ctx, timeout=5)
     headers = {
-        "Host": "identity.example.test",
+        "Host": "localhost:18445",
         "Content-Type": "application/json",
         "X-RSuite-CSRF": "1",
         "X-Forwarded-For": "192.0.2.96",
