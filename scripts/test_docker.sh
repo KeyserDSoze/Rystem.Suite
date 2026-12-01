@@ -41,6 +41,7 @@ s3_port=$("${test_compose[@]}" port object-storage 8333 | sed 's/.*://')
 curl -fsS "http://127.0.0.1:$api_port/healthz" | grep -q '"status":"ok"'
 curl -fsS "http://127.0.0.1:$api_port/readyz" | grep -q '"status":"ready"'
 # Fixture values are explicitly test-only. They never represent production credentials.
+echo "Checking PostgreSQL and Valkey authentication"
 pg() {
   "${test_compose[@]}" exec -T postgres sh -ec 'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -At' <<< "$1"
 }
@@ -52,10 +53,12 @@ test "$(vk SET rsuite:smoke persisted)" = OK
 if "${test_compose[@]}" exec -T postgres sh -ec 'PGPASSWORD=incorrect psql -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "select 1"' >/dev/null 2>&1; then
   echo "unexpected PostgreSQL authentication success"; exit 1
 fi
-"${test_compose[@]}" exec -T valkey valkey-cli PING | grep -q NOAUTH
+"${test_compose[@]}" exec -T valkey valkey-cli PING 2>&1 | grep -q NOAUTH
+echo "Checking authenticated JetStream"
 python3 scripts/nats_smoke.py "$nats_port" write
 export AWS_ACCESS_KEY_ID=rsuite-dev-access AWS_SECRET_ACCESS_KEY=rsuite-dev-object-secret AWS_DEFAULT_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true AWS_PAGER="" AWS_REQUEST_CHECKSUM_CALCULATION=when_required AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
 aws_s3() { aws --endpoint-url "http://127.0.0.1:$s3_port" s3api "$@"; }
+echo "Checking signed and anonymous S3 requests"
 aws_s3 create-bucket --bucket rsuite-smoke >/dev/null
 printf 'persistent object proof' > "$tmp/input"
 aws_s3 put-object --bucket rsuite-smoke --key proof --body "$tmp/input" >/dev/null

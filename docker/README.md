@@ -23,3 +23,5 @@ docker compose --env-file docker/.env -f docker/compose.yml down -v
 ```
 
 Isolated smoke suite (bash, Python 3, AWS CLI v2, Docker Compose v2): `bash scripts/test_docker.sh`. Uses a unique project, sample-only credentials, ephemeral loopback test ports and cleans up its own volumes. It validates topology, authentication, durable JetStream and PostgreSQL state, Valkey AOF and S3 object bytes across recreation. A single host is not HA or a production-ready deployment.
+
+PostgreSQL initializes new data volumes with SCRAM authentication for both host and local connections. Existing volumes retain their original pg_hba.conf; inspect and migrate the rules explicitly with a backup and verified administrator access rather than deleting the volume. SeaweedFS mini exposes internal management endpoints on the Compose network: keep this environment trusted and local; production network isolation and S3-only access are required in #8/#40.
