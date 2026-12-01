@@ -56,7 +56,16 @@ async fn one_database_per_org_schema_upgrade_and_isolation() {
     sqlx::query("UPDATE r_suite.organization_identity SET organization_id=$1::uuid")
         .bind(b.to_string()).execute(&mut broken).await.unwrap();
     assert!(fleet.upgrade(a).await.is_err());
-    fleet.upgrade(b).await.unwrap();
+    let mut legacy = PgConnection::connect_with(&admin.clone().database(DatabaseNames::new(b).database())).await.unwrap();
+    sqlx::raw_sql("DELETE FROM r_suite.schema_migrations WHERE application IN ('mail','drive','connect'); DROP SCHEMA mail; DROP SCHEMA drive; DROP SCHEMA connect;")
+        .execute(&mut legacy).await.unwrap();
+    legacy.close().await.unwrap();
+    let page = fleet.upgrade_page(Some(OrganizationId::from_bytes([60;16]).unwrap()),2).await.unwrap();
+    assert_eq!(page.len(),2);
+    assert_eq!(page[0].0,a);
+    assert!(page[0].1.is_err());
+    assert_eq!(page[1].0,b);
+    assert!(page[1].1.is_ok());
     assert!(TenantDatabase::resolve(catalog.pool(),a).await.is_err());
     assert!(TenantDatabase::resolve(catalog.pool(),b).await.is_ok());
     sqlx::query("UPDATE r_suite.organization_identity SET organization_id=$1::uuid")
@@ -72,5 +81,6 @@ async fn one_database_per_org_schema_upgrade_and_isolation() {
     broken.close().await.unwrap();
     fleet.upgrade(a).await.unwrap();
     fleet.upgrade(a).await.unwrap();
+    assert!(fleet.upgrade_page(None,0).await.is_err());
     assert!(TenantDatabase::resolve(catalog.pool(),a).await.is_ok());
 }

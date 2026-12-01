@@ -1,5 +1,6 @@
 //! Single-cluster provisioning primitive. Only a trusted worker may use this module.
 
+use crate::schemas::{apply_baseline, BASELINE_VERSION};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use r_i_domain::OrganizationId;
 use ring::{digest, hmac, pbkdf2, rand};
@@ -60,9 +61,11 @@ impl TenantDatabase {
     async fn require_active(&self) -> Result<(), ProvisioningError> {
         let allowed: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM identity.organizations WHERE id=$1::uuid
-             AND lifecycle_state='active' AND provisioning_state='ready')",
+             AND lifecycle_state='active' AND provisioning_state='ready'
+             AND schema_version=$2 AND schema_last_result='ready')",
         )
         .bind(self.id.to_string())
+        .bind(BASELINE_VERSION)
         .fetch_one(&self.catalog)
         .await
         .map_err(|_| ProvisioningError::CatalogUnavailable)?;
@@ -190,11 +193,14 @@ impl Provisioner {
         let result = self.prepare(id, secret).await;
         let outcome = if result.is_ok() { "ready" } else { "failed" };
         sqlx::query(
-            "UPDATE identity.organizations SET provisioning_state=$2, updated_at=now()
+            "UPDATE identity.organizations SET provisioning_state=$2, updated_at=now(),
+             schema_version=CASE WHEN $2='ready' THEN $3 ELSE 0 END,
+             schema_last_result=CASE WHEN $2='ready' THEN 'ready' ELSE 'pending' END
              WHERE id=$1::uuid",
         )
         .bind(id.to_string())
         .bind(outcome)
+        .bind(BASELINE_VERSION)
         .execute(&mut *tx)
         .await
         .map_err(|_| ProvisioningError::CatalogUnavailable)?;
@@ -339,6 +345,9 @@ impl Provisioner {
         if !marker {
             return Err(ProvisioningError::IdentityMismatch);
         }
+        apply_baseline(&mut tx, id)
+            .await
+            .map_err(|_| ProvisioningError::Infrastructure)?;
         for ddl in [
             format!("GRANT USAGE ON SCHEMA r_suite TO {}", names.runtime_role()),
             format!(
