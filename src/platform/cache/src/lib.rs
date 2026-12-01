@@ -181,15 +181,12 @@ impl RateLimiter {
             if unhealthy.load(Ordering::Acquire) {
                 return Err(LimitError::Unavailable);
             }
-            match tokio::time::timeout(DEADLINE, command.query_async::<(i64, i64)>(&mut conn))
-                .await
+            match tokio::time::timeout(DEADLINE, command.query_async::<(i64, i64)>(&mut conn)).await
             {
                 Ok(Ok((1, 0))) => Ok(Decision::Allowed),
-                Ok(Ok((0, wait))) if (1..=86_400_000).contains(&wait) => {
-                    Ok(Decision::Denied {
-                        retry_after_ms: wait as u64,
-                    })
-                }
+                Ok(Ok((0, wait))) if (1..=86_400_000).contains(&wait) => Ok(Decision::Denied {
+                    retry_after_ms: wait as u64,
+                }),
                 _ => {
                     unhealthy.store(true, Ordering::Release);
                     Err(LimitError::Unavailable)
