@@ -50,3 +50,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Compose topology and persistence contracts
         run: bash scripts/test_docker.sh
+  catalog-red:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Resolve lockfile for RED
+        run: |
+          cargo generate-lockfile
+          cat Cargo.lock
+      - name: RED catalog contract
+        run: cargo test --locked -p r-suite-postgres --test catalog_contract
