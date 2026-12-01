@@ -61,15 +61,10 @@ async fn admission_protects_login_and_recovery_before_side_effects() {
     assert!(b.reset_password(other,reset.token(),"short").await.is_err());
     assert!(matches!(a.reset_password(ip,reset.token(),"fixture new valid passphrase").await,Err(AdmissionError::Throttled{..})));
     assert_eq!(raw.authenticate(session.token()).await.unwrap(),id);
-    // The test runner supplies a stopped fixture connection via a sentinel
-    // file handshake, so no additional Redis test dependency is needed.
-    let stop=std::path::PathBuf::from(std::env::var("R_SUITE_TEST_VALKEY_STOP").unwrap());
-    std::fs::write(&stop,b"stop").unwrap();
-    for _ in 0..100 {
-        if stop.with_extension("stopped").exists(){break;}
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    assert!(stop.with_extension("stopped").exists());
+    // Only the isolated Valkey fixture is stopped, not a shared service.
+    let client=redis::Client::open(url.as_str()).unwrap();
+    let mut conn=client.get_multiplexed_async_connection().await.unwrap();
+    let _:Result<(),_>=redis::cmd("SHUTDOWN").arg("NOSAVE").query_async(&mut conn).await;
     assert!(matches!(a.login(ip,"new-unknown",original,3600).await,Err(AdmissionError::Unavailable)));
     assert!(matches!(b.request_reset(other,"new-unknown",ttl).await,Err(AdmissionError::Unavailable)));
     assert_eq!(raw.authenticate(session.token()).await.unwrap(),id);

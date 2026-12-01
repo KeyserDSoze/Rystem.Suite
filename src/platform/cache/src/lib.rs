@@ -27,6 +27,9 @@ pub enum Operation {
     Login,
     Recovery,
     Verification,
+    VerificationAccount,
+    VerificationComplete,
+    RecoveryComplete,
 }
 
 impl Operation {
@@ -35,6 +38,9 @@ impl Operation {
             Self::Login => "login",
             Self::Recovery => "recovery",
             Self::Verification => "verification",
+            Self::VerificationAccount => "verification-account",
+            Self::VerificationComplete => "verification-complete",
+            Self::RecoveryComplete => "recovery-complete",
         }
     }
 }

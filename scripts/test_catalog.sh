@@ -14,6 +14,7 @@ cleanup() {
   fi
   if [ "$status" -ne 0 ]; then docker logs "$cid" >&2 || true; fi
   docker rm -f "$cid" >/dev/null 2>&1 || true
+  if [ -n "${valkey_cid:-}" ]; then docker rm -f "$valkey_cid" >/dev/null 2>&1 || true; fi
   if [ -n "${secret_dir:-}" ]; then rm -rf "$secret_dir"; fi
   return "$status"
 }
@@ -159,3 +160,14 @@ cargo test --locked -p r-i-infrastructure --test invitation_repository_contract 
 cargo test --locked -p r-i-infrastructure --test authentication_contract credentials_and_sessions_fail_closed -- --ignored --exact
 
 cargo test --locked -p r-i-infrastructure --test recovery_contract verified_binding_and_password_reset_are_atomic -- --ignored --exact
+
+# Joint PostgreSQL/Valkey contract. The test shuts down only this fixture.
+valkey_cid="$(docker run -d -p 127.0.0.1::6379 valkey/valkey:8.1.12-alpine valkey-server --requirepass admission-fixture-only --maxmemory 128mb --maxmemory-policy noeviction --appendonly yes --appendfsync always)"
+for i in {1..30}; do
+  if docker exec -e REDISCLI_AUTH=admission-fixture-only "$valkey_cid" valkey-cli PING | grep -qx PONG; then break; fi
+  sleep 1
+done
+docker exec -e REDISCLI_AUTH=admission-fixture-only "$valkey_cid" valkey-cli PING | grep -qx PONG
+valkey_port="$(docker port "$valkey_cid" 6379/tcp | sed 's/.*://')"
+export R_SUITE_TEST_VALKEY_URL="redis://:admission-fixture-only@127.0.0.1:$valkey_port/0"
+cargo test --locked -p r-i-infrastructure --test admission_contract admission_protects_login_and_recovery_before_side_effects -- --ignored --exact

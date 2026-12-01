@@ -15,3 +15,5 @@ r-suite-cache = { path = "../../../platform/cache" }
 r-suite-postgres = { path = "../../../platform/postgres" }
 sqlx.workspace = true
 
+[dev-dependencies]
+redis = { version = "=0.32.7", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-webpki-roots"] }

@@ -1041,6 +1041,7 @@ dependencies = [
  "r-i-domain",
  "r-suite-cache",
  "r-suite-postgres",
+ "redis",
  "ring",
  "sqlx",
  "tokio",
