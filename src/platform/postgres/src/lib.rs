@@ -95,3 +95,5 @@ pub mod router;
 
 pub mod secrets;
 pub mod worker;
+
+pub mod schemas;
