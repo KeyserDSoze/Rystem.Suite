@@ -18,7 +18,8 @@ assert.ok(chrome && home && profile && ["untrusted", "trusted"].includes(mode));
 const browser = spawn(chrome, [
   "--headless=new", "--no-sandbox", "--disable-dev-shm-usage",
   "--disable-background-networking", "--no-first-run", "--no-default-browser-check",
-  "--no-proxy-server", "--remote-debugging-pipe", "--user-data-dir=" + profile,
+  "--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost",
+  "--remote-debugging-pipe", "--user-data-dir=" + profile,
   "about:blank",
 ], { env: { ...process.env, HOME: home, XDG_DATA_HOME: home + "/.local/share" },
   stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
@@ -139,7 +140,7 @@ try {
   console.error("Browser contract failed: " + (error instanceof Error ? error.message : "unknown"));
   process.exitCode = 1;
 } finally {
-  if (server) server.close();
+  if (server) { server.close(); server.closeAllConnections(); }
   if (browser.exitCode === null && browser.signalCode === null) {
     const exited = once(browser, "exit").catch(() => {});
     browser.kill("SIGTERM");

@@ -13,7 +13,7 @@ rotation_edge_stop() {
 rotation_request() {
   local path="$1"
   shift
-  curl -sS --noproxy '*' --cacert "$tmp/edge.pem" --max-time 5 \
+  curl -sS --noproxy '*' --cacert "$tmp/edge-ca.pem" --max-time 5 \
     -H "${ROTATION_CSRF_HEADER-X-RSuite-CSRF: 1}" -o /dev/null -w '%{http_code}' "$@" "https://localhost:18445$path"
 }
 rotation_request_without_csrf() {
