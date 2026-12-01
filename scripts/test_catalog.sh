@@ -157,3 +157,5 @@ cargo test --locked -p r-suite-postgres --test license_contract licenses_enforce
 cargo test --locked -p r-i-infrastructure --test invitation_repository_contract invitation_expiry_recipient_race_and_atomic_membership -- --ignored --exact
 
 cargo test --locked -p r-i-infrastructure --test authentication_contract credentials_and_sessions_fail_closed -- --ignored --exact
+
+cargo test --locked -p r-i-infrastructure --test recovery_contract verified_binding_and_password_reset_are_atomic -- --ignored --exact

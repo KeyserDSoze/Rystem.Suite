@@ -87,3 +87,5 @@ pub mod principals;
 pub mod invitations;
 
 pub mod authentication;
+
+pub mod recovery;
