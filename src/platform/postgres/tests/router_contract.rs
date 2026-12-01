@@ -4,7 +4,7 @@ use r_suite_postgres::{
     router::{PoolRouter, RouterConfig, RouterError},
     CatalogPool, PoolConfig,
 };
-use sqlx::postgres::PgConnectOptions;
+use sqlx::{postgres::PgConnectOptions, Connection};
 use std::{str::FromStr, time::Duration};
 
 fn id(n: u8) -> OrganizationId {
@@ -45,7 +45,7 @@ async fn bounded_router_reuses_evicts_and_fails_closed() {
             .bind(org.to_string()).execute(catalog.pool()).await.unwrap();
     }
     let router = PoolRouter::new(
-        catalog.pool().clone(), admin, RouterConfig::new(2, 1, Duration::from_millis(150)).unwrap(),
+        catalog.pool().clone(), admin.clone(), RouterConfig::new(2, 1, Duration::from_millis(150)).unwrap(),
     ).unwrap();
     let (a1, a2) = tokio::join!(router.get(a, sa), router.get(a, sa));
     let a1 = a1.unwrap();
@@ -75,7 +75,18 @@ async fn bounded_router_reuses_evicts_and_fails_closed() {
     router.evict(c).await.unwrap();
     assert!(c1.is_closed());
     assert_eq!(router.len().await, 0);
+    // Rotation is an explicit trusted operation; old cached handles are closed.
     let a3 = router.get(a, sa).await.unwrap();
+    router.evict(a).await.unwrap();
+    assert!(a3.is_closed());
+    let new_secret = "fixture-secret-ROTATED-012345678901234567890123456789";
+    let mut conn = sqlx::PgConnection::connect_with(&admin).await.unwrap();
+    let role = r_suite_postgres::provisioning::DatabaseNames::new(a);
+    sqlx::query(&format!("ALTER ROLE {} PASSWORD '{}'", role.runtime_role(), new_secret))
+        .execute(&mut conn).await.unwrap();
+    conn.close().await.unwrap();
+    assert!(router.get(a, sa).await.is_err());
+    let a3 = router.get(a, new_secret).await.unwrap();
     router.shutdown().await.unwrap();
     assert!(a3.is_closed());
     assert!(matches!(router.get(a, sa).await, Err(RouterError::Shutdown)));
