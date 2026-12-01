@@ -5,3 +5,5 @@ PgOrganizationRepository implements the application insert and read ports over a
 Insert only accepts new pending/pending aggregates. Lifecycle mutation, optimistic concurrency, authorized endpoints and atomic event outbox are #13/#6, not part of this adapter. No direct SQL calls from the domain or application. Integration tests run through scripts/test_catalog.sh.
 
 PgIdentityRepository stores global principals, memberships and atomic mutation audit in the existing shared identity schema. All membership mutations lock the principal first; enrollment additionally checks the organization lifecycle under lock. Duplicate active membership is idempotent and disabled membership is not resurrected. Selection uses one SQL join and fails closed; existing sessions need separate revocation. No new database.
+
+PgInvitationService provides internal issue/accept/revoke with 256-bit random tokens, digest-only storage, verified email registry and atomic membership/audit. No plaintext token logging or durable outbox. Owner fixture seeds existing verified bindings; actual verification and delivery are #76. No public API or account creation by invite yet.
