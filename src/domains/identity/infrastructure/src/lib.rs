@@ -81,3 +81,5 @@ fn map_insert_error(error: sqlx::Error) -> RepositoryError {
     }
     RepositoryError::Unavailable
 }
+
+pub mod principals;

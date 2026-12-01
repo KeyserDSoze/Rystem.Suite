@@ -149,3 +149,5 @@ test "$(catalog_sql "SELECT count(*) FROM subscriptions.activation_events WHERE 
 test "$(catalog_sql "SELECT count(*) FROM pg_roles WHERE rolname='rs_rd_$suffix'")" = 0
 echo "Real worker automatically provisioned only the approved Free mail product."
 rm -rf "$secret_dir"
+
+cargo test --locked -p r-i-infrastructure --test principal_repository_contract principals_memberships_and_selection_are_isolated -- --ignored --exact
