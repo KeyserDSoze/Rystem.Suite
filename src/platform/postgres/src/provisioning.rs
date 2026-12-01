@@ -1,1 +1,412 @@
-//! RED: organization database provisioning.
+//! Single-cluster provisioning primitive. Only a trusted worker may use this module.
+
+use base64::{engine::general_purpose::STANDARD, Engine};
+use r_i_domain::OrganizationId;
+use ring::{digest, hmac, pbkdf2, rand};
+use sqlx::{
+    postgres::{PgConnectOptions, PgPoolOptions},
+    ConnectOptions, Connection, PgConnection, PgPool,
+};
+use std::{num::NonZeroU32, time::Duration};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProvisioningError {
+    InvalidConfiguration,
+    CatalogUnavailable,
+    NotRoutable,
+    Infrastructure,
+    IdentityMismatch,
+}
+
+#[derive(Debug, Clone)]
+pub struct DatabaseNames {
+    database: String,
+    runtime_role: String,
+}
+
+impl DatabaseNames {
+    pub fn new(id: OrganizationId) -> Self {
+        let suffix = id.to_string().replace('-', "");
+        Self {
+            database: format!("rs_org_{suffix}"),
+            runtime_role: format!("rs_app_{suffix}"),
+        }
+    }
+
+    pub fn database(&self) -> &str {
+        &self.database
+    }
+
+    pub fn runtime_role(&self) -> &str {
+        &self.runtime_role
+    }
+}
+
+pub struct TenantDatabase {
+    id: OrganizationId,
+    catalog: PgPool,
+}
+
+impl TenantDatabase {
+    pub async fn resolve(catalog: &PgPool, id: OrganizationId) -> Result<Self, ProvisioningError> {
+        let tenant = Self {
+            id,
+            catalog: catalog.clone(),
+        };
+        tenant.require_active().await?;
+        Ok(tenant)
+    }
+
+    async fn require_active(&self) -> Result<(), ProvisioningError> {
+        let allowed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM identity.organizations WHERE id=$1::uuid
+             AND lifecycle_state='active' AND provisioning_state='ready')",
+        )
+        .bind(self.id.to_string())
+        .fetch_one(&self.catalog)
+        .await
+        .map_err(|_| ProvisioningError::CatalogUnavailable)?;
+        if !allowed {
+            return Err(ProvisioningError::NotRoutable);
+        }
+        Ok(())
+    }
+
+    /// Check catalog on each acquisition of a new pool; callers must close it.
+    /// No pooling cache or automatic fallback across organizations.
+    pub async fn connect(
+        &self,
+        cluster: PgConnectOptions,
+        secret: &str,
+        max_connections: u32,
+    ) -> Result<PgPool, ProvisioningError> {
+        self.require_active().await?;
+        self.connect_verified(cluster, secret, max_connections).await
+    }
+
+    async fn connect_verified(
+        &self,
+        cluster: PgConnectOptions,
+        secret: &str,
+        max_connections: u32,
+    ) -> Result<PgPool, ProvisioningError> {
+        if !(1..=4).contains(&max_connections) || !valid_secret(secret) {
+            return Err(ProvisioningError::InvalidConfiguration);
+        }
+        let names = DatabaseNames::new(self.id);
+        let options = cluster
+            .database(names.database())
+            .username(names.runtime_role())
+            .password(secret)
+            .disable_statement_logging();
+        let pool = PgPoolOptions::new()
+            .max_connections(max_connections)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect_with(options)
+            .await
+            .map_err(|_| ProvisioningError::Infrastructure)?;
+        let valid: Result<bool, _> = sqlx::query_scalar(
+            "SELECT current_database()=$1 AND current_user=$2
+             AND session_user=current_user
+             AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)
+             AND NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member=pg_roles.oid)
+             AND EXISTS (SELECT 1 FROM r_suite.organization_identity
+                         WHERE singleton AND organization_id=$3::uuid)
+             FROM pg_roles WHERE rolname=current_user",
+        )
+        .bind(names.database())
+        .bind(names.runtime_role())
+        .bind(self.id.to_string())
+        .fetch_one(&pool)
+        .await;
+        if !matches!(valid, Ok(true)) {
+            pool.close().await;
+            return Err(ProvisioningError::IdentityMismatch);
+        }
+        Ok(pool)
+    }
+}
+
+pub struct Provisioner {
+    catalog: PgPool,
+    cluster: PgConnectOptions,
+}
+
+impl Provisioner {
+    pub fn new(catalog: PgPool, cluster: PgConnectOptions) -> Self {
+        Self {
+            catalog,
+            cluster: cluster.disable_statement_logging(),
+        }
+    }
+
+    /// Serialize attempts for one immutable ID using a catalog row lock.
+    /// The caller supplies the same externally managed secret on retry.
+    pub async fn provision(
+        &self,
+        id: OrganizationId,
+        secret: &str,
+    ) -> Result<TenantDatabase, ProvisioningError> {
+        if !valid_secret(secret) {
+            return Err(ProvisioningError::InvalidConfiguration);
+        }
+        let mut tx = self
+            .catalog
+            .begin()
+            .await
+            .map_err(|_| ProvisioningError::CatalogUnavailable)?;
+        let state: Option<(String, String)> = sqlx::query_as(
+            "SELECT lifecycle_state, provisioning_state FROM identity.organizations
+             WHERE id=$1::uuid FOR UPDATE",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| ProvisioningError::CatalogUnavailable)?;
+        let Some((lifecycle, provisioning)) = state else {
+            return Err(ProvisioningError::NotRoutable);
+        };
+        if !matches!(lifecycle.as_str(), "pending" | "active") {
+            return Err(ProvisioningError::NotRoutable);
+        }
+        let tenant = TenantDatabase {
+            id,
+            catalog: self.catalog.clone(),
+        };
+        if provisioning == "ready" {
+            let pool = tenant
+                .connect_verified(self.cluster.clone(), secret, 1)
+                .await?;
+            pool.close().await;
+            tx.commit()
+                .await
+                .map_err(|_| ProvisioningError::CatalogUnavailable)?;
+            return Ok(tenant);
+        }
+        if lifecycle != "pending" {
+            return Err(ProvisioningError::NotRoutable);
+        }
+        let result = self.prepare(id, secret).await;
+        let outcome = if result.is_ok() { "ready" } else { "failed" };
+        sqlx::query(
+            "UPDATE identity.organizations SET provisioning_state=$2, updated_at=now()
+             WHERE id=$1::uuid",
+        )
+        .bind(id.to_string())
+        .bind(outcome)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ProvisioningError::CatalogUnavailable)?;
+        sqlx::query(
+            "INSERT INTO identity.provisioning_attempts (organization_id,outcome)
+             VALUES ($1::uuid,$2)",
+        )
+        .bind(id.to_string())
+        .bind(outcome)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ProvisioningError::CatalogUnavailable)?;
+        tx.commit()
+            .await
+            .map_err(|_| ProvisioningError::CatalogUnavailable)?;
+        result?;
+        Ok(tenant)
+    }
+
+    async fn prepare(&self, id: OrganizationId, secret: &str) -> Result<(), ProvisioningError> {
+        let names = DatabaseNames::new(id);
+        let options = self.cluster.clone().database("postgres");
+        let mut conn = open(&options).await?;
+        let trusted: bool = sqlx::query_scalar(
+            "SELECT current_user='rsuite_provisioner' AND session_user=current_user
+             AND rolcreatedb AND rolcreaterole AND NOT (rolsuper OR rolreplication OR rolbypassrls)
+             FROM pg_roles WHERE rolname=current_user",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .map_err(|_| ProvisioningError::Infrastructure)?;
+        if !trusted {
+            return Err(ProvisioningError::IdentityMismatch);
+        }
+        let role_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=$1)")
+            .bind(names.runtime_role())
+            .fetch_one(&mut conn)
+            .await
+            .map_err(|_| ProvisioningError::Infrastructure)?;
+        if !role_exists {
+            // Only UUID-derived identifiers and a SCRAM verifier generated by ring enter DDL.
+            let verifier = scram_verifier(secret)?;
+            let ddl = format!(
+                "CREATE ROLE {} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '{}'",
+                names.runtime_role(), verifier
+            );
+            execute(&mut conn, &ddl).await?;
+        }
+        let role_ok: bool = sqlx::query_scalar(
+            "SELECT rolcanlogin AND NOT (rolsuper OR rolcreatedb OR rolcreaterole
+             OR rolreplication OR rolbypassrls OR rolinherit)
+             AND NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member=pg_roles.oid)
+             FROM pg_roles WHERE rolname=$1",
+        )
+        .bind(names.runtime_role())
+        .fetch_one(&mut conn)
+        .await
+        .map_err(|_| ProvisioningError::Infrastructure)?;
+        if !role_ok {
+            return Err(ProvisioningError::IdentityMismatch);
+        }
+        let owned: Option<bool> = sqlx::query_scalar(
+            "SELECT pg_get_userbyid(datdba)=current_user FROM pg_database WHERE datname=$1",
+        )
+        .bind(names.database())
+        .fetch_optional(&mut conn)
+        .await
+        .map_err(|_| ProvisioningError::Infrastructure)?;
+        match owned {
+            None => {
+                execute(
+                    &mut conn,
+                    &format!("CREATE DATABASE {} WITH ALLOW_CONNECTIONS false", names.database()),
+                )
+                .await?;
+            }
+            Some(true) => {}
+            Some(false) => return Err(ProvisioningError::IdentityMismatch),
+        }
+        execute(
+            &mut conn,
+            &format!("REVOKE ALL ON DATABASE {} FROM PUBLIC", names.database()),
+        )
+        .await?;
+        execute(
+            &mut conn,
+            &format!(
+                "GRANT CONNECT ON DATABASE {} TO {}",
+                names.database(), names.runtime_role()
+            ),
+        )
+        .await?;
+        execute(
+            &mut conn,
+            &format!("ALTER DATABASE {} ALLOW_CONNECTIONS true", names.database()),
+        )
+        .await?;
+        conn.close()
+            .await
+            .map_err(|_| ProvisioningError::Infrastructure)?;
+
+        let mut conn = open(&self.cluster.clone().database(names.database())).await?;
+        let mut tx = conn
+            .begin()
+            .await
+            .map_err(|_| ProvisioningError::Infrastructure)?;
+        for ddl in [
+            "REVOKE ALL ON SCHEMA public FROM PUBLIC",
+            "CREATE SCHEMA IF NOT EXISTS r_suite",
+            "REVOKE ALL ON SCHEMA r_suite FROM PUBLIC",
+            "CREATE TABLE IF NOT EXISTS r_suite.organization_identity (
+                singleton boolean PRIMARY KEY CHECK (singleton),
+                organization_id uuid NOT NULL)",
+            "CREATE SCHEMA IF NOT EXISTS identity",
+            "REVOKE ALL ON SCHEMA identity FROM PUBLIC",
+        ] {
+            sqlx::query(ddl)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| ProvisioningError::Infrastructure)?;
+        }
+        sqlx::query(
+            "INSERT INTO r_suite.organization_identity VALUES (true,$1::uuid)
+             ON CONFLICT (singleton) DO NOTHING",
+        )
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ProvisioningError::Infrastructure)?;
+        let marker: bool = sqlx::query_scalar(
+            "SELECT organization_id=$1::uuid FROM r_suite.organization_identity WHERE singleton",
+        )
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| ProvisioningError::Infrastructure)?;
+        if !marker {
+            return Err(ProvisioningError::IdentityMismatch);
+        }
+        for ddl in [
+            format!("GRANT USAGE ON SCHEMA r_suite TO {}", names.runtime_role()),
+            format!("GRANT SELECT ON r_suite.organization_identity TO {}", names.runtime_role()),
+        ] {
+            sqlx::query(&ddl)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| ProvisioningError::Infrastructure)?;
+        }
+        tx.commit()
+            .await
+            .map_err(|_| ProvisioningError::Infrastructure)?;
+        conn.close()
+            .await
+            .map_err(|_| ProvisioningError::Infrastructure)?;
+        let tenant = TenantDatabase {
+            id,
+            catalog: self.catalog.clone(),
+        };
+        let pool = tenant
+            .connect_verified(self.cluster.clone(), secret, 1)
+            .await?;
+        pool.close().await;
+        Ok(())
+    }
+}
+
+async fn open(options: &PgConnectOptions) -> Result<PgConnection, ProvisioningError> {
+    tokio::time::timeout(Duration::from_secs(5), PgConnection::connect_with(options))
+        .await
+        .map_err(|_| ProvisioningError::Infrastructure)?
+        .map_err(|_| ProvisioningError::Infrastructure)
+}
+
+async fn execute(conn: &mut PgConnection, ddl: &str) -> Result<(), ProvisioningError> {
+    sqlx::query(ddl)
+        .execute(conn)
+        .await
+        .map_err(|_| ProvisioningError::Infrastructure)?;
+    Ok(())
+}
+
+fn valid_secret(secret: &str) -> bool {
+    (32..=128).contains(&secret.len())
+        && secret
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// PostgreSQL SCRAM verifier serialization using ring's reviewed primitives.
+/// ASCII-only input avoids SASLprep ambiguity. A verifier is sensitive, not a log value.
+fn scram_verifier(secret: &str) -> Result<String, ProvisioningError> {
+    use rand::SecureRandom;
+    let mut salt = [0u8; 16];
+    rand::SystemRandom::new()
+        .fill(&mut salt)
+        .map_err(|_| ProvisioningError::Infrastructure)?;
+    let iterations = NonZeroU32::new(32768).unwrap();
+    let mut salted = [0u8; 32];
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        iterations,
+        &salt,
+        secret.as_bytes(),
+        &mut salted,
+    );
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &salted);
+    let client = hmac::sign(&key, b"Client Key");
+    let stored = digest::digest(&digest::SHA256, client.as_ref());
+    let server = hmac::sign(&key, b"Server Key");
+    Ok(format!(
+        "SCRAM-SHA-256${iterations}:{}${}:{}",
+        STANDARD.encode(salt),
+        STANDARD.encode(stored.as_ref()),
+        STANDARD.encode(server.as_ref())
+    ))
+}

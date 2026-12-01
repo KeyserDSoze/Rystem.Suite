@@ -967,7 +967,9 @@ dependencies = [
 name = "r-suite-postgres"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "r-i-domain",
+ "ring",
  "sqlx",
  "tokio",
 ]

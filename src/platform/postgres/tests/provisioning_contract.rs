@@ -42,9 +42,19 @@ async fn two_organizations_retry_and_isolate() {
         .execute(&mut conn).await.unwrap();
     conn.close().await.unwrap();
     let ta = worker.provision(a, secret_a).await.unwrap();
+    let unavailable = Provisioner::new(catalog.pool().clone(), admin.clone().port(1));
+    assert!(unavailable.provision(b, secret_b).await.is_err());
+    let failed: String = sqlx::query_scalar("SELECT provisioning_state FROM identity.organizations WHERE id=$1::uuid")
+        .bind(b.to_string()).fetch_one(catalog.pool()).await.unwrap();
+    assert_eq!(failed, "failed");
     let tb = worker.provision(b, secret_b).await.unwrap();
     worker.provision(a, secret_a).await.unwrap();
     assert!(worker.provision(a, secret_b).await.is_err());
+    assert!(TenantDatabase::resolve(catalog.pool(), a).await.is_err());
+    for org in [a, b] {
+        sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
+            .bind(org.to_string()).execute(catalog.pool()).await.unwrap();
+    }
     let pa = ta.connect(admin.clone(), secret_a, 1).await.unwrap();
     let pb = tb.connect(admin.clone(), secret_b, 1).await.unwrap();
     let identity_a: String = sqlx::query_scalar("SELECT organization_id::text FROM r_suite.organization_identity")
@@ -66,4 +76,8 @@ async fn two_organizations_retry_and_isolate() {
         .bind(a.to_string()).execute(catalog.pool()).await.unwrap();
     assert!(TenantDatabase::resolve(catalog.pool(), a).await.is_err());
     assert!(worker.provision(a, secret_a).await.is_err());
+    assert!(ta.connect(admin.clone(), secret_a, 1).await.is_err());
+    let outcomes: Vec<String> = sqlx::query_scalar("SELECT outcome FROM identity.provisioning_attempts WHERE organization_id=$1::uuid ORDER BY id")
+        .bind(b.to_string()).fetch_all(catalog.pool()).await.unwrap();
+    assert_eq!(outcomes, ["failed", "ready"]);
 }

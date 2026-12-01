@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+base64 = "=0.22.1"
+ring = "=0.17.14"
 r-i-domain = { path = "../../domains/identity/domain" }
 sqlx.workspace = true
 tokio.workspace = true
