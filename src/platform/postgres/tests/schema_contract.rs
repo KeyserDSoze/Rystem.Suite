@@ -130,13 +130,13 @@ async fn one_database_per_org_schema_upgrade_and_isolation() {
     .await
     .unwrap();
     sqlx::query(
-        "UPDATE r_suite.schema_migrations SET checksum='tampered' WHERE application='mail'",
+        "UPDATE r_suite.schema_migrations SET checksum='tampered' WHERE application='mail' AND version=1",
     )
     .execute(&mut broken)
     .await
     .unwrap();
     assert!(fleet.upgrade(a).await.is_err());
-    sqlx::query("UPDATE r_suite.schema_migrations SET checksum=$1 WHERE application='mail'")
+    sqlx::query("UPDATE r_suite.schema_migrations SET checksum=$1 WHERE application='mail' AND version=1")
         .bind(original)
         .execute(&mut broken)
         .await
