@@ -121,14 +121,22 @@ async fn application_roles_isolate_schemas_and_organizations() {
                 app.schema()
             );
             assert_eq!(
-                sqlx::query(&update).execute(&pool).await.unwrap().rows_affected(),
+                sqlx::query(&update)
+                    .execute(&pool)
+                    .await
+                    .unwrap()
+                    .rows_affected(),
                 1
             );
             let value: bool = sqlx::query_scalar(&read).fetch_one(&pool).await.unwrap();
             assert!(!value);
             let delete = format!("DELETE FROM {}.settings WHERE key='test'", app.schema());
             assert_eq!(
-                sqlx::query(&delete).execute(&pool).await.unwrap().rows_affected(),
+                sqlx::query(&delete)
+                    .execute(&pool)
+                    .await
+                    .unwrap()
+                    .rows_affected(),
                 1
             );
             let other = if app == Application::Identity {
