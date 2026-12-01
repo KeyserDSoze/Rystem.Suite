@@ -50,3 +50,9 @@ cargo test --locked -p r-suite-postgres --test provisioning_contract two_organiz
 cargo test --locked -p r-suite-postgres --test router_contract bounded_router_reuses_evicts_and_fails_closed -- --ignored --exact
 
 cargo test --locked -p r-i-infrastructure --test repository_contract real_repository_round_trip_conflicts_and_corrupt_state -- --ignored --exact
+
+secret_dir="$(mktemp -d)"
+chmod 700 "$secret_dir"
+export R_SUITE_TEST_SECRET_DIR="$secret_dir"
+cargo test --locked -p r-suite-postgres --test worker_contract worker_reconciles_and_recovers -- --ignored --exact
+rm -rf "$secret_dir"

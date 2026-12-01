@@ -92,3 +92,6 @@ pub async fn migrate_shared(url: &str) -> Result<(), CatalogError> {
 pub mod provisioning;
 
 pub mod router;
+
+pub mod worker;
+pub mod secrets;
