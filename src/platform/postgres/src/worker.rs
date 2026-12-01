@@ -1,9 +1,6 @@
 //! Durable, single-cluster organization reconciliation.
 
-use crate::{
-    provisioning::Provisioner,
-    secrets::SecretProvider,
-};
+use crate::{provisioning::Provisioner, secrets::SecretProvider};
 use r_i_domain::OrganizationId;
 use sqlx::{postgres::PgConnectOptions, PgPool};
 use std::time::Duration;
@@ -71,14 +68,20 @@ impl<S: SecretProvider> ProvisioningWorker<S> {
     /// Reconcile at most one due organization. A transaction-scoped lock
     /// serializes worker instances and releases automatically after a crash.
     pub async fn tick(&self) -> Result<Tick, WorkerError> {
-        let mut tx = self.catalog.begin().await.map_err(|_| WorkerError::CatalogUnavailable)?;
+        let mut tx = self
+            .catalog
+            .begin()
+            .await
+            .map_err(|_| WorkerError::CatalogUnavailable)?;
         let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
             .bind(0x5253554954450001_i64)
             .fetch_one(&mut *tx)
             .await
             .map_err(|_| WorkerError::CatalogUnavailable)?;
         if !locked {
-            tx.rollback().await.map_err(|_| WorkerError::CatalogUnavailable)?;
+            tx.rollback()
+                .await
+                .map_err(|_| WorkerError::CatalogUnavailable)?;
             return Ok(Tick::Busy);
         }
         let row: Option<(Vec<u8>, i32)> = sqlx::query_as(
@@ -94,11 +97,14 @@ impl<S: SecretProvider> ProvisioningWorker<S> {
         .await
         .map_err(|_| WorkerError::CatalogUnavailable)?;
         let Some((bytes, attempts)) = row else {
-            tx.commit().await.map_err(|_| WorkerError::CatalogUnavailable)?;
+            tx.commit()
+                .await
+                .map_err(|_| WorkerError::CatalogUnavailable)?;
             return Ok(Tick::Idle);
         };
-        let id = OrganizationId::from_bytes(bytes.try_into().map_err(|_| WorkerError::CorruptCatalog)?)
-            .map_err(|_| WorkerError::CorruptCatalog)?;
+        let id =
+            OrganizationId::from_bytes(bytes.try_into().map_err(|_| WorkerError::CorruptCatalog)?)
+                .map_err(|_| WorkerError::CorruptCatalog)?;
         let result = match self.secrets.load(id).await {
             Ok(secret) => match self.provisioner.provision(id, &secret).await {
                 Ok(_) => "ready",
@@ -124,7 +130,9 @@ impl<S: SecretProvider> ProvisioningWorker<S> {
         .execute(&mut *tx)
         .await
         .map_err(|_| WorkerError::CatalogUnavailable)?;
-        tx.commit().await.map_err(|_| WorkerError::CatalogUnavailable)?;
+        tx.commit()
+            .await
+            .map_err(|_| WorkerError::CatalogUnavailable)?;
         if result == "ready" {
             Ok(Tick::Ready(id))
         } else {

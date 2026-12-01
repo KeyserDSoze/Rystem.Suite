@@ -146,8 +146,12 @@ mod local {
         let random = SystemRandom::new();
         let mut bytes = [0; 32];
         let mut suffix = [0; 16];
-        random.fill(&mut bytes).map_err(|_| SecretError::Unavailable)?;
-        random.fill(&mut suffix).map_err(|_| SecretError::Unavailable)?;
+        random
+            .fill(&mut bytes)
+            .map_err(|_| SecretError::Unavailable)?;
+        random
+            .fill(&mut suffix)
+            .map_err(|_| SecretError::Unavailable)?;
         let value = URL_SAFE_NO_PAD.encode(bytes);
         let temp_path = root.join(format!(".{}.tmp", URL_SAFE_NO_PAD.encode(suffix)));
         let mut file = OpenOptions::new()
