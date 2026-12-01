@@ -36,7 +36,7 @@ async fn verified_binding_and_password_reset_are_atomic() {
     let next = "fixture replacement long passphrase";
     let later = "fixture final long passphrase";
     let ttl = ChallengeLifetime::new(600).unwrap();
-    let email = RecipientEmail::parse("Alice@EXAMPLE.COM").unwrap();
+    let email = RecipientEmail::parse("RecoveryAlice@EXAMPLE.COM").unwrap();
     for (id, handle) in [(alice, "recovery-alice"), (bob, "recovery-bob")] {
         sqlx::query(
             "INSERT INTO identity.principals(id,login_handle,display_name) VALUES($1::uuid,$2,$2)",
@@ -78,7 +78,7 @@ async fn verified_binding_and_password_reset_are_atomic() {
         .request_verification(a.token(), &email, ttl)
         .await
         .unwrap();
-    assert_eq!(proof.recipient(), "Alice@example.com");
+    assert_eq!(proof.recipient(), "RecoveryAlice@example.com");
     assert_eq!(proof.token().len(), 43);
     let digest: Vec<u8> = sqlx::query_scalar(
         "SELECT token_digest FROM identity.recovery_challenges WHERE id=$1::uuid",
@@ -105,7 +105,7 @@ async fn verified_binding_and_password_reset_are_atomic() {
         (x, y),
         (Ok(()), Err(RecoveryError::InvalidChallenge))
             | (Err(RecoveryError::InvalidChallenge), Ok(()))
-    ));
+    ), "one concurrent consumer must succeed: {x:?}, {y:?}");
     let stored: String = sqlx::query_scalar(
         "SELECT email FROM identity.verified_emails WHERE principal_id=$1::uuid",
     )
@@ -113,7 +113,7 @@ async fn verified_binding_and_password_reset_are_atomic() {
     .fetch_one(catalog.pool())
     .await
     .unwrap();
-    assert_eq!(stored, "Alice@example.com");
+    assert_eq!(stored, "RecoveryAlice@example.com");
     assert!(recovery
         .request_verification(
             a.token(),
@@ -142,7 +142,7 @@ async fn verified_binding_and_password_reset_are_atomic() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(reset.recipient(), "Alice@example.com");
+    assert_eq!(reset.recipient(), "RecoveryAlice@example.com");
     assert_eq!(
         recovery.verify_email(a.token(), reset.token()).await,
         Err(RecoveryError::InvalidChallenge)
@@ -159,7 +159,7 @@ async fn verified_binding_and_password_reset_are_atomic() {
         (x, y),
         (Ok(()), Err(RecoveryError::InvalidChallenge))
             | (Err(RecoveryError::InvalidChallenge), Ok(()))
-    ));
+    ), "one concurrent consumer must succeed: {x:?}, {y:?}");
     assert_eq!(
         recovery.reset_password(stale.token(), later).await,
         Err(RecoveryError::InvalidChallenge)
