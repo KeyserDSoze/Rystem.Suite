@@ -2,7 +2,10 @@
 
 use crate::provisioning::{ProvisioningError, TenantDatabase};
 use r_i_domain::OrganizationId;
-use ring::{hmac, rand::{SecureRandom, SystemRandom}};
+use ring::{
+    hmac,
+    rand::{SecureRandom, SystemRandom},
+};
 use sqlx::{postgres::PgConnectOptions, PgPool};
 use std::{collections::VecDeque, time::Duration};
 use tokio::sync::Mutex;
@@ -78,7 +81,10 @@ impl PoolRouter {
             .map_err(|_| RouterError::Unavailable)?;
         Ok(Self {
             catalog,
-            cluster: cluster.username("rsuite_router").password("").database("postgres"),
+            cluster: cluster
+                .username("rsuite_router")
+                .password("")
+                .database("postgres"),
             config,
             key: hmac::Key::new(hmac::HMAC_SHA256, &key),
             registry: Mutex::new(Registry::default()),
@@ -110,7 +116,10 @@ impl PoolRouter {
             if entry.pool.is_closed() {
                 self.close_at(&mut registry, index).await?;
             } else {
-                let entry = registry.entries.remove(index).expect("known registry index");
+                let entry = registry
+                    .entries
+                    .remove(index)
+                    .expect("known registry index");
                 let pool = entry.pool.clone();
                 registry.entries.push_back(entry);
                 return Ok(pool);
@@ -122,7 +131,11 @@ impl PoolRouter {
             self.close_at(&mut registry, 0).await?;
         }
         let pool = tenant
-            .connect(self.cluster.clone(), secret, self.config.connections_per_pool)
+            .connect(
+                self.cluster.clone(),
+                secret,
+                self.config.connections_per_pool,
+            )
             .await
             .map_err(|error| match error {
                 ProvisioningError::NotRoutable => RouterError::NotRoutable,
@@ -174,9 +187,12 @@ impl PoolRouter {
     }
 
     async fn close_at(&self, registry: &mut Registry, index: usize) -> Result<(), RouterError> {
-        tokio::time::timeout(self.config.close_timeout, registry.entries[index].pool.close())
-            .await
-            .map_err(|_| RouterError::Busy)?;
+        tokio::time::timeout(
+            self.config.close_timeout,
+            registry.entries[index].pool.close(),
+        )
+        .await
+        .map_err(|_| RouterError::Busy)?;
         registry.entries.remove(index);
         Ok(())
     }
