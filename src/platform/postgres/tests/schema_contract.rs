@@ -54,7 +54,7 @@ async fn one_database_per_org_schema_upgrade_and_isolation() {
             .fetch_one(&mut conn)
             .await
             .unwrap();
-        assert_eq!(count, 4);
+        assert_eq!(count, 6);
         conn.close().await.unwrap();
         let pool = TenantDatabase::resolve(catalog.pool(), id)
             .await
@@ -103,7 +103,7 @@ async fn one_database_per_org_schema_upgrade_and_isolation() {
         PgConnection::connect_with(&admin.clone().database(DatabaseNames::new(b).database()))
             .await
             .unwrap();
-    sqlx::raw_sql("DELETE FROM r_suite.schema_migrations WHERE application IN ('mail','drive','connect'); DROP SCHEMA mail; DROP SCHEMA drive; DROP SCHEMA connect;")
+    sqlx::raw_sql("DELETE FROM r_suite.schema_migrations WHERE application IN ('mail','drive','connect'); DROP TABLE mail.settings; DROP SCHEMA mail; DROP SCHEMA drive; DROP SCHEMA connect;")
         .execute(&mut legacy).await.unwrap();
     legacy.close().await.unwrap();
     let page = fleet

@@ -13,24 +13,60 @@ use std::time::Duration;
 pub const APP_SCHEMAS: [&str; 4] = ["identity", "mail", "drive", "connect"];
 pub const BASELINE_VERSION: i32 = 1;
 
-const MIGRATIONS: [(&str, &str); 4] = [
-    (
-        "identity",
-        include_str!("../organization-migrations/identity/0001_schema.sql"),
-    ),
-    (
-        "mail",
-        include_str!("../organization-migrations/mail/0001_schema.sql"),
-    ),
-    (
-        "drive",
-        include_str!("../organization-migrations/drive/0001_schema.sql"),
-    ),
-    (
-        "connect",
-        include_str!("../organization-migrations/connect/0001_schema.sql"),
-    ),
+pub const CURRENT_VERSION: i32 = 2;
+
+#[derive(Clone, Copy)]
+struct Migration {
+    application: &'static str,
+    version: i32,
+    sql: &'static str,
+}
+
+const MIGRATIONS: [Migration; 6] = [
+    Migration { application: "identity", version: 1, sql: include_str!("../organization-migrations/identity/0001_schema.sql") },
+    Migration { application: "mail", version: 1, sql: include_str!("../organization-migrations/mail/0001_schema.sql") },
+    Migration { application: "drive", version: 1, sql: include_str!("../organization-migrations/drive/0001_schema.sql") },
+    Migration { application: "connect", version: 1, sql: include_str!("../organization-migrations/connect/0001_schema.sql") },
+    Migration { application: "identity", version: 2, sql: include_str!("../organization-migrations/identity/0002_settings.sql") },
+    Migration { application: "mail", version: 2, sql: include_str!("../organization-migrations/mail/0002_settings.sql") },
 ];
+
+/// The reviewed release manifest is compiled in; no runtime-supplied SQL.
+pub struct MigrationRegistry {
+    migrations: &'static [Migration],
+}
+
+impl MigrationRegistry {
+    pub fn builtin() -> Self {
+        Self { migrations: &MIGRATIONS }
+    }
+
+    pub fn latest(&self, application: &str) -> Option<i32> {
+        self.migrations.iter().filter(|m| m.application == application).map(|m| m.version).max()
+    }
+
+    fn validate(&self) -> Result<(), SchemaError> {
+        let mut versions = std::collections::BTreeMap::new();
+        for migration in self.migrations {
+            if !APP_SCHEMAS.contains(&migration.application) || migration.sql.trim().is_empty() {
+                return Err(SchemaError::InvalidConfiguration);
+            }
+            let previous = versions.entry(migration.application).or_insert(0);
+            if migration.version != *previous + 1 {
+                return Err(SchemaError::InvalidConfiguration);
+            }
+            *previous = migration.version;
+        }
+        if versions.len() != APP_SCHEMAS.len() {
+            return Err(SchemaError::InvalidConfiguration);
+        }
+        Ok(())
+    }
+}
+
+fn checksum(script: &str) -> String {
+    STANDARD.encode(digest::digest(&digest::SHA256, script.as_bytes()).as_ref())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchemaError {
@@ -39,12 +75,15 @@ pub enum SchemaError {
     IdentityMismatch,
     MigrationFailed,
     ChecksumMismatch,
+    UnknownMigration,
+    InvalidHistory,
+    IncompatibleRelease,
     InvalidConfiguration,
 }
 
-/// Only trusted migrator connections can use this; all baseline DDL and
+/// Only trusted migrator connections can use this; all release DDL and
 /// ledger rows commit together in the organization database.
-pub(crate) async fn apply_baseline(
+pub(crate) async fn apply_release(
     tx: &mut Transaction<'_, Postgres>,
     id: OrganizationId,
 ) -> Result<(), SchemaError> {
@@ -79,32 +118,47 @@ pub(crate) async fn apply_baseline(
             .await
             .map_err(|_| SchemaError::MigrationFailed)?;
     }
-    for (application, script) in MIGRATIONS {
-        let checksum = STANDARD.encode(digest::digest(&digest::SHA256, script.as_bytes()).as_ref());
-        let installed: Option<String> = sqlx::query_scalar(
-            "SELECT checksum FROM r_suite.schema_migrations WHERE application=$1 AND version=1",
-        )
-        .bind(application)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|_| SchemaError::MigrationFailed)?;
-        if let Some(installed) = installed {
-            if installed != checksum {
-                return Err(SchemaError::ChecksumMismatch);
-            }
-        } else {
-            // Fixed, embedded SQL only; no identifier or statement from the caller.
-            sqlx::raw_sql(script)
-                .execute(&mut **tx)
-                .await
-                .map_err(|_| SchemaError::MigrationFailed)?;
-            sqlx::query("INSERT INTO r_suite.schema_migrations(application,version,checksum) VALUES($1,1,$2)")
-                .bind(application)
-                .bind(checksum)
-                .execute(&mut **tx)
-                .await
-                .map_err(|_| SchemaError::MigrationFailed)?;
+    let registry = MigrationRegistry::builtin();
+    registry.validate()?;
+    // Validate the full installed history before running any DDL. Unknown
+    // versions are not downgraded and missing predecessors are never invented.
+    let rows: Vec<(String, i32, String)> = sqlx::query_as(
+        "SELECT application,version,checksum FROM r_suite.schema_migrations ORDER BY application,version",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|_| SchemaError::MigrationFailed)?;
+    let mut installed = std::collections::BTreeMap::new();
+    for (app, version, stored) in rows {
+        let migration = registry.migrations.iter().find(|m| m.application == app && m.version == version)
+            .ok_or(SchemaError::UnknownMigration)?;
+        if checksum(migration.sql) != stored {
+            return Err(SchemaError::ChecksumMismatch);
         }
+        let previous = installed.entry(migration.application).or_insert(0);
+        if version != *previous + 1 {
+            return Err(SchemaError::InvalidHistory);
+        }
+        *previous = version;
+    }
+    for migration in registry.migrations {
+        let previous = installed.entry(migration.application).or_insert(0);
+        if migration.version > *previous {
+            sqlx::raw_sql(migration.sql)
+                .execute(&mut **tx)
+                .await
+                .map_err(|_| SchemaError::MigrationFailed)?;
+            sqlx::query("INSERT INTO r_suite.schema_migrations(application,version,checksum) VALUES($1,$2,$3)")
+                .bind(migration.application)
+                .bind(migration.version)
+                .bind(checksum(migration.sql))
+                .execute(&mut **tx)
+                .await
+                .map_err(|_| SchemaError::MigrationFailed)?;
+            *previous = migration.version;
+        }
+    }
+    for application in APP_SCHEMAS {
         let private: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM pg_namespace n WHERE nspname=$1
              AND pg_get_userbyid(nspowner)=current_user
@@ -145,16 +199,25 @@ impl SchemaFleet {
             .begin()
             .await
             .map_err(|_| SchemaError::CatalogUnavailable)?;
-        let eligible: Option<bool> = sqlx::query_scalar(
-            "SELECT provisioning_state='ready' AND lifecycle_state<>'archived'
+        // One fleet migration at a time across invocations sharing this catalog.
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(0x5253554954450002_i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| SchemaError::CatalogUnavailable)?;
+        let eligible: Option<(bool,i32)> = sqlx::query_as(
+            "SELECT provisioning_state='ready' AND lifecycle_state<>'archived',schema_version
              FROM identity.organizations WHERE id=$1::uuid FOR UPDATE",
         )
         .bind(id.to_string())
         .fetch_optional(&mut *tx)
         .await
         .map_err(|_| SchemaError::CatalogUnavailable)?;
-        if eligible != Some(true) {
+        let Some((true, version)) = eligible else {
             return Err(SchemaError::NotEligible);
+        };
+        if version > CURRENT_VERSION {
+            return Err(SchemaError::IncompatibleRelease);
         }
         let result = self.apply(id).await;
         let outcome = if result.is_ok() { "ready" } else { "failed" };
@@ -164,7 +227,7 @@ impl SchemaFleet {
         )
         .bind(id.to_string())
         .bind(outcome)
-        .bind(BASELINE_VERSION)
+        .bind(CURRENT_VERSION)
         .execute(&mut *tx)
         .await
         .map_err(|_| SchemaError::CatalogUnavailable)?;
@@ -173,7 +236,7 @@ impl SchemaFleet {
              VALUES($1::uuid,$2,$3)",
         )
         .bind(id.to_string())
-        .bind(BASELINE_VERSION)
+        .bind(CURRENT_VERSION)
         .bind(outcome)
         .execute(&mut *tx)
         .await
@@ -196,7 +259,7 @@ impl SchemaFleet {
             .begin()
             .await
             .map_err(|_| SchemaError::MigrationFailed)?;
-        apply_baseline(&mut tx, id).await?;
+        apply_release(&mut tx, id).await?;
         tx.commit()
             .await
             .map_err(|_| SchemaError::MigrationFailed)?;

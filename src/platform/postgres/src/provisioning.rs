@@ -1,6 +1,6 @@
 //! Single-cluster provisioning primitive. Only a trusted worker may use this module.
 
-use crate::schemas::{apply_baseline, BASELINE_VERSION};
+use crate::schemas::{apply_release, CURRENT_VERSION};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use r_i_domain::OrganizationId;
 use ring::{digest, hmac, pbkdf2, rand};
@@ -65,7 +65,7 @@ impl TenantDatabase {
              AND schema_version=$2 AND schema_last_result='ready')",
         )
         .bind(self.id.to_string())
-        .bind(BASELINE_VERSION)
+        .bind(CURRENT_VERSION)
         .fetch_one(&self.catalog)
         .await
         .map_err(|_| ProvisioningError::CatalogUnavailable)?;
@@ -200,7 +200,7 @@ impl Provisioner {
         )
         .bind(id.to_string())
         .bind(outcome)
-        .bind(BASELINE_VERSION)
+        .bind(CURRENT_VERSION)
         .execute(&mut *tx)
         .await
         .map_err(|_| ProvisioningError::CatalogUnavailable)?;
@@ -345,7 +345,7 @@ impl Provisioner {
         if !marker {
             return Err(ProvisioningError::IdentityMismatch);
         }
-        apply_baseline(&mut tx, id)
+        apply_release(&mut tx, id)
             .await
             .map_err(|_| ProvisioningError::Infrastructure)?;
         for ddl in [
