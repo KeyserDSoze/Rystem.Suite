@@ -101,11 +101,14 @@ async fn verified_binding_and_password_reset_are_atomic() {
         recovery.verify_email(a.token(), proof.token()),
         recovery.verify_email(a.token(), proof.token())
     );
-    assert!(matches!(
-        (x, y),
-        (Ok(()), Err(RecoveryError::InvalidChallenge))
-            | (Err(RecoveryError::InvalidChallenge), Ok(()))
-    ), "one concurrent consumer must succeed: {x:?}, {y:?}");
+    assert!(
+        matches!(
+            (x, y),
+            (Ok(()), Err(RecoveryError::InvalidChallenge))
+                | (Err(RecoveryError::InvalidChallenge), Ok(()))
+        ),
+        "one concurrent consumer must succeed: {x:?}, {y:?}"
+    );
     let stored: String = sqlx::query_scalar(
         "SELECT email FROM identity.verified_emails WHERE principal_id=$1::uuid",
     )
@@ -155,11 +158,14 @@ async fn verified_binding_and_password_reset_are_atomic() {
         recovery.reset_password(reset.token(), next),
         recovery.reset_password(reset.token(), next)
     );
-    assert!(matches!(
-        (x, y),
-        (Ok(()), Err(RecoveryError::InvalidChallenge))
-            | (Err(RecoveryError::InvalidChallenge), Ok(()))
-    ), "one concurrent consumer must succeed: {x:?}, {y:?}");
+    assert!(
+        matches!(
+            (x, y),
+            (Ok(()), Err(RecoveryError::InvalidChallenge))
+                | (Err(RecoveryError::InvalidChallenge), Ok(()))
+        ),
+        "one concurrent consumer must succeed: {x:?}, {y:?}"
+    );
     assert_eq!(
         recovery.reset_password(stale.token(), later).await,
         Err(RecoveryError::InvalidChallenge)
