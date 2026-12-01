@@ -9,6 +9,11 @@ r-i-infrastructure = { path = "../../domains/identity/infrastructure" }
 r-suite-cache = { path = "../../platform/cache" }
 r-suite-postgres = { path = "../../platform/postgres" }
 axum.workspace = true
+hyper = { version = "=1.13.0", features = ["server", "http1"] }
+hyper-util = { version = "=0.1.21", features = ["tokio"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+tower.workspace = true
 tokio.workspace = true
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json.workspace = true
@@ -17,4 +22,3 @@ sqlx.workspace = true
 [dev-dependencies]
 r-i-domain = { path = "../../domains/identity/domain" }
 redis = { version = "=0.32.7", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-webpki-roots"] }
-tower.workspace = true

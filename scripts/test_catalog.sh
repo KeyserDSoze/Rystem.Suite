@@ -23,6 +23,7 @@ cleanup() {
   docker rm -f "$cid" >/dev/null 2>&1 || true
   if [ -n "${valkey_cid:-}" ]; then docker rm -f "$valkey_cid" >/dev/null 2>&1 || true; fi
   if [ -n "${secret_dir:-}" ]; then rm -rf "$secret_dir"; fi
+  if [ -n "${tls_dir:-}" ]; then rm -rf "$tls_dir"; fi
   return "$status"
 }
 trap cleanup EXIT
@@ -236,3 +237,59 @@ export R_SUITE_TEST_VALKEY_URL="redis://:web-http-fixture-only@127.0.0.1:$valkey
 cargo test --locked -p r-suite-api --test web_identity_contract browser_cookie_and_csrf_contract -- --ignored --exact
 
 cargo test --locked -p r-i-infrastructure --test session_audience_contract sessions_are_bound_to_the_issued_audience -- --ignored --exact
+
+# Direct HTTPS executable: isolated self-signed localhost certificate, explicitly
+# trusted by the test client. Never install this certificate into a trust store.
+docker rm -f "$valkey_cid" >/dev/null 2>&1 || true
+valkey_cid="$(docker run -d -p 127.0.0.1::6379 valkey/valkey:8.1.12-alpine valkey-server --requirepass https-fixture-only --maxmemory 128mb --maxmemory-policy noeviction --appendonly yes --appendfsync always)"
+for i in {1..30}; do
+  if docker exec -e REDISCLI_AUTH=https-fixture-only "$valkey_cid" valkey-cli PING | grep -qx PONG; then break; fi
+  sleep 1
+done
+docker exec -e REDISCLI_AUTH=https-fixture-only "$valkey_cid" valkey-cli PING | grep -qx PONG
+valkey_port="$(docker port "$valkey_cid" 6379/tcp | sed 's/.*://')"
+tls_dir="$(mktemp -d)"
+chmod 700 "$tls_dir"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+  -addext subjectAltName=DNS:localhost -keyout "$tls_dir/key.pem" -out "$tls_dir/cert.pem" 2>/dev/null
+openssl x509 -in "$tls_dir/cert.pem" -outform DER -out "$tls_dir/cert.der"
+openssl pkcs8 -topk8 -nocrypt -in "$tls_dir/key.pem" -outform DER -out "$tls_dir/key.der"
+chmod 600 "$tls_dir/key.der"
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$tls_dir/other.pem" 2>/dev/null
+openssl pkcs8 -topk8 -nocrypt -in "$tls_dir/other.pem" -outform DER -out "$tls_dir/other.der"
+chmod 600 "$tls_dir/other.der"
+export R_SUITE_IDENTITY_MODE=development-web-https
+export R_SUITE_IDENTITY_VALKEY_URL="redis://:https-fixture-only@127.0.0.1:$valkey_port/0"
+export R_SUITE_IDENTITY_HMAC_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+export R_SUITE_WEB_ORIGIN=https://localhost:18443
+export R_SUITE_TLS_CERT_DER="$tls_dir/cert.der"
+export R_SUITE_TLS_KEY_DER="$tls_dir/key.der"
+export R_SUITE_BIND=127.0.0.1:18443
+cargo build --locked -p r-suite-api --bin r-suite-api
+reject_start() {
+  local rc=0
+  timeout 10 "$@" || rc=$?
+  test "$rc" -ne 0 && test "$rc" -ne 124 && test "$rc" -ne 137
+}
+reject_start env R_SUITE_BIND=0.0.0.0:18443 target/debug/r-suite-api
+reject_start env R_SUITE_WEB_ORIGIN=https://localhost:18444 target/debug/r-suite-api
+reject_start env R_SUITE_TLS_KEY_DER="$tls_dir/other.der" target/debug/r-suite-api
+reject_start env -u R_SUITE_TLS_CERT_DER target/debug/r-suite-api
+chmod 644 "$tls_dir/key.der"
+reject_start target/debug/r-suite-api
+chmod 600 "$tls_dir/key.der"
+target/debug/r-suite-api &
+api_pid=$!
+for i in {1..30}; do
+  kill -0 "$api_pid" || exit 1
+  if curl -fsS --noproxy '*' --cacert "$tls_dir/cert.pem" --max-time 3 https://localhost:18443/readyz >/dev/null; then break; fi
+  sleep 1
+done
+python3 scripts/test_https_identity.py "$tls_dir/cert.pem"
+kill -TERM "$api_pid"
+timeout 15 tail --pid="$api_pid" -f /dev/null
+wait "$api_pid"
+unset api_pid
+rm -rf "$tls_dir"
+unset tls_dir
+echo "Verified direct HTTPS identity executable and graceful SIGTERM."

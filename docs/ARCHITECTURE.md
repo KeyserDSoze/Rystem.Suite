@@ -52,3 +52,6 @@ Internal browser-only Axum composition uses a host-only Secure HttpOnly SameSite
 
 ## Session audience isolation
 New opaque sessions persist immutable internal/native/web audience. HTTP handlers select audience server-side on issuance, validation and revocation. Legacy rows migrate to internal; existing HTTP clients must reauthenticate. No token format change or cryptographic TLS/device binding. All old binaries must be drained before migration, as their validation does not check audience. Existing internal recovery is not externally mounted; transport-aware recovery and production TLS/ingress remain open.
+
+## Direct HTTPS development host
+Explicit development-web-https mode mounts browser-only routes on loopback using rustls with existing ring provider, bounded connections/handshakes/requests and shutdown drain, exact localhost HTTPS origin/port. HTTP/1.1 only, no forwarding trust, no early data. DER leaf and matching PKCS#8 key are required; verified client trust and hostname are mandatory. Plaintext/default host behavior remains unchanged. This supersedes earlier unmounted-router restriction for local TLS only. Production proxy, certificates, backend TLS, browser E2E, operational hardening and role review remain open.

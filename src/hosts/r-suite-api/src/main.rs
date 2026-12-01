@@ -1,4 +1,4 @@
-use r_suite_api::{app, identity::IdentityConfig, Config, Readiness};
+use r_suite_api::{app, identity::IdentityConfig, tls::{self, HttpsConfig}, Config, Readiness};
 use std::{env, io};
 use tokio::net::TcpListener;
 
@@ -26,9 +26,17 @@ async fn main() -> io::Result<()> {
             ));
         }
     };
-    let router = match IdentityConfig::parse(mode.as_deref(), config.bind)? {
-        Some(identity) => identity.load().await?.router(readiness.clone()),
-        None => app(readiness.clone()),
+    let (router, tls_config) = if mode.as_deref() == Some("development-web-https") {
+        let (origin, tls_config) = HttpsConfig::from_env(config.bind)?;
+        let identity = IdentityConfig::parse(Some("development-loopback"), config.bind)?
+            .ok_or_else(|| io::Error::other("identity configuration unavailable"))?;
+        (identity.load().await?.web_router(readiness.clone(), origin), Some(tls_config))
+    } else {
+        let router = match IdentityConfig::parse(mode.as_deref(), config.bind)? {
+            Some(identity) => identity.load().await?.router(readiness.clone()),
+            None => app(readiness.clone()),
+        };
+        (router, None)
     };
     let listener = TcpListener::bind(config.bind).await?;
     #[cfg(unix)]
@@ -51,6 +59,10 @@ async fn main() -> io::Result<()> {
         shutdown_readiness.set(false);
     };
     readiness.set(true);
+    if let Some(tls_config) = tls_config {
+        println!("R-Suite development HTTPS listening on {}", config.bind);
+        return tls::serve(listener, router, tls_config, shutdown).await;
+    }
     println!("R-Suite API listening on {}", config.bind);
     axum::serve(
         listener,

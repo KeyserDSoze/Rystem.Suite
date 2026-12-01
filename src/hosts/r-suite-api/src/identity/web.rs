@@ -1,5 +1,5 @@
-//! Browser cookie transport, intentionally not mounted by the executable.
-//! The caller must enforce verified TLS and trusted ingress before exposure.
+//! Browser cookie transport, mounted only by explicit loopback HTTPS mode.
+//! Public ingress and production security review remain separate.
 
 use super::{
     admission_error, error, parse_login, HttpState, LoginRequest, NativeIdentity, TTL_SECONDS,
@@ -73,7 +73,7 @@ impl WebOrigin {
 
 impl NativeIdentity {
     /// Build a separate browser-only router. Never attach it to a plaintext
-    /// listener; the executable intentionally does not select this mode.
+    /// listener; the executable selects it only in loopback HTTPS mode.
     pub fn web_router(self, readiness: Readiness, origin: WebOrigin) -> Router {
         let state = HttpState {
             identity: Arc::new(self),
@@ -272,7 +272,7 @@ async fn openapi() -> Json<Value> {
     let csrf = json!({"name":CSRF,"in":"header","required":true,"schema":{"const":"1"}});
     doc["paths"][LOGIN] = json!({"post":{
         "operationId":"webLogin",
-        "description":"Requires configured HTTPS origin and CSRF header. Internal router only; no native token in JSON.",
+        "description":"Requires configured HTTPS origin and CSRF header. Development HTTPS only; no native token in JSON.",
         "parameters":[csrf.clone()],
         "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"required":["handle","password"],"properties":{"handle":{"type":"string","maxLength":64},"password":{"type":"string","maxLength":1024,"writeOnly":true}}}}}},
         "responses":{"201":{"description":"Secure HttpOnly session cookie","content":{"application/json":{"schema":{"type":"object","required":["expires_in"],"properties":{"expires_in":{"const":3600}}}}}},"400":{"description":"Invalid request or existing session cookie"},"401":{"description":"Invalid credentials"},"403":{"description":"Origin or CSRF rejected"},"413":{"description":"Body exceeds 8192 bytes"},"415":{"description":"Unsupported media type"},"429":{"description":"Rate limited","headers":{"Retry-After":{"schema":{"type":"integer"}}}},"503":{"description":"Unavailable"}}

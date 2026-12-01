@@ -1052,15 +1052,19 @@ name = "r-suite-api"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "hyper",
+ "hyper-util",
  "r-i-domain",
  "r-i-infrastructure",
  "r-suite-cache",
  "r-suite-postgres",
  "redis",
+ "rustls",
  "serde",
  "serde_json",
  "sqlx",
  "tokio",
+ "tokio-rustls",
  "tower",
 ]
 
