@@ -23,12 +23,36 @@ struct Migration {
 }
 
 const MIGRATIONS: [Migration; 6] = [
-    Migration { application: "identity", version: 1, sql: include_str!("../organization-migrations/identity/0001_schema.sql") },
-    Migration { application: "mail", version: 1, sql: include_str!("../organization-migrations/mail/0001_schema.sql") },
-    Migration { application: "drive", version: 1, sql: include_str!("../organization-migrations/drive/0001_schema.sql") },
-    Migration { application: "connect", version: 1, sql: include_str!("../organization-migrations/connect/0001_schema.sql") },
-    Migration { application: "identity", version: 2, sql: include_str!("../organization-migrations/identity/0002_settings.sql") },
-    Migration { application: "mail", version: 2, sql: include_str!("../organization-migrations/mail/0002_settings.sql") },
+    Migration {
+        application: "identity",
+        version: 1,
+        sql: include_str!("../organization-migrations/identity/0001_schema.sql"),
+    },
+    Migration {
+        application: "mail",
+        version: 1,
+        sql: include_str!("../organization-migrations/mail/0001_schema.sql"),
+    },
+    Migration {
+        application: "drive",
+        version: 1,
+        sql: include_str!("../organization-migrations/drive/0001_schema.sql"),
+    },
+    Migration {
+        application: "connect",
+        version: 1,
+        sql: include_str!("../organization-migrations/connect/0001_schema.sql"),
+    },
+    Migration {
+        application: "identity",
+        version: 2,
+        sql: include_str!("../organization-migrations/identity/0002_settings.sql"),
+    },
+    Migration {
+        application: "mail",
+        version: 2,
+        sql: include_str!("../organization-migrations/mail/0002_settings.sql"),
+    },
 ];
 
 /// The reviewed release manifest is compiled in; no runtime-supplied SQL.
@@ -38,11 +62,17 @@ pub struct MigrationRegistry {
 
 impl MigrationRegistry {
     pub fn builtin() -> Self {
-        Self { migrations: &MIGRATIONS }
+        Self {
+            migrations: &MIGRATIONS,
+        }
     }
 
     pub fn latest(&self, application: &str) -> Option<i32> {
-        self.migrations.iter().filter(|m| m.application == application).map(|m| m.version).max()
+        self.migrations
+            .iter()
+            .filter(|m| m.application == application)
+            .map(|m| m.version)
+            .max()
     }
 
     fn validate(&self) -> Result<(), SchemaError> {
@@ -130,7 +160,10 @@ pub(crate) async fn apply_release(
     .map_err(|_| SchemaError::MigrationFailed)?;
     let mut installed = std::collections::BTreeMap::new();
     for (app, version, stored) in rows {
-        let migration = registry.migrations.iter().find(|m| m.application == app && m.version == version)
+        let migration = registry
+            .migrations
+            .iter()
+            .find(|m| m.application == app && m.version == version)
             .ok_or(SchemaError::UnknownMigration)?;
         if checksum(migration.sql) != stored {
             return Err(SchemaError::ChecksumMismatch);
@@ -205,7 +238,7 @@ impl SchemaFleet {
             .execute(&mut *tx)
             .await
             .map_err(|_| SchemaError::CatalogUnavailable)?;
-        let eligible: Option<(bool,i32)> = sqlx::query_as(
+        let eligible: Option<(bool, i32)> = sqlx::query_as(
             "SELECT provisioning_state='ready' AND lifecycle_state<>'archived',schema_version
              FROM identity.organizations WHERE id=$1::uuid FOR UPDATE",
         )
