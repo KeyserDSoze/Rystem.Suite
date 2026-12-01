@@ -5,9 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+r-i-infrastructure = { path = "../../domains/identity/infrastructure" }
+r-suite-cache = { path = "../../platform/cache" }
+r-suite-postgres = { path = "../../platform/postgres" }
 axum.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+r-i-domain = { path = "../../domains/identity/domain" }
+redis = { version = "=0.32.7", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-webpki-roots"] }
+sqlx.workspace = true
 tower.workspace = true
