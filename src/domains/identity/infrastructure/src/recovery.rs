@@ -97,7 +97,15 @@ impl RecoveryService {
         .await
         .map_err(unavailable)?;
         let version = version.ok_or(RecoveryError::InvalidChallenge)?;
-        let issued = issue(&mut tx, &principal, email.as_str(), version, "verify_email", ttl).await?;
+        let issued = issue(
+            &mut tx,
+            &principal,
+            email.as_str(),
+            version,
+            "verify_email",
+            ttl,
+        )
+        .await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(issued)
     }
@@ -129,13 +137,12 @@ impl RecoveryService {
     ) -> Result<Option<IssuedChallenge>, RecoveryError> {
         let handle = LoginHandle::parse(handle).ok();
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
-        let principal: Option<String> = sqlx::query_scalar(
-            "SELECT id::text FROM identity.principals WHERE login_handle=$1",
-        )
-        .bind(handle.as_ref().map(LoginHandle::as_str))
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(unavailable)?;
+        let principal: Option<String> =
+            sqlx::query_scalar("SELECT id::text FROM identity.principals WHERE login_handle=$1")
+                .bind(handle.as_ref().map(LoginHandle::as_str))
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(unavailable)?;
         let Some(principal) = principal else {
             return Ok(None);
         };
@@ -202,12 +209,14 @@ impl RecoveryService {
         .execute(&mut *tx)
         .await
         .map_err(unavailable)?;
-        sqlx::query("INSERT INTO identity.authentication_events(principal_id,actor_id,event)
-                     VALUES($1::uuid,$1::uuid,'password_set')")
-            .bind(&principal)
-            .execute(&mut *tx)
-            .await
-            .map_err(unavailable)?;
+        sqlx::query(
+            "INSERT INTO identity.authentication_events(principal_id,actor_id,event)
+                     VALUES($1::uuid,$1::uuid,'password_set')",
+        )
+        .bind(&principal)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
         audit(&mut tx, &id, &principal, "password_reset").await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(())
