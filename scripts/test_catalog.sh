@@ -40,10 +40,11 @@ wait_pg
 docker exec -i -e PGPASSWORD=fixture-bootstrap-only "$cid" psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 <<'SQL'
 CREATE ROLE rsuite_catalog_owner LOGIN PASSWORD 'fixture-owner-only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
 CREATE ROLE rsuite_catalog_runtime LOGIN PASSWORD 'fixture-runtime-only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+CREATE ROLE rsuite_catalog_worker LOGIN PASSWORD 'fixture-worker-only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
 CREATE ROLE rsuite_provisioner LOGIN PASSWORD 'fixture-provisioner-only' NOSUPERUSER CREATEDB CREATEROLE NOREPLICATION NOBYPASSRLS;
 CREATE DATABASE r_suite_shared OWNER rsuite_catalog_owner;
 REVOKE ALL ON DATABASE r_suite_shared FROM PUBLIC;
-GRANT CONNECT ON DATABASE r_suite_shared TO rsuite_catalog_runtime;
+GRANT CONNECT ON DATABASE r_suite_shared TO rsuite_catalog_runtime, rsuite_catalog_worker;
 REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;
 GRANT CONNECT ON DATABASE postgres TO rsuite_provisioner;
 REVOKE CONNECT ON DATABASE template1 FROM PUBLIC;
@@ -53,6 +54,7 @@ set_connection_urls() {
   export R_SUITE_TEST_BOOTSTRAP_URL="postgres://postgres:fixture-bootstrap-only@127.0.0.1:$port/r_suite_shared?sslmode=disable"
   export R_SUITE_TEST_MIGRATION_URL="postgres://rsuite_catalog_owner:fixture-owner-only@127.0.0.1:$port/r_suite_shared?sslmode=disable"
   export R_SUITE_TEST_PROVISIONER_URL="postgres://rsuite_provisioner:fixture-provisioner-only@127.0.0.1:$port/postgres?sslmode=disable"
+  export R_SUITE_TEST_WORKER_CATALOG_URL="postgres://rsuite_catalog_worker:fixture-worker-only@127.0.0.1:$port/r_suite_shared?sslmode=disable"
   export R_SUITE_TEST_CATALOG_URL="postgres://rsuite_catalog_runtime:fixture-runtime-only@127.0.0.1:$port/r_suite_shared?sslmode=disable"
 }
 set_connection_urls
@@ -63,6 +65,7 @@ wait_pg
 set_connection_urls
 cargo test --locked -p r-suite-postgres --test catalog_contract persisted_after_restart -- --ignored --exact
 cargo test --locked -p r-suite-postgres --test catalog_contract catalog_rejects_role_and_ownership_drift -- --ignored --exact
+cargo test --locked -p r-suite-postgres --test catalog_contract worker_catalog_permissions_are_separate -- --ignored --exact
 unset R_SUITE_TEST_BOOTSTRAP_URL
 
 cargo test --locked -p r-suite-postgres --test provisioning_contract two_organizations_retry_and_isolate -- --ignored --exact

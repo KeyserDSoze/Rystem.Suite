@@ -173,3 +173,58 @@ async fn catalog_rejects_role_and_ownership_drift() {
     migrate_shared(&owner).await.unwrap();
     admin.close().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "isolated PostgreSQL fixture"]
+async fn worker_catalog_permissions_are_separate() {
+    let runtime = env::var("R_SUITE_TEST_CATALOG_URL").unwrap();
+    let worker = env::var("R_SUITE_TEST_WORKER_CATALOG_URL").unwrap();
+    let config = PoolConfig::new(1).unwrap();
+    let runtime_pool = CatalogPool::connect(&runtime, config).await.unwrap();
+    let worker_conn = PgConnection::connect(&worker).await;
+    assert!(worker_conn.is_ok(), "dedicated worker login must connect");
+    let mut worker_conn = worker_conn.unwrap();
+    for query in [
+        "INSERT INTO identity.provisioning_attempts(organization_id,outcome) SELECT id,'ready' FROM identity.organizations WHERE false",
+        "INSERT INTO identity.schema_upgrade_attempts(organization_id,target_version,outcome) SELECT id,2,'ready' FROM identity.organizations WHERE false",
+        "INSERT INTO identity.provisioning_schedule(organization_id,attempts,last_result) SELECT id,1,'ready' FROM identity.organizations WHERE false",
+        "UPDATE identity.provisioning_schedule SET attempts=1 WHERE false",
+        "UPDATE identity.provisioning_attempts SET outcome='ready' WHERE false",
+        "UPDATE identity.schema_upgrade_attempts SET outcome='ready' WHERE false",
+    ] {
+        let result = sqlx::query(query).execute(runtime_pool.pool()).await;
+        assert!(
+            matches!(result, Err(sqlx::Error::Database(ref e)) if e.code().as_deref() == Some("42501")),
+            "runtime must lack write privilege: {query}"
+        );
+    }
+    for query in [
+        "SELECT * FROM identity.password_credentials WHERE false",
+        "SELECT * FROM identity.sessions WHERE false",
+        "SELECT * FROM identity.recovery_challenges WHERE false",
+        "SELECT * FROM identity.principals WHERE false",
+        "INSERT INTO identity.organizations(id,slug,display_name) SELECT id,slug,display_name FROM identity.organizations WHERE false",
+        "UPDATE identity.organizations SET lifecycle_state='active' WHERE false",
+        "INSERT INTO subscriptions.organization_subscriptions SELECT * FROM subscriptions.organization_subscriptions WHERE false",
+        "UPDATE subscriptions.product_plans SET available=false WHERE false",
+    ] {
+        let result = sqlx::query(query).execute(&mut worker_conn).await;
+        assert!(
+            matches!(result, Err(sqlx::Error::Database(ref e)) if e.code().as_deref() == Some("42501")),
+            "worker must lack unrelated privilege: {query}"
+        );
+    }
+    for query in [
+        "SELECT * FROM identity.provisioning_attempts WHERE false",
+        "SELECT * FROM identity.schema_upgrade_attempts WHERE false",
+        "SELECT * FROM identity.provisioning_schedule WHERE false",
+    ] {
+        sqlx::query(query)
+            .execute(runtime_pool.pool())
+            .await
+            .unwrap();
+    }
+    worker_conn.close().await.unwrap();
+    runtime_pool.pool().close().await;
+    assert!(CatalogPool::connect(&worker, config).await.is_err());
+}
