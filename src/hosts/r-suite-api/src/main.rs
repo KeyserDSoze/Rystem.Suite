@@ -20,7 +20,10 @@ async fn main() -> io::Result<()> {
         Ok(value) => Some(value),
         Err(env::VarError::NotPresent) => None,
         Err(env::VarError::NotUnicode(_)) => {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid identity mode"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid identity mode",
+            ));
         }
     };
     let router = match IdentityConfig::parse(mode.as_deref(), config.bind)? {
@@ -49,7 +52,10 @@ async fn main() -> io::Result<()> {
     };
     readiness.set(true);
     println!("R-Suite API listening on {}", config.bind);
-    axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>())
-        .with_graceful_shutdown(shutdown)
-        .await
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
 }
