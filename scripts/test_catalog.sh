@@ -50,6 +50,7 @@ REVOKE CONNECT ON DATABASE template1 FROM PUBLIC;
 SQL
 set_connection_urls() {
   port="$(docker port "$cid" 5432/tcp | sed 's/.*://')"
+  export R_SUITE_TEST_BOOTSTRAP_URL="postgres://postgres:fixture-bootstrap-only@127.0.0.1:$port/r_suite_shared?sslmode=disable"
   export R_SUITE_TEST_MIGRATION_URL="postgres://rsuite_catalog_owner:fixture-owner-only@127.0.0.1:$port/r_suite_shared?sslmode=disable"
   export R_SUITE_TEST_PROVISIONER_URL="postgres://rsuite_provisioner:fixture-provisioner-only@127.0.0.1:$port/postgres?sslmode=disable"
   export R_SUITE_TEST_CATALOG_URL="postgres://rsuite_catalog_runtime:fixture-runtime-only@127.0.0.1:$port/r_suite_shared?sslmode=disable"
@@ -61,6 +62,8 @@ wait_pg
 # Docker may reassign ephemeral host ports across restarts. Resolve the current mapping.
 set_connection_urls
 cargo test --locked -p r-suite-postgres --test catalog_contract persisted_after_restart -- --ignored --exact
+cargo test --locked -p r-suite-postgres --test catalog_contract catalog_rejects_role_and_ownership_drift -- --ignored --exact
+unset R_SUITE_TEST_BOOTSTRAP_URL
 
 cargo test --locked -p r-suite-postgres --test provisioning_contract two_organizations_retry_and_isolate -- --ignored --exact
 

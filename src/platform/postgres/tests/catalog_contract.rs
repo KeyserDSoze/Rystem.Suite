@@ -1,4 +1,4 @@
-use r_suite_postgres::{migrate_shared, CatalogPool, PoolConfig};
+use r_suite_postgres::{migrate_shared, CatalogError, CatalogPool, PoolConfig};
 use sqlx::{Connection, PgConnection};
 use std::env;
 
@@ -92,4 +92,84 @@ async fn persisted_after_restart() {
             .unwrap();
     assert_eq!(display, "Acme");
     catalog.pool().close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL bootstrap fixture"]
+async fn catalog_rejects_role_and_ownership_drift() {
+    let owner = env::var("R_SUITE_TEST_MIGRATION_URL").unwrap();
+    let runtime = env::var("R_SUITE_TEST_CATALOG_URL").unwrap();
+    let bootstrap = env::var("R_SUITE_TEST_BOOTSTRAP_URL").unwrap();
+    let mut admin = PgConnection::connect(&bootstrap).await.unwrap();
+    let config = PoolConfig::new(1).unwrap();
+    let cases = [
+        (
+            "GRANT pg_read_all_data TO rsuite_catalog_runtime",
+            "REVOKE pg_read_all_data FROM rsuite_catalog_runtime",
+        ),
+        (
+            "ALTER ROLE rsuite_catalog_runtime NOINHERIT; GRANT pg_read_all_data TO rsuite_catalog_runtime",
+            "REVOKE pg_read_all_data FROM rsuite_catalog_runtime; ALTER ROLE rsuite_catalog_runtime INHERIT",
+        ),
+        (
+            "GRANT CREATE ON DATABASE r_suite_shared TO rsuite_catalog_runtime",
+            "REVOKE CREATE ON DATABASE r_suite_shared FROM rsuite_catalog_runtime",
+        ),
+        (
+            "GRANT TEMP ON DATABASE r_suite_shared TO rsuite_catalog_runtime",
+            "REVOKE TEMP ON DATABASE r_suite_shared FROM rsuite_catalog_runtime",
+        ),
+        (
+            "GRANT CONNECT ON DATABASE r_suite_shared TO rsuite_catalog_runtime WITH GRANT OPTION",
+            "REVOKE GRANT OPTION FOR CONNECT ON DATABASE r_suite_shared FROM rsuite_catalog_runtime",
+        ),
+        (
+            "GRANT CREATE ON SCHEMA identity TO rsuite_catalog_runtime",
+            "REVOKE CREATE ON SCHEMA identity FROM rsuite_catalog_runtime",
+        ),
+        (
+            "CREATE SCHEMA role_drift_probe AUTHORIZATION rsuite_catalog_runtime",
+            "DROP SCHEMA role_drift_probe",
+        ),
+        (
+            "CREATE TABLE identity.role_drift_probe (id int); ALTER TABLE identity.role_drift_probe OWNER TO rsuite_catalog_runtime",
+            "DROP TABLE identity.role_drift_probe",
+        ),
+        (
+            "ALTER DATABASE r_suite_shared OWNER TO postgres",
+            "ALTER DATABASE r_suite_shared OWNER TO rsuite_catalog_owner",
+        ),
+    ];
+    for (introduce, restore) in cases {
+        sqlx::raw_sql(introduce).execute(&mut admin).await.unwrap();
+        let result = CatalogPool::connect(&runtime, config).await;
+        sqlx::raw_sql(restore).execute(&mut admin).await.unwrap();
+        let rejected = match result {
+            Err(CatalogError::WrongIdentity) => true,
+            Ok(pool) => {
+                pool.pool().close().await;
+                false
+            }
+            Err(_) => false,
+        };
+        assert!(
+            rejected,
+            "catalog accepted drift or returned wrong error: {introduce}"
+        );
+        let healthy = CatalogPool::connect(&runtime, config).await.unwrap();
+        healthy.pool().close().await;
+    }
+
+    sqlx::query("GRANT pg_read_all_data TO rsuite_catalog_owner")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let migration = migrate_shared(&owner).await;
+    sqlx::query("REVOKE pg_read_all_data FROM rsuite_catalog_owner")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(migration, Err(CatalogError::WrongIdentity));
+    migrate_shared(&owner).await.unwrap();
+    admin.close().await.unwrap();
 }
