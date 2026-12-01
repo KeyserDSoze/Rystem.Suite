@@ -23,7 +23,9 @@ impl RecipientEmail {
             || local.starts_with('.')
             || local.ends_with('.')
             || local.contains("..")
-            || !local.bytes().all(|b| b.is_ascii_alphanumeric() || b".!#$%&'*+-/=?^_`{|}~".contains(&b))
+            || !local
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".!#$%&'*+-/=?^_`{|}~".contains(&b))
             || !domain.contains('.')
             || domain.len() > 253
             || !domain.split('.').all(|label| {
@@ -31,7 +33,9 @@ impl RecipientEmail {
                     && label.len() <= 63
                     && label.as_bytes()[0].is_ascii_alphanumeric()
                     && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
-                    && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
             })
         {
             return Err(invalid);
