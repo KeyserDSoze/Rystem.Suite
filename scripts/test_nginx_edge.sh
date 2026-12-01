@@ -24,3 +24,5 @@ done
 test "$(curl -fsS --http2 --noproxy '*' --cacert "$tmp/edge.pem" --max-time 5 -o /dev/null -w '%{http_version}' https://localhost:18445/readyz)" = 2
 python3 scripts/test_nginx_edge.py "$tmp/edge.pem"
 echo "Verified HTTPS/HTTP2 Nginx edge and authenticated mTLS upstream."
+# Mandatory real browser contract, using the same edge and backend.
+bash scripts/test_browser_edge.sh "$tmp"
