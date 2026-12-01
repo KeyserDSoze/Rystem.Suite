@@ -8,5 +8,14 @@ Follow [RystemDatabase](https://github.com/KeyserDSoze/RystemDatabase/blob/main/
 5. Close only after final main SHA passes GitHub CI; record SHA and evidence.
 
 Domain unit tests must not use a network or DB; application tests use fakes; integration tests use real PostgreSQL/NATS/S3/Valkey with isolated fixtures. Add API contracts, authorization negatives, migration/restore/restart tests, UI accessibility/i18n/theme tests, and end-to-end flows. Use deterministic data; never log tokens, mail content or secrets.
-Current scaffold check: python3 -m unittest discover -s tests -p 'test_*.py'. Rust and frontend runtime gates arrive with first executable features. Commit lockfiles, pin CI actions by SHA, scan dependencies and images, publish SBOMs; release only green immutable builds.
+Commit lockfiles, pin CI actions by SHA, scan dependencies and images, publish SBOMs; release only green immutable builds.
 
+## Current development checks
+```sh
+python3 -m unittest discover -s tests -p 'test_*.py'
+cargo fmt --all -- --check
+cargo test --workspace --locked --all-targets
+cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+cargo build --workspace --release --locked
+```
+Rust toolchain pinned to 1.89.0; CI tests Linux, Windows and macOS. Live HTTP/SIGTERM smoke on Linux. See issue #2 for RED/GREEN evidence.

@@ -11,14 +11,35 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - run: python3 -m unittest discover -s tests -p 'test_*.py'
-  rust-red:
-    runs-on: ubuntu-latest
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - run: rustc --version
-      - name: Generate initial Cargo lockfile
+      - run: cargo fmt --all -- --check
+      - run: cargo test --workspace --locked --all-targets
+      - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+      - run: cargo build --workspace --release --locked
+      - name: Live HTTP and graceful SIGTERM smoke
+        if: runner.os == 'Linux'
+        shell: bash
         run: |
-          cargo generate-lockfile
-          cat Cargo.lock
-      - name: RED host behavior contracts
-        run: cargo test --workspace --locked --all-targets
+          set -euo pipefail
+          if R_SUITE_BIND=bad target/release/r-suite-api; then exit 1; fi
+          R_SUITE_BIND=127.0.0.1:18787 target/release/r-suite-api &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in {1..30}; do
+            if curl -fsS http://127.0.0.1:18787/readyz; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:18787/healthz | grep -q '"status":"ok"'
+          curl -fsS http://127.0.0.1:18787/readyz | grep -q '"status":"ready"'
+          curl -fsS http://127.0.0.1:18787/openapi.json | grep -q '"openapi":"3.1.0"'
+          kill -TERM "$pid"
+          timeout 15 tail --pid="$pid" -f /dev/null
+          wait "$pid"
