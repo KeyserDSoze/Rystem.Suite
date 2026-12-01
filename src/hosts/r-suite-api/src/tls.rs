@@ -290,7 +290,7 @@ async fn connection(
             .1
             .peer_certificates()
             .and_then(|chain| chain.first());
-        if !leaf.is_some_and(|cert| cert.as_ref() == pin.as_ref()) {
+        if leaf.is_none_or(|cert| cert.as_ref() != pin.as_ref()) {
             return;
         }
     }
