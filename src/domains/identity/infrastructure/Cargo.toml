@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+argon2 = "=0.5.3"
+tokio.workspace = true
 base64 = "=0.22.1"
 ring = "=0.17.14"
 r-i-application = { path = "../application" }
@@ -12,5 +14,3 @@ r-i-domain = { path = "../domain" }
 r-suite-postgres = { path = "../../../platform/postgres" }
 sqlx.workspace = true
 
-[dev-dependencies]
-tokio.workspace = true

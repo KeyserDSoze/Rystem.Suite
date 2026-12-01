@@ -85,3 +85,5 @@ fn map_insert_error(error: sqlx::Error) -> RepositoryError {
 pub mod principals;
 
 pub mod invitations;
+
+pub mod authentication;
