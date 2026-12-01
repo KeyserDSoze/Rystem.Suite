@@ -5,10 +5,16 @@ use crate::{
     authentication::{token_digest, AuthError, AuthService, IssuedSession, PasswordEngine},
     recovery::{ChallengeLifetime, IssuedChallenge, RecoveryError, RecoveryService},
 };
-use r_i_domain::{invitations::RecipientEmail, principals::{LoginHandle, PrincipalId}};
+use r_i_domain::{
+    invitations::RecipientEmail,
+    principals::{LoginHandle, PrincipalId},
+};
 use r_suite_cache::{Decision, Operation, RateLimiter, RatePolicy};
 use r_suite_postgres::CatalogPool;
-use std::{fmt::Write, net::{IpAddr, Ipv6Addr, SocketAddr}};
+use std::{
+    fmt::Write,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
+};
 
 /// Derive from the transport peer, never a request parameter or untrusted
 /// Forwarded/X-Forwarded-For header. Trusted proxy resolution is separate.
@@ -100,8 +106,12 @@ impl GuardedIdentity {
         ttl_seconds: u32,
     ) -> Result<IssuedSession, AdmissionError> {
         let subject = account_subject(handle);
-        self.admit(Operation::Login, source, &subject, self.policies.login).await?;
-        self.auth.login(handle, password, ttl_seconds).await.map_err(AdmissionError::Auth)
+        self.admit(Operation::Login, source, &subject, self.policies.login)
+            .await?;
+        self.auth
+            .login(handle, password, ttl_seconds)
+            .await
+            .map_err(AdmissionError::Auth)
     }
 
     /// The optional result is for trusted delivery ONLY. Future HTTP must
@@ -113,8 +123,17 @@ impl GuardedIdentity {
         ttl: ChallengeLifetime,
     ) -> Result<Option<IssuedChallenge>, AdmissionError> {
         let subject = account_subject(handle);
-        self.admit(Operation::Recovery, source, &subject, self.policies.reset_request).await?;
-        self.recovery.request_reset(handle, ttl).await.map_err(AdmissionError::Recovery)
+        self.admit(
+            Operation::Recovery,
+            source,
+            &subject,
+            self.policies.reset_request,
+        )
+        .await?;
+        self.recovery
+            .request_reset(handle, ttl)
+            .await
+            .map_err(AdmissionError::Recovery)
     }
 
     /// Gate recipient/source/global before looking up the session, then
@@ -126,10 +145,29 @@ impl GuardedIdentity {
         email: &RecipientEmail,
         ttl: ChallengeLifetime,
     ) -> Result<IssuedChallenge, AdmissionError> {
-        self.admit(Operation::Verification, source, email.as_str(), self.policies.verify_recipient).await?;
-        let principal = self.auth.authenticate(session).await.map_err(AdmissionError::Auth)?;
-        self.admit(Operation::VerificationAccount, source, &principal.to_string(), self.policies.verify_account).await?;
-        self.recovery.request_verification(session,email,ttl).await.map_err(AdmissionError::Recovery)
+        self.admit(
+            Operation::Verification,
+            source,
+            email.as_str(),
+            self.policies.verify_recipient,
+        )
+        .await?;
+        let principal = self
+            .auth
+            .authenticate(session)
+            .await
+            .map_err(AdmissionError::Auth)?;
+        self.admit(
+            Operation::VerificationAccount,
+            source,
+            &principal.to_string(),
+            self.policies.verify_account,
+        )
+        .await?;
+        self.recovery
+            .request_verification(session, email, ttl)
+            .await
+            .map_err(AdmissionError::Recovery)
     }
 
     pub async fn verify_email(
@@ -138,8 +176,17 @@ impl GuardedIdentity {
         session: &str,
         token: &str,
     ) -> Result<(), AdmissionError> {
-        self.admit(Operation::VerificationComplete, source, &proof_subject(token), self.policies.verify_complete).await?;
-        self.recovery.verify_email(session,token).await.map_err(AdmissionError::Recovery)
+        self.admit(
+            Operation::VerificationComplete,
+            source,
+            &proof_subject(token),
+            self.policies.verify_complete,
+        )
+        .await?;
+        self.recovery
+            .verify_email(session, token)
+            .await
+            .map_err(AdmissionError::Recovery)
     }
 
     pub async fn reset_password(
@@ -148,12 +195,24 @@ impl GuardedIdentity {
         token: &str,
         password: &str,
     ) -> Result<(), AdmissionError> {
-        self.admit(Operation::RecoveryComplete, source, &proof_subject(token), self.policies.reset_complete).await?;
-        self.recovery.reset_password(token,password).await.map_err(AdmissionError::Recovery)
+        self.admit(
+            Operation::RecoveryComplete,
+            source,
+            &proof_subject(token),
+            self.policies.reset_complete,
+        )
+        .await?;
+        self.recovery
+            .reset_password(token, password)
+            .await
+            .map_err(AdmissionError::Recovery)
     }
 
     pub async fn authenticate(&self, token: &str) -> Result<PrincipalId, AdmissionError> {
-        self.auth.authenticate(token).await.map_err(AdmissionError::Auth)
+        self.auth
+            .authenticate(token)
+            .await
+            .map_err(AdmissionError::Auth)
     }
 
     pub async fn logout(&self, token: &str) -> Result<bool, AdmissionError> {
@@ -167,9 +226,15 @@ impl GuardedIdentity {
         subject: &str,
         policy: RatePolicy,
     ) -> Result<(), AdmissionError> {
-        match self.limiter.admit(operation, source.0, subject, policy).await {
+        match self
+            .limiter
+            .admit(operation, source.0, subject, policy)
+            .await
+        {
             Ok(Decision::Allowed) => Ok(()),
-            Ok(Decision::Denied { retry_after_ms }) => Err(AdmissionError::Throttled { retry_after_ms }),
+            Ok(Decision::Denied { retry_after_ms }) => {
+                Err(AdmissionError::Throttled { retry_after_ms })
+            }
             Err(_) => Err(AdmissionError::Unavailable),
         }
     }
