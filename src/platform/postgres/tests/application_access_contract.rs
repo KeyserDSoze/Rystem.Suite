@@ -15,7 +15,10 @@ fn application_role_names_are_fixed_and_tenant_scoped() {
     assert_eq!(Application::Mail.schema(), "mail");
     assert_eq!(Application::Drive.schema(), "drive");
     assert_eq!(Application::Connect.schema(), "connect");
-    assert_eq!(Application::Identity.role(a), "rs_ri_51515151515151515151515151515151");
+    assert_eq!(
+        Application::Identity.role(a),
+        "rs_ri_51515151515151515151515151515151"
+    );
     assert_ne!(Application::Identity.role(a), Application::Mail.role(a));
     assert_ne!(Application::Identity.role(a), Application::Identity.role(b));
 }
@@ -23,63 +26,173 @@ fn application_role_names_are_fixed_and_tenant_scoped() {
 #[tokio::test]
 #[ignore = "isolated PostgreSQL fixture"]
 async fn application_roles_isolate_schemas_and_organizations() {
-    let catalog = CatalogPool::connect(&std::env::var("R_SUITE_TEST_CATALOG_URL").unwrap(), PoolConfig::new(4).unwrap()).await.unwrap();
-    let admin = PgConnectOptions::from_str(&std::env::var("R_SUITE_TEST_PROVISIONER_URL").unwrap()).unwrap();
-    let a = OrganizationId::from_bytes([81;16]).unwrap();
-    let b = OrganizationId::from_bytes([82;16]).unwrap();
+    let catalog = CatalogPool::connect(
+        &std::env::var("R_SUITE_TEST_CATALOG_URL").unwrap(),
+        PoolConfig::new(4).unwrap(),
+    )
+    .await
+    .unwrap();
+    let admin = PgConnectOptions::from_str(&std::env::var("R_SUITE_TEST_PROVISIONER_URL").unwrap())
+        .unwrap();
+    let a = OrganizationId::from_bytes([81; 16]).unwrap();
+    let b = OrganizationId::from_bytes([82; 16]).unwrap();
     let base = "base-fixture-secret-012345678901234567890";
     let ri = "identity-fixture-secret-012345678901234567890";
     let re = "mail-fixture-secret-012345678901234567890";
     let rd = "drive-fixture-secret-012345678901234567890";
     let rc = "connect-fixture-secret-012345678901234567890";
     let provisioner = Provisioner::new(catalog.pool().clone(), admin.clone());
-    for (id,slug) in [(a,"access-a"),(b,"access-b")] {
-        sqlx::query("INSERT INTO identity.organizations(id,slug,display_name) VALUES($1::uuid,$2,$2)")
-            .bind(id.to_string()).bind(slug).execute(catalog.pool()).await.unwrap();
-        provisioner.provision(id,base).await.unwrap();
+    for (id, slug) in [(a, "access-a"), (b, "access-b")] {
+        sqlx::query(
+            "INSERT INTO identity.organizations(id,slug,display_name) VALUES($1::uuid,$2,$2)",
+        )
+        .bind(id.to_string())
+        .bind(slug)
+        .execute(catalog.pool())
+        .await
+        .unwrap();
+        provisioner.provision(id, base).await.unwrap();
         sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
-            .bind(id.to_string()).execute(catalog.pool()).await.unwrap();
+            .bind(id.to_string())
+            .execute(catalog.pool())
+            .await
+            .unwrap();
     }
-    let access = ApplicationAccess::new(catalog.pool().clone(),admin.clone());
-    let router = ApplicationRouter::new(catalog.pool().clone(),admin.clone());
-    for (app,secret) in [(Application::Identity,ri),(Application::Mail,re),(Application::Drive,rd),(Application::Connect,rc)] {
-        access.enroll(a,app,secret).await.unwrap();
-        access.enroll(a,app,secret).await.unwrap();
-        let pool = router.connect(a,app,secret,1).await.unwrap();
-        let db: String = sqlx::query_scalar("SELECT current_database()::text").fetch_one(&pool).await.unwrap();
-        assert_eq!(db,DatabaseNames::new(a).database());
-        for other in [Application::Identity,Application::Mail,Application::Drive,Application::Connect] {
-            let allowed: bool = sqlx::query_scalar("SELECT has_schema_privilege(current_user,$1,'USAGE')")
-                .bind(other.schema()).fetch_one(&pool).await.unwrap();
-            assert_eq!(allowed,app==other);
+    let access = ApplicationAccess::new(catalog.pool().clone(), admin.clone());
+    let router = ApplicationRouter::new(catalog.pool().clone(), admin.clone());
+    for (app, secret) in [
+        (Application::Identity, ri),
+        (Application::Mail, re),
+        (Application::Drive, rd),
+        (Application::Connect, rc),
+    ] {
+        access.enroll(a, app, secret).await.unwrap();
+        access.enroll(a, app, secret).await.unwrap();
+        let pool = router.connect(a, app, secret, 1).await.unwrap();
+        let db: String = sqlx::query_scalar("SELECT current_database()::text")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(db, DatabaseNames::new(a).database());
+        for other in [
+            Application::Identity,
+            Application::Mail,
+            Application::Drive,
+            Application::Connect,
+        ] {
+            let allowed: bool =
+                sqlx::query_scalar("SELECT has_schema_privilege(current_user,$1,'USAGE')")
+                    .bind(other.schema())
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(allowed, app == other);
         }
-        assert!(sqlx::query(&format!("CREATE TABLE {}.forbidden(id int)",app.schema())).execute(&pool).await.is_err());
-        assert!(sqlx::query("SELECT * FROM r_suite.schema_migrations").execute(&pool).await.is_err());
-        assert!(sqlx::query("UPDATE r_suite.organization_identity SET singleton=false").execute(&pool).await.is_err());
-        if matches!(app,Application::Identity|Application::Mail) {
-            let own = format!("INSERT INTO {}.settings(key,value) VALUES('test','true'::jsonb)",app.schema());
+        assert!(
+            sqlx::query(&format!("CREATE TABLE {}.forbidden(id int)", app.schema()))
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+        assert!(sqlx::query("SELECT * FROM r_suite.schema_migrations")
+            .execute(&pool)
+            .await
+            .is_err());
+        assert!(
+            sqlx::query("UPDATE r_suite.organization_identity SET singleton=false")
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+        if matches!(app, Application::Identity | Application::Mail) {
+            let own = format!(
+                "INSERT INTO {}.settings(key,value) VALUES('test','true'::jsonb)",
+                app.schema()
+            );
             sqlx::query(&own).execute(&pool).await.unwrap();
-            let other = if app==Application::Identity {"mail"} else {"identity"};
-            assert!(sqlx::query(&format!("SELECT * FROM {other}.settings")).execute(&pool).await.is_err());
-            assert!(sqlx::query(&format!("INSERT INTO {other}.settings(key,value) VALUES('bad','true'::jsonb)")).execute(&pool).await.is_err());
-            assert!(sqlx::query(&format!("TRUNCATE {}.settings",app.schema())).execute(&pool).await.is_err());
+            let other = if app == Application::Identity {
+                "mail"
+            } else {
+                "identity"
+            };
+            assert!(sqlx::query(&format!("SELECT * FROM {other}.settings"))
+                .execute(&pool)
+                .await
+                .is_err());
+            assert!(sqlx::query(&format!(
+                "INSERT INTO {other}.settings(key,value) VALUES('bad','true'::jsonb)"
+            ))
+            .execute(&pool)
+            .await
+            .is_err());
+            assert!(sqlx::query(&format!("TRUNCATE {}.settings", app.schema()))
+                .execute(&pool)
+                .await
+                .is_err());
         }
-        assert!(sqlx::query("CREATE TEMP TABLE forbidden(id int)").execute(&pool).await.is_err());
-        let target = if app == Application::Identity { Application::Mail } else { Application::Identity };
-        assert!(sqlx::query(&format!("SET ROLE {}",target.role(a))).execute(&pool).await.is_err());
+        assert!(sqlx::query("CREATE TEMP TABLE forbidden(id int)")
+            .execute(&pool)
+            .await
+            .is_err());
+        let target = if app == Application::Identity {
+            Application::Mail
+        } else {
+            Application::Identity
+        };
+        assert!(sqlx::query(&format!("SET ROLE {}", target.role(a)))
+            .execute(&pool)
+            .await
+            .is_err());
         pool.close().await;
     }
-    assert!(router.connect(a,Application::Mail,ri,1).await.is_err());
-    assert!(access.enroll(a,Application::Identity,re).await.is_err());
-    assert!(router.connect(b,Application::Identity,ri,1).await.is_err());
-    let cross = admin.clone().database(DatabaseNames::new(b).database()).username(&Application::Identity.role(a)).password(ri);
+    assert!(router.connect(a, Application::Mail, ri, 1).await.is_err());
+    assert!(access.enroll(a, Application::Identity, re).await.is_err());
+    assert!(router
+        .connect(b, Application::Identity, ri, 1)
+        .await
+        .is_err());
+    let cross = admin
+        .clone()
+        .database(DatabaseNames::new(b).database())
+        .username(&Application::Identity.role(a))
+        .password(ri);
     assert!(PgConnection::connect_with(&cross).await.is_err());
-    let mut conn = PgConnection::connect_with(&admin.clone().database(DatabaseNames::new(a).database())).await.unwrap();
-    sqlx::query(&format!("GRANT USAGE ON SCHEMA mail TO {}",Application::Identity.role(a))).execute(&mut conn).await.unwrap();
-    assert!(router.connect(a,Application::Identity,ri,1).await.is_err());
-    sqlx::query(&format!("REVOKE USAGE ON SCHEMA mail FROM {}",Application::Identity.role(a))).execute(&mut conn).await.unwrap();
-    router.connect(a,Application::Identity,ri,1).await.unwrap().close().await;
-    sqlx::query("UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id=$1::uuid").bind(a.to_string()).execute(catalog.pool()).await.unwrap();
-    assert!(router.connect(a,Application::Identity,ri,1).await.is_err());
-    assert!(access.enroll(a,Application::Identity,ri).await.is_err());
+    let mut conn =
+        PgConnection::connect_with(&admin.clone().database(DatabaseNames::new(a).database()))
+            .await
+            .unwrap();
+    sqlx::query(&format!(
+        "GRANT USAGE ON SCHEMA mail TO {}",
+        Application::Identity.role(a)
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    assert!(router
+        .connect(a, Application::Identity, ri, 1)
+        .await
+        .is_err());
+    sqlx::query(&format!(
+        "REVOKE USAGE ON SCHEMA mail FROM {}",
+        Application::Identity.role(a)
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    router
+        .connect(a, Application::Identity, ri, 1)
+        .await
+        .unwrap()
+        .close()
+        .await;
+    sqlx::query("UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id=$1::uuid")
+        .bind(a.to_string())
+        .execute(catalog.pool())
+        .await
+        .unwrap();
+    assert!(router
+        .connect(a, Application::Identity, ri, 1)
+        .await
+        .is_err());
+    assert!(access.enroll(a, Application::Identity, ri).await.is_err());
 }

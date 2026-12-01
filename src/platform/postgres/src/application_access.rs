@@ -3,7 +3,10 @@
 use crate::provisioning::{scram_verifier, valid_secret, DatabaseNames, TenantDatabase};
 use crate::schemas::CURRENT_VERSION;
 use r_i_domain::OrganizationId;
-use sqlx::{postgres::{PgConnectOptions, PgPoolOptions}, ConnectOptions, Connection, PgConnection, PgPool};
+use sqlx::{
+    postgres::{PgConnectOptions, PgPoolOptions},
+    ConnectOptions, Connection, PgConnection, PgPool,
+};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -73,7 +76,11 @@ impl ApplicationAccess {
         if !valid_secret(secret) {
             return Err(AccessError::InvalidConfiguration);
         }
-        let mut catalog_tx = self.catalog.begin().await.map_err(|_| AccessError::Infrastructure)?;
+        let mut catalog_tx = self
+            .catalog
+            .begin()
+            .await
+            .map_err(|_| AccessError::Infrastructure)?;
         let ready: Option<bool> = sqlx::query_scalar(
             "SELECT lifecycle_state='active' AND provisioning_state='ready'
              AND schema_version=$2 AND schema_last_result='ready'
@@ -90,11 +97,15 @@ impl ApplicationAccess {
         let names = DatabaseNames::new(id);
         let role = app.role(id);
         let options = self.cluster.clone().database(names.database());
-        let mut conn = tokio::time::timeout(Duration::from_secs(5), PgConnection::connect_with(&options))
+        let mut conn =
+            tokio::time::timeout(Duration::from_secs(5), PgConnection::connect_with(&options))
+                .await
+                .map_err(|_| AccessError::Infrastructure)?
+                .map_err(|_| AccessError::Infrastructure)?;
+        let mut tx = conn
+            .begin()
             .await
-            .map_err(|_| AccessError::Infrastructure)?
             .map_err(|_| AccessError::Infrastructure)?;
-        let mut tx = conn.begin().await.map_err(|_| AccessError::Infrastructure)?;
         let trusted: bool = sqlx::query_scalar(
             "SELECT current_user='rsuite_provisioner' AND session_user=current_user
              AND current_database()=$1
@@ -113,11 +124,12 @@ impl ApplicationAccess {
         if !trusted {
             return Err(AccessError::IdentityMismatch);
         }
-        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=$1)")
-            .bind(&role)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|_| AccessError::Infrastructure)?;
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=$1)")
+                .bind(&role)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| AccessError::Infrastructure)?;
         if !exists {
             let verifier = scram_verifier(secret).map_err(|_| AccessError::Infrastructure)?;
             // Identifiers are from the fixed enum and immutable UUID. The
@@ -131,7 +143,10 @@ impl ApplicationAccess {
                 format!("GRANT USAGE ON SCHEMA {} TO {role}", app.schema()),
             ];
             if app.has_settings() {
-                grants.push(format!("GRANT SELECT, INSERT, UPDATE, DELETE ON {}.settings TO {role}", app.schema()));
+                grants.push(format!(
+                    "GRANT SELECT, INSERT, UPDATE, DELETE ON {}.settings TO {role}",
+                    app.schema()
+                ));
             }
             for ddl in grants {
                 sqlx::query(&ddl)
@@ -141,10 +156,15 @@ impl ApplicationAccess {
             }
         }
         tx.commit().await.map_err(|_| AccessError::Infrastructure)?;
-        conn.close().await.map_err(|_| AccessError::Infrastructure)?;
+        conn.close()
+            .await
+            .map_err(|_| AccessError::Infrastructure)?;
         let pool = connect_scoped(self.cluster.clone(), id, app, secret, 1).await?;
         pool.close().await;
-        catalog_tx.commit().await.map_err(|_| AccessError::Infrastructure)?;
+        catalog_tx
+            .commit()
+            .await
+            .map_err(|_| AccessError::Infrastructure)?;
         Ok(())
     }
 }
@@ -160,7 +180,11 @@ impl ApplicationRouter {
     pub fn new(catalog: PgPool, cluster: PgConnectOptions) -> Self {
         Self {
             catalog,
-            cluster: cluster.username("rsuite_application_router").password("").database("postgres").disable_statement_logging(),
+            cluster: cluster
+                .username("rsuite_application_router")
+                .password("")
+                .database("postgres")
+                .disable_statement_logging(),
         }
     }
 
@@ -190,7 +214,10 @@ async fn connect_scoped(
     }
     let names = DatabaseNames::new(id);
     let role = app.role(id);
-    let options = cluster.database(names.database()).username(&role).password(secret)
+    let options = cluster
+        .database(names.database())
+        .username(&role)
+        .password(secret)
         .disable_statement_logging();
     let pool = PgPoolOptions::new()
         .max_connections(max_connections)
@@ -260,7 +287,7 @@ async fn verify(pool: &PgPool, id: OrganizationId, app: Application) -> Result<(
     }
     if app.has_settings() {
         let exists: Result<bool, _> = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-            .bind(format!("{}.settings",app.schema()))
+            .bind(format!("{}.settings", app.schema()))
             .fetch_one(pool)
             .await;
         if !matches!(exists, Ok(true)) {
