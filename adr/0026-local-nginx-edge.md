@@ -9,3 +9,5 @@ A disposable test rotates the exact client leaf under the unchanged client CA wi
 ## Real browser boundary contract (#101)
 
 The local edge certificate is now signed by a separate short-lived fixture server CA, distinct from the upstream proxy-client CA. Browser trust is isolated to a disposable NSS home. The real Chromium test requires an untrusted navigation failure before trusting this CA, then exercises the HTTPS session through actual browser fetch/cookie storage and a distinct loopback origin. No certificate bypass, application test route, production UI, or external deployment. The local browser sandbox is disabled solely for disposable CI; browser version comes from the runner image. Production trust distribution, CA/server rotation, browser compatibility matrix and network isolation remain separate.
+
+The negative browser origin is a distinct same-site HTTPS origin (`localhost:18446`), using the disposable edge TLS identity. It exercises cross-origin preflight even where SameSite alone is insufficient; it does not claim cross-site cookie transmission coverage. No second application ingress is introduced.

@@ -16,9 +16,9 @@ for db in "$home/.pki/nssdb" "$home/.local/share/pki/nssdb"; do
 done
 "$chrome" --version
 # Negative control before adding the trust anchor.
-timeout 90 node scripts/test_browser_edge.mjs "$chrome" "$home" "$home/untrusted-profile" untrusted
+timeout 90 node scripts/test_browser_edge.mjs "$chrome" "$home" "$home/untrusted-profile" untrusted "$tmp"
 for db in "$home/.pki/nssdb" "$home/.local/share/pki/nssdb"; do
   certutil -A -d "sql:$db" -n RSuiteBrowserFixtureCA -t 'C,,' -i "$tmp/edge-ca.pem"
 done
-timeout 90 node scripts/test_browser_edge.mjs "$chrome" "$home" "$home/trusted-profile" trusted
+timeout 90 node scripts/test_browser_edge.mjs "$chrome" "$home" "$home/trusted-profile" trusted "$tmp"
 echo "Verified real browser HTTPS trust, cookies, CSRF, logout and replay denial."

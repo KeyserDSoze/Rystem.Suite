@@ -2,10 +2,11 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { createServer } from "node:http";
+import { createServer } from "node:https";
+import { readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 
-const [chrome, home, profile, mode] = process.argv.slice(2);
+const [chrome, home, profile, mode, fixture] = process.argv.slice(2);
 const origin = "https://localhost:18445";
 const session = "/api/v1/identity/web/session";
 const login = "/api/v1/identity/web/sessions";
@@ -14,7 +15,7 @@ const check = (condition, label) => {
   if (!condition) throw new Error(label);
   console.log("Browser contract passed: " + label);
 };
-assert.ok(chrome && home && profile && ["untrusted", "trusted"].includes(mode));
+assert.ok(chrome && home && profile && fixture && ["untrusted", "trusted"].includes(mode));
 const browser = spawn(chrome, [
   "--headless=new", "--no-sandbox", "--disable-dev-shm-usage",
   "--disable-background-networking", "--no-first-run", "--no-default-browser-check",
@@ -109,16 +110,25 @@ try {
       "HttpOnly invisible to JavaScript");
     check((await request(session, { headers })).status === 200, "authenticated browser GET");
     check((await request(session)).status === 403, "missing CSRF header rejected");
-    // A real, distinct loopback origin triggers a CORS preflight; it must
-    // not be able to revoke the session with a credentialed cross-origin fetch.
-    server = createServer((_req, res) => {
+    // A distinct HTTPS origin on the already trusted localhost hostname,
+    // but a different port, is cross-origin and same-site. This exercises
+    // CORS even when SameSite alone would not block the session cookie.
+    // This disposable server does not read or log incoming cookie headers.
+    server = createServer({
+      cert: readFileSync(fixture + "/edge.pem"),
+      key: readFileSync(fixture + "/edge.key"),
+    }, (_req, res) => {
       res.writeHead(200, { "Content-Type": "text/html", "Cache-Control": "no-store" });
       res.end("<!doctype html><title>Isolated foreign origin</title>");
     });
-    server.listen(0, "127.0.0.1");
+    server.listen(18446, "127.0.0.1");
     await once(server, "listening");
-    const foreign = "http://127.0.0.1:" + server.address().port + "/";
-    check(!await navigate(foreign), "distinct browser origin loaded");
+    const foreign = "https://localhost:18446/";
+    const foreignError = await navigate(foreign);
+    check(!foreignError, "distinct browser origin loaded" +
+      (foreignError && /^net::ERR_[A-Z0-9_]+$/.test(foreignError) ? " (" + foreignError + ")" : ""));
+    check(await evaluate("isSecureContext && location.origin === " + JSON.stringify(new URL(foreign).origin) +
+      " && document.title === 'Isolated foreign origin'"), "distinct secure origin verified");
     check(await evaluate("(async()=>{try{await fetch(" + JSON.stringify(origin + session) +
       ",{method:'DELETE',credentials:'include',headers:{'X-RSuite-CSRF':'1'}});return false;" +
       "}catch(e){return e instanceof TypeError;}})()"), "cross-origin credentialed fetch denied");
