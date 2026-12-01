@@ -113,3 +113,5 @@ echo "Provisioning worker process restart and SIGTERM verified."
 rm -rf "$secret_dir"
 
 cargo test --locked -p r-suite-postgres --test schema_contract one_database_per_org_schema_upgrade_and_isolation -- --ignored --exact
+
+cargo test --locked -p r-suite-postgres --test migration_registry_contract upgrade_v1_preserves_data_and_rejects_drift -- --ignored --exact

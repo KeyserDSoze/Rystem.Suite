@@ -1,0 +1,69 @@
+use r_i_domain::OrganizationId;
+use r_suite_postgres::{
+    provisioning::{DatabaseNames, Provisioner, TenantDatabase},
+    schemas::{MigrationRegistry, SchemaFleet, SchemaError, CURRENT_VERSION},
+    CatalogPool, PoolConfig,
+};
+use sqlx::{postgres::PgConnectOptions, Connection, PgConnection};
+use std::str::FromStr;
+
+#[test]
+fn registry_has_independent_versions_and_release_target() {
+    let registry = MigrationRegistry::builtin();
+    assert_eq!(registry.latest("identity"), Some(2));
+    assert_eq!(registry.latest("mail"), Some(2));
+    assert_eq!(registry.latest("drive"), Some(1));
+    assert_eq!(registry.latest("connect"), Some(1));
+    assert_eq!(registry.latest("unknown"), None);
+    assert_eq!(CURRENT_VERSION, 2);
+}
+
+#[tokio::test]
+#[ignore = "isolated PostgreSQL fixture"]
+async fn upgrade_v1_preserves_data_and_rejects_drift() {
+    let catalog = CatalogPool::connect(
+        &std::env::var("R_SUITE_TEST_CATALOG_URL").unwrap(), PoolConfig::new(4).unwrap(),
+    ).await.unwrap();
+    let admin = PgConnectOptions::from_str(&std::env::var("R_SUITE_TEST_PROVISIONER_URL").unwrap()).unwrap();
+    let id = OrganizationId::from_bytes([71;16]).unwrap();
+    let secret = "registry-fixture-secret-012345678901234567890";
+    sqlx::query("INSERT INTO identity.organizations(id,slug,display_name) VALUES($1::uuid,'registry-first','Registry')")
+        .bind(id.to_string()).execute(catalog.pool()).await.unwrap();
+    Provisioner::new(catalog.pool().clone(),admin.clone()).provision(id,secret).await.unwrap();
+    sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
+        .bind(id.to_string()).execute(catalog.pool()).await.unwrap();
+    let mut conn = PgConnection::connect_with(&admin.clone().database(DatabaseNames::new(id).database())).await.unwrap();
+    // Reconstruct baseline v1 in the disposable fixture, preserving existing app data.
+    sqlx::raw_sql("DROP TABLE identity.settings; DROP TABLE mail.settings; DELETE FROM r_suite.schema_migrations WHERE version=2; CREATE TABLE identity.legacy_fixture(value text); INSERT INTO identity.legacy_fixture VALUES('keep me'); CREATE TABLE mail.settings(conflict int);")
+        .execute(&mut conn).await.unwrap();
+    sqlx::query("UPDATE identity.organizations SET schema_version=1 WHERE id=$1::uuid")
+        .bind(id.to_string()).execute(catalog.pool()).await.unwrap();
+    assert!(TenantDatabase::resolve(catalog.pool(),id).await.is_err());
+    let fleet = SchemaFleet::new(catalog.pool().clone(),admin.clone());
+    assert!(fleet.upgrade(id).await.is_err());
+    let partial: bool = sqlx::query_scalar("SELECT to_regclass('identity.settings') IS NOT NULL")
+        .fetch_one(&mut conn).await.unwrap();
+    assert!(!partial,"failed release must roll back earlier app DDL");
+    sqlx::query("DROP TABLE mail.settings").execute(&mut conn).await.unwrap();
+    fleet.upgrade(id).await.unwrap();
+    fleet.upgrade(id).await.unwrap();
+    let data: String = sqlx::query_scalar("SELECT value FROM identity.legacy_fixture").fetch_one(&mut conn).await.unwrap();
+    assert_eq!(data,"keep me");
+    let versions: Vec<(String,i32)> = sqlx::query_as("SELECT application,max(version) FROM r_suite.schema_migrations GROUP BY application ORDER BY application")
+        .fetch_all(&mut conn).await.unwrap();
+    assert_eq!(versions,vec![("connect".into(),1),("drive".into(),1),("identity".into(),2),("mail".into(),2)]);
+    assert!(TenantDatabase::resolve(catalog.pool(),id).await.is_ok());
+    sqlx::query("INSERT INTO r_suite.schema_migrations(application,version,checksum) VALUES('mail',99,'future')")
+        .execute(&mut conn).await.unwrap();
+    assert_eq!(fleet.upgrade(id).await,Err(SchemaError::UnknownMigration));
+    assert!(TenantDatabase::resolve(catalog.pool(),id).await.is_err());
+    sqlx::query("DELETE FROM r_suite.schema_migrations WHERE version=99").execute(&mut conn).await.unwrap();
+    // A ledger hole must not silently recreate missing historical objects.
+    let checksum: String = sqlx::query_scalar("DELETE FROM r_suite.schema_migrations WHERE application='identity' AND version=1 RETURNING checksum")
+        .fetch_one(&mut conn).await.unwrap();
+    assert_eq!(fleet.upgrade(id).await,Err(SchemaError::InvalidHistory));
+    sqlx::query("INSERT INTO r_suite.schema_migrations(application,version,checksum) VALUES('identity',1,$1)")
+        .bind(checksum).execute(&mut conn).await.unwrap();
+    fleet.upgrade(id).await.unwrap();
+    assert!(TenantDatabase::resolve(catalog.pool(),id).await.is_ok());
+}
