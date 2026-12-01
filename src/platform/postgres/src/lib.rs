@@ -88,3 +88,5 @@ pub async fn migrate_shared(url: &str) -> Result<(), CatalogError> {
     pool.close().await;
     result
 }
+
+pub mod provisioning;
