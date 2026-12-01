@@ -297,7 +297,7 @@ impl AuthService {
     }
 }
 
-fn new_token() -> Result<(String, String, digest::Digest), AuthError> {
+pub(crate) fn new_token() -> Result<(String, String, digest::Digest), AuthError> {
     use std::fmt::Write;
     let random = SystemRandom::new();
     let mut bytes = [0u8; 32];
@@ -322,7 +322,7 @@ fn new_token() -> Result<(String, String, digest::Digest), AuthError> {
     ))
 }
 
-fn token_digest(token: &str) -> Result<digest::Digest, AuthError> {
+pub(crate) fn token_digest(token: &str) -> Result<digest::Digest, AuthError> {
     if token.len() != 43 {
         return Err(AuthError::InvalidSession);
     }
