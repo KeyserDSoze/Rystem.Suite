@@ -104,3 +104,5 @@ fn openapi_document() -> Value {
 }
 
 pub mod identity;
+
+pub mod tls;
