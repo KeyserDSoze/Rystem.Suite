@@ -69,7 +69,11 @@ pub trait ApplicationSecretProvider: Send + Sync {
 }
 
 impl FileSecrets {
-    pub async fn load_application(&self, id: OrganizationId, app: Application) -> Result<String, SecretError> {
+    pub async fn load_application(
+        &self,
+        id: OrganizationId,
+        app: Application,
+    ) -> Result<String, SecretError> {
         #[cfg(unix)]
         {
             let root = self.root.clone();
@@ -88,7 +92,11 @@ impl FileSecrets {
 }
 
 impl ApplicationSecretProvider for FileSecrets {
-    async fn load_application(&self, id: OrganizationId, app: Application) -> Result<String, SecretError> {
+    async fn load_application(
+        &self,
+        id: OrganizationId,
+        app: Application,
+    ) -> Result<String, SecretError> {
         FileSecrets::load_application(self, id, app).await
     }
 }
@@ -162,11 +170,7 @@ mod local {
         }
     }
 
-    pub(super) fn load(
-        root: &Path,
-        filename: &str,
-        create: bool,
-    ) -> Result<String, SecretError> {
+    pub(super) fn load(root: &Path, filename: &str, create: bool) -> Result<String, SecretError> {
         check_root(root)?;
         let path = root.join(filename);
         if let Some(value) = read(&path)? {

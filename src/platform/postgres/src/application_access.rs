@@ -202,7 +202,10 @@ impl ApplicationRouter {
             .await
             .map_err(|_| AccessError::NotRoutable)?;
         let pool = connect_scoped(self.cluster.clone(), id, app, secret, max_connections).await?;
-        if crate::subscriptions::require_entitlement(&self.catalog, id, app).await.is_err() {
+        if crate::subscriptions::require_entitlement(&self.catalog, id, app)
+            .await
+            .is_err()
+        {
             pool.close().await;
             return Err(AccessError::NotRoutable);
         }
