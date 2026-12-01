@@ -122,4 +122,30 @@ secret_dir="$(mktemp -d)"
 chmod 700 "$secret_dir"
 export R_SUITE_TEST_SECRET_DIR="$secret_dir"
 cargo test --locked -p r-suite-postgres --test subscription_contract free_purchase_reconciles_only_enabled_products -- --ignored --exact
+
+# Real executable automatically reconciles an approved Free subscription.
+# Fixture writes simulate the trusted purchase command; service contract above
+# verifies the actual request path, audit, idempotency and Free approval.
+export R_SUITE_SECRET_DIR="$secret_dir"
+catalog_sql "UPDATE identity.organizations SET lifecycle_state='active' WHERE id='$second'"
+catalog_sql "INSERT INTO subscriptions.organization_subscriptions(organization_id,product,plan_key,plan_version,price_minor,currency,billing_status,state,last_result,next_attempt_at) VALUES('$second','mail','free',1,0,'EUR','approved_free','pending','requested',now())"
+start_worker
+subscription_ready=false
+for i in {1..45}; do
+  kill -0 "$worker_pid" || exit 1
+  if [ "$(catalog_sql "SELECT state FROM subscriptions.organization_subscriptions WHERE organization_id='$second' AND product='mail'")" = active ]; then
+    subscription_ready=true
+    break
+  fi
+  sleep 1
+done
+test "$subscription_ready" = true
+stop_worker
+suffix="${second//-/}"
+test -s "$secret_dir/rs_re_$suffix.secret"
+test ! -e "$secret_dir/rs_rd_$suffix.secret"
+test "$(catalog_sql "SELECT count(*) FROM subscriptions.organization_subscriptions WHERE organization_id='$second' AND product='drive'")" = 0
+test "$(catalog_sql "SELECT count(*) FROM subscriptions.activation_events WHERE organization_id='$second' AND product='mail' AND event='activated'")" = 1
+test "$(catalog_sql "SELECT count(*) FROM pg_roles WHERE rolname='rs_rd_$suffix'")" = 0
+echo "Real worker automatically provisioned only the approved Free mail product."
 rm -rf "$secret_dir"
