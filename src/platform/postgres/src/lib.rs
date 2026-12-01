@@ -65,10 +65,32 @@ async fn connect_checked(
         .connect(url)
         .await
         .map_err(|_| CatalogError::Connection)?;
+    // NOINHERIT is not enough: a membership can still permit SET ROLE.
+    // The catalog owner may migrate; the runtime must never own objects
+    // or hold database/schema DDL privileges. Treat any drift as denial.
     let allowed: Result<bool, _> = sqlx::query_scalar(
-        "SELECT current_database() = 'r_suite_shared' AND current_user = $1          AND session_user = current_user          AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)          FROM pg_roles WHERE rolname = current_user",
+        "SELECT current_database() = 'r_suite_shared' AND current_user = $1
+         AND session_user = current_user AND rolcanlogin
+         AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)
+         AND NOT EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member=pg_roles.oid)
+         AND EXISTS (SELECT 1 FROM pg_database d WHERE d.datname=current_database()
+                     AND pg_get_userbyid(d.datdba)='rsuite_catalog_owner')
+         AND (NOT $2::boolean OR (
+             NOT has_database_privilege(current_user,current_database(),
+                                        'CREATE,TEMP,CONNECT WITH GRANT OPTION')
+             AND NOT EXISTS (
+                 SELECT 1 FROM pg_namespace n
+                 WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+                 AND (n.nspowner=pg_roles.oid OR has_schema_privilege(
+                      current_user,n.oid,'CREATE,USAGE WITH GRANT OPTION')))
+             AND NOT EXISTS (
+                 SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                 WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+                 AND c.relowner=pg_roles.oid)))
+         FROM pg_roles WHERE rolname = current_user",
     )
     .bind(role)
+    .bind(role == "rsuite_catalog_runtime")
     .fetch_one(&pool)
     .await;
     if !matches!(allowed, Ok(true)) {
