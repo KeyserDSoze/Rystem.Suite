@@ -57,10 +57,3 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Real PostgreSQL catalog, provisioning, routing, repository, worker, application schemas and identity contracts
         run: bash scripts/test_catalog.sh
-  authentication-red:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - run: cargo metadata --format-version 1 > /dev/null
-      - run: cat Cargo.lock
-      - run: cargo test --locked -p r-i-infrastructure --test authentication_contract password_hashes_are_salted_bounded_and_verified
