@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Isolated test PostgreSQL, never a user's database.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cid="$(docker run --rm -d -e POSTGRES_PASSWORD=fixture-bootstrap-only   -e POSTGRES_INITDB_ARGS='--auth-host=scram-sha-256 --auth-local=scram-sha-256'   -p 127.0.0.1::5432 postgres:17.12-alpine)"
+cleanup() {
+  local status=$?
+  if [ "$status" -ne 0 ]; then docker logs "$cid" >&2 || true; fi
+  docker rm -f "$cid" >/dev/null 2>&1 || true
+  return "$status"
+}
+trap cleanup EXIT
+wait_pg() {
+  for i in {1..60}; do
+    if docker exec -e PGPASSWORD=fixture-bootstrap-only "$cid" psql -h 127.0.0.1 -U postgres -Atqc 'SELECT 1' >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+wait_pg
+docker exec -i -e PGPASSWORD=fixture-bootstrap-only "$cid" psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 <<'SQL'
+CREATE ROLE rsuite_catalog_owner LOGIN PASSWORD 'fixture-owner-only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+CREATE ROLE rsuite_catalog_runtime LOGIN PASSWORD 'fixture-runtime-only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+CREATE DATABASE r_suite_shared OWNER rsuite_catalog_owner;
+REVOKE ALL ON DATABASE r_suite_shared FROM PUBLIC;
+GRANT CONNECT ON DATABASE r_suite_shared TO rsuite_catalog_runtime;
+SQL
+port="$(docker port "$cid" 5432/tcp | sed 's/.*://')"
+export R_SUITE_TEST_MIGRATION_URL="postgres://rsuite_catalog_owner:fixture-owner-only@127.0.0.1:$port/r_suite_shared?sslmode=disable"
+export R_SUITE_TEST_CATALOG_URL="postgres://rsuite_catalog_runtime:fixture-runtime-only@127.0.0.1:$port/r_suite_shared?sslmode=disable"
+cargo test --locked -p r-suite-postgres --test catalog_contract shared_catalog_migration_and_runtime_permissions -- --ignored --exact
+docker restart "$cid" >/dev/null
+wait_pg
+cargo test --locked -p r-suite-postgres --test catalog_contract persisted_after_restart -- --ignored --exact

@@ -1,3 +1,7 @@
-# postgres
-Adapter placeholder; implement with contract tests.
+# Shared PostgreSQL catalog
 
+First R-I persistence primitive. Dedicated shared database `r_suite_shared`, schema `identity`, embedded SQLx migrations, bounded pool (1–64 connections, 5-second acquire timeout). Role names are explicit: `rsuite_catalog_owner` (non-superuser database owner, migration only) and `rsuite_catalog_runtime` (non-superuser runtime; CONNECT, USAGE and selected table DML, no DELETE or ID changes). Bootstrap by a separate privileged operator; create those login roles with independently generated secrets, create the database owned by the migration role, revoke PUBLIC database privileges, grant runtime CONNECT. Do not assign these roles privileged memberships. Production connections must use verified TLS; isolated fixture uses sslmode=disable. The public schema migration ledger is not accessible to runtime.
+
+Apply migrations with `R_SUITE_MIGRATION_URL` injected securely, then `cargo run --locked -p r-suite-postgres --bin r-suite-catalog-migrate`. No DSN or underlying SQL errors printed by the migrator. The API does not yet use this catalog; no organization endpoints or organization database creation. #12 defines domain behavior; #5 implements provisioning; #13 adds authorized management endpoints. This migration's constraints do not implement lifecycle transitions.
+
+Run real database integration tests with `bash scripts/test_catalog.sh` (isolated Docker fixture with test-only credentials). Unit tests, lint and release builds run on all three supported operating systems; live PostgreSQL contracts run on Linux. For actual production migration/backup and credential rotation see upcoming #42 and #10.
