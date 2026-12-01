@@ -59,9 +59,7 @@ pub struct OrganizationName(String);
 impl OrganizationName {
     pub fn parse(raw: &str) -> Result<Self, OrganizationError> {
         let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || trimmed.chars().count() > 200
-            || raw.chars().any(char::is_control)
+        if trimmed.is_empty() || trimmed.chars().count() > 200 || raw.chars().any(char::is_control)
         {
             return Err(OrganizationError::InvalidName);
         }
