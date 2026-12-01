@@ -11,6 +11,7 @@ use r_i_infrastructure::{
 };
 use r_suite_api::{
     identity::{web::WebOrigin, NativeIdentity},
+    ingress::TrustedIngress,
     Readiness,
 };
 use r_suite_cache::{Budget, RateLimiter, RatePolicy};
@@ -216,7 +217,23 @@ async fn browser_cookie_and_csrf_contract() {
             .0,
         StatusCode::PAYLOAD_TOO_LARGE
     );
-    let issued = call(&router, "POST", LOGIN, &payload, &good).await;
+    // The test transport peer is explicitly allowlisted. Proxy mode is an
+    // internal composition only, not a claim that the peer is authenticated.
+    let proxied = TrustedIngress::new(vec!["192.0.2.89".parse().unwrap()])
+        .unwrap()
+        .wrap(router.clone());
+    let forwarded = [
+        good[0], good[1], good[2],
+        ("x-forwarded-for", "198.51.100.91"),
+        ("x-forwarded-proto", "https"),
+    ];
+    let mut invalid_origin = forwarded;
+    invalid_origin[1] = ("origin", "https://evil.example");
+    assert_eq!(
+        call(&proxied, "POST", LOGIN, &payload, &invalid_origin).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let issued = call(&proxied, "POST", LOGIN, &payload, &forwarded).await;
     assert_eq!(issued.0, StatusCode::CREATED);
     assert_eq!(issued.2, json!({"expires_in":3600}));
     let cookie = issued.1["set-cookie"].to_str().unwrap();
@@ -375,6 +392,19 @@ async fn browser_cookie_and_csrf_contract() {
     let fresh = call(&router, "POST", LOGIN, &payload, &good).await;
     assert_eq!(fresh.0, StatusCode::CREATED);
     assert_ne!(fresh.1["set-cookie"], issued.1["set-cookie"]);
+    // Actual guarded login uses the forwarded client, not the proxy peer.
+    // The direct request and proxied request must use two source counters.
+    let client = redis::Client::open(url.as_str()).unwrap();
+    let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+    let source_keys: Vec<String> = redis::cmd("KEYS")
+        .arg("rsuite:security:v1:login:source:*")
+        .query_async(&mut conn).await.unwrap();
+    assert_eq!(source_keys.len(), 2);
+    for key in source_keys {
+        let count: u32 = redis::cmd("GET").arg(key).query_async(&mut conn).await.unwrap();
+        assert_eq!(count, 1);
+    }
+
     let fresh_pair = fresh.1["set-cookie"]
         .to_str()
         .unwrap()
