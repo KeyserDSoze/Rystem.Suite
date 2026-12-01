@@ -1057,6 +1057,7 @@ dependencies = [
  "r-suite-cache",
  "r-suite-postgres",
  "redis",
+ "serde",
  "serde_json",
  "sqlx",
  "tokio",

@@ -16,6 +16,7 @@ use r_i_infrastructure::{
 };
 use r_suite_cache::{Budget, RateLimiter, RatePolicy};
 use r_suite_postgres::{CatalogPool, PoolConfig};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::{env, io, net::SocketAddr, sync::Arc, time::Duration};
@@ -213,16 +214,23 @@ async fn boundary(request: Request, next: Next) -> Response {
     response
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoginRequest {
+    handle: String,
+    password: String,
+}
+
 async fn login(
     State(state): State<HttpState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    body: Result<Json<Value>, JsonRejection>,
+    body: Result<Json<LoginRequest>, JsonRejection>,
 ) -> Response {
     if headers.contains_key(header::AUTHORIZATION) {
         return error(StatusCode::BAD_REQUEST);
     }
-    let Json(body) = match body {
+    let Json(LoginRequest { handle, password }) = match body {
         Ok(body) => body,
         Err(rejection) => {
             return error(match rejection.status() {
@@ -232,16 +240,7 @@ async fn login(
             })
         }
     };
-    let Some(fields) = body.as_object() else {
-        return error(StatusCode::BAD_REQUEST);
-    };
-    let (Some(handle), Some(password)) = (
-        fields.get("handle").and_then(Value::as_str),
-        fields.get("password").and_then(Value::as_str),
-    ) else {
-        return error(StatusCode::BAD_REQUEST);
-    };
-    if fields.len() != 2 || handle.len() > 64 || password.len() > 1024 {
+    if handle.len() > 64 || password.len() > 1024 {
         return error(StatusCode::BAD_REQUEST);
     }
     match state
@@ -249,8 +248,8 @@ async fn login(
         .guarded
         .login(
             TrustedSource::direct_peer(peer),
-            handle,
-            password,
+            &handle,
+            &password,
             TTL_SECONDS,
         )
         .await

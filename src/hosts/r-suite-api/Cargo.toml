@@ -10,6 +10,7 @@ r-suite-cache = { path = "../../platform/cache" }
 r-suite-postgres = { path = "../../platform/postgres" }
 axum.workspace = true
 tokio.workspace = true
+serde = { version = "=1.0.229", features = ["derive"] }
 serde_json.workspace = true
 sqlx.workspace = true
 

@@ -5,6 +5,13 @@ cd "$(dirname "$0")/.."
 cid="$(docker run --rm -d -e POSTGRES_PASSWORD=fixture-bootstrap-only   -e POSTGRES_INITDB_ARGS='--auth-host=scram-sha-256 --auth-local=scram-sha-256'   -p 127.0.0.1::5432 postgres:17.12-alpine)"
 cleanup() {
   local status=$?
+  if [ -n "${api_pid:-}" ]; then
+    kill -TERM "$api_pid" 2>/dev/null || true
+    if ! timeout 10 tail --pid="$api_pid" -f /dev/null; then
+      kill -KILL "$api_pid" 2>/dev/null || true
+    fi
+    wait "$api_pid" 2>/dev/null || true
+  fi
   if [ -n "${worker_pid:-}" ]; then
     kill -TERM "$worker_pid" 2>/dev/null || true
     if ! timeout 10 tail --pid="$worker_pid" -f /dev/null; then
@@ -184,3 +191,33 @@ docker exec -e REDISCLI_AUTH=native-http-fixture-only "$valkey_cid" valkey-cli P
 valkey_port="$(docker port "$valkey_cid" 6379/tcp | sed 's/.*://')"
 export R_SUITE_TEST_VALKEY_URL="redis://:native-http-fixture-only@127.0.0.1:$valkey_port/0"
 cargo test --locked -p r-suite-api --test native_identity_contract native_http_session_contract -- --ignored --exact
+
+# Real executable and TCP transport smoke, with a new isolated Valkey.
+docker rm -f "$valkey_cid" >/dev/null 2>&1 || true
+valkey_cid="$(docker run -d -p 127.0.0.1::6379 valkey/valkey:8.1.12-alpine valkey-server --requirepass native-http-smoke-only --maxmemory 128mb --maxmemory-policy noeviction --appendonly yes --appendfsync always)"
+for i in {1..30}; do
+  if docker exec -e REDISCLI_AUTH=native-http-smoke-only "$valkey_cid" valkey-cli PING | grep -qx PONG; then break; fi
+  sleep 1
+done
+docker exec -e REDISCLI_AUTH=native-http-smoke-only "$valkey_cid" valkey-cli PING | grep -qx PONG
+valkey_port="$(docker port "$valkey_cid" 6379/tcp | sed 's/.*://')"
+export R_SUITE_IDENTITY_MODE=development-loopback
+export R_SUITE_IDENTITY_CATALOG_URL="$R_SUITE_TEST_CATALOG_URL"
+export R_SUITE_IDENTITY_VALKEY_URL="redis://:native-http-smoke-only@127.0.0.1:$valkey_port/0"
+export R_SUITE_IDENTITY_HMAC_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+cargo build --locked -p r-suite-api --bin r-suite-api
+if R_SUITE_BIND=0.0.0.0:18789 target/debug/r-suite-api; then exit 1; fi
+if env -u R_SUITE_IDENTITY_CATALOG_URL R_SUITE_BIND=127.0.0.1:18789 target/debug/r-suite-api; then exit 1; fi
+R_SUITE_BIND=127.0.0.1:18789 target/debug/r-suite-api &
+api_pid=$!
+for i in {1..30}; do
+  kill -0 "$api_pid" || exit 1
+  if curl -fsS --max-time 3 http://127.0.0.1:18789/readyz >/dev/null; then break; fi
+  sleep 1
+done
+python3 scripts/test_native_http.py
+kill -TERM "$api_pid"
+timeout 15 tail --pid="$api_pid" -f /dev/null
+wait "$api_pid"
+unset api_pid
+echo "Native identity executable, real TCP session and graceful shutdown verified."

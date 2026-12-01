@@ -162,6 +162,27 @@ async fn native_http_session_contract() {
         call(&router, "POST", login, "{", &[]).await.0,
         StatusCode::BAD_REQUEST
     );
+    for invalid in [
+        r#"{"handle":"http-alice","handle":"other","password":"ignored"}"#,
+        r#"{"handle":"http-alice","password":"ignored","ttl":86400}"#,
+    ] {
+        assert_eq!(
+            call(&router, "POST", login, invalid, &[]).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        call(
+            &router,
+            "POST",
+            login,
+            &payload,
+            &[("authorization", "Bearer invalid")]
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
     let unknown = call(
         &router,
         "POST",
