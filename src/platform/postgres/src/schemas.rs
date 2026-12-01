@@ -4,17 +4,32 @@ use crate::provisioning::DatabaseNames;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use r_i_domain::OrganizationId;
 use ring::digest;
-use sqlx::{postgres::PgConnectOptions, ConnectOptions, Connection, PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{
+    postgres::PgConnectOptions, ConnectOptions, Connection, PgConnection, PgPool, Postgres,
+    Transaction,
+};
 use std::time::Duration;
 
 pub const APP_SCHEMAS: [&str; 4] = ["identity", "mail", "drive", "connect"];
 pub const BASELINE_VERSION: i32 = 1;
 
 const MIGRATIONS: [(&str, &str); 4] = [
-    ("identity", include_str!("../organization-migrations/identity/0001_schema.sql")),
-    ("mail", include_str!("../organization-migrations/mail/0001_schema.sql")),
-    ("drive", include_str!("../organization-migrations/drive/0001_schema.sql")),
-    ("connect", include_str!("../organization-migrations/connect/0001_schema.sql")),
+    (
+        "identity",
+        include_str!("../organization-migrations/identity/0001_schema.sql"),
+    ),
+    (
+        "mail",
+        include_str!("../organization-migrations/mail/0001_schema.sql"),
+    ),
+    (
+        "drive",
+        include_str!("../organization-migrations/drive/0001_schema.sql"),
+    ),
+    (
+        "connect",
+        include_str!("../organization-migrations/connect/0001_schema.sql"),
+    ),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,7 +140,11 @@ impl SchemaFleet {
     /// The catalog row lock coordinates with provisioning. A failed
     /// migration blocks new routing and is retryable without destroying data.
     pub async fn upgrade(&self, id: OrganizationId) -> Result<(), SchemaError> {
-        let mut tx = self.catalog.begin().await.map_err(|_| SchemaError::CatalogUnavailable)?;
+        let mut tx = self
+            .catalog
+            .begin()
+            .await
+            .map_err(|_| SchemaError::CatalogUnavailable)?;
         let eligible: Option<bool> = sqlx::query_scalar(
             "SELECT provisioning_state='ready' AND lifecycle_state<>'archived'
              FROM identity.organizations WHERE id=$1::uuid FOR UPDATE",
@@ -159,20 +178,28 @@ impl SchemaFleet {
         .execute(&mut *tx)
         .await
         .map_err(|_| SchemaError::CatalogUnavailable)?;
-        tx.commit().await.map_err(|_| SchemaError::CatalogUnavailable)?;
+        tx.commit()
+            .await
+            .map_err(|_| SchemaError::CatalogUnavailable)?;
         result
     }
 
     async fn apply(&self, id: OrganizationId) -> Result<(), SchemaError> {
         let names = DatabaseNames::new(id);
         let options = self.cluster.clone().database(names.database());
-        let mut conn = tokio::time::timeout(Duration::from_secs(5), PgConnection::connect_with(&options))
+        let mut conn =
+            tokio::time::timeout(Duration::from_secs(5), PgConnection::connect_with(&options))
+                .await
+                .map_err(|_| SchemaError::MigrationFailed)?
+                .map_err(|_| SchemaError::MigrationFailed)?;
+        let mut tx = conn
+            .begin()
             .await
-            .map_err(|_| SchemaError::MigrationFailed)?
             .map_err(|_| SchemaError::MigrationFailed)?;
-        let mut tx = conn.begin().await.map_err(|_| SchemaError::MigrationFailed)?;
         apply_baseline(&mut tx, id).await?;
-        tx.commit().await.map_err(|_| SchemaError::MigrationFailed)?;
+        tx.commit()
+            .await
+            .map_err(|_| SchemaError::MigrationFailed)?;
         Ok(())
     }
 
@@ -198,8 +225,12 @@ impl SchemaFleet {
         .map_err(|_| SchemaError::CatalogUnavailable)?;
         let mut outcomes = Vec::with_capacity(ids.len());
         for bytes in ids {
-            let id = OrganizationId::from_bytes(bytes.try_into().map_err(|_| SchemaError::IdentityMismatch)?)
-                .map_err(|_| SchemaError::IdentityMismatch)?;
+            let id = OrganizationId::from_bytes(
+                bytes
+                    .try_into()
+                    .map_err(|_| SchemaError::IdentityMismatch)?,
+            )
+            .map_err(|_| SchemaError::IdentityMismatch)?;
             outcomes.push((id, self.upgrade(id).await));
         }
         Ok(outcomes)
