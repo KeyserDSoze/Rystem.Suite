@@ -151,6 +151,36 @@ impl Organization {
         })
     }
 
+    /// Rehydrate persisted state without replaying creation or transition events.
+    pub fn restore(
+        id: OrganizationId,
+        slug: &str,
+        display_name: &str,
+        lifecycle: Lifecycle,
+        provisioning: Provisioning,
+    ) -> Result<Self, OrganizationError> {
+        let name = OrganizationName::parse(display_name)?;
+        if name.as_str() != display_name {
+            return Err(OrganizationError::InvalidName);
+        }
+        let valid = match lifecycle {
+            Lifecycle::Pending => true,
+            Lifecycle::Active | Lifecycle::Suspended => provisioning == Provisioning::Ready,
+            Lifecycle::Archived => provisioning != Provisioning::Running,
+        };
+        if !valid {
+            return Err(OrganizationError::InvalidTransition);
+        }
+        Ok(Self {
+            id,
+            slug: OrganizationSlug::parse(slug)?,
+            name,
+            lifecycle,
+            provisioning,
+            events: Vec::new(),
+        })
+    }
+
     pub fn id(&self) -> OrganizationId {
         self.id
     }

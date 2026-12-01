@@ -8,6 +8,8 @@ pub enum RepositoryError {
     DuplicateId,
     DuplicateSlug,
     Unavailable,
+    InvalidState,
+    CorruptData,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +25,14 @@ pub trait OrganizationRepository: Send + Sync {
         &'a self,
         organization: &'a Organization,
     ) -> impl Future<Output = Result<(), RepositoryError>> + Send + 'a;
+}
+
+/// Read persisted aggregates, without replaying domain events.
+pub trait OrganizationReader: Send + Sync {
+    fn get(
+        &self,
+        id: OrganizationId,
+    ) -> impl Future<Output = Result<Option<Organization>, RepositoryError>> + Send + '_;
 }
 
 pub async fn create_organization<R: OrganizationRepository>(

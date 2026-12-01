@@ -55,10 +55,5 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Real PostgreSQL catalog, provisioning, permissions and restart contracts
+      - name: Real PostgreSQL catalog, provisioning, routing and R-I repository contracts
         run: bash scripts/test_catalog.sh
-  repository-red:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - run: cargo test --locked -p r-i-domain --test restore_contract

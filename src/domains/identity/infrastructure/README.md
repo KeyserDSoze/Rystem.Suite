@@ -1,3 +1,5 @@
-# identity / infrastructure
-Reserved for the infrastructure layer. Follow docs/ARCHITECTURE.md; implementation requires a feature issue and RED test.
+# R-I infrastructure
 
+PgOrganizationRepository implements the application insert and read ports over a verified CatalogPool. The shared catalog owns global ID and slug uniqueness; the database unique constraints are the arbitration point, including concurrent creates. Rehydration validates domain invariants and never emits a creation event. A missing row returns None; inconsistent persisted state is CorruptData; unavailable DB is distinct from typed duplicate ID/slug. The adapter does not expose a raw SQL pool or public HTTP endpoint.
+
+Insert only accepts new pending/pending aggregates. Lifecycle mutation, optimistic concurrency, authorized endpoints and atomic event outbox are #13/#6, not part of this adapter. No direct SQL calls from the domain or application. Integration tests run through scripts/test_catalog.sh.

@@ -1,0 +1,4 @@
+# ADR 0007 — R-I organization persistence adapter
+Status: implemented candidate; validate CI before closing #54.
+
+The R-I infrastructure crate implements the application OrganizationRepository and OrganizationReader ports using the shared CatalogPool. SQLx is only an infrastructure dependency. Insert uses a single statement with the existing unique constraints as the concurrency arbiter; PostgreSQL constraint names distinguish duplicate ID and duplicate slug. Only pending/pending aggregates may be inserted. Restore validates canonical name, slug and lifecycle/provisioning combinations; it creates no events. Return CorruptData on inconsistent legacy rows rather than silently normalizing them or creating a new organization. Authorization and lifecycle writes with optimistic concurrency are future work (#13/#18); event outbox is #6. Tests exercise real PostgreSQL, concurrent duplicate slug, duplicate ID, round trip, invalid state and closed-pool failure.
