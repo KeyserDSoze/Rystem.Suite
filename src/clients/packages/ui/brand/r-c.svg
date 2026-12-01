@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-labelledby="title">
+  <title id="title">R-C — Connect</title>
+  <rect x="4" y="4" width="92" height="92" rx="22" fill="#be185d"/>
+  <path d="M25 21 H51 C67 21 76 31 76 44 C76 55 69 63 58 66 L79 80 H60 L42 61 H40 V80 H25 Z M40 34 V49 H51 C58 49 61 46 61 42 C61 37 58 34 51 34 Z" fill="#ffffff" fill-rule="evenodd"/>
+</svg>

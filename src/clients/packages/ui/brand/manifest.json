@@ -15,6 +15,16 @@
       "label": "Email Server",
       "accent": "#7656cf",
       "asset": "r-e.svg"
+    },
+    "R-D": {
+      "label": "Drive",
+      "accent": "#b45309",
+      "asset": "r-d.svg"
+    },
+    "R-C": {
+      "label": "Connect",
+      "accent": "#be185d",
+      "asset": "r-c.svg"
     }
   },
   "themes": {

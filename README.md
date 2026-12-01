@@ -2,9 +2,9 @@
 
 # R-Suite — Rystem Suite
 
-Organization-first productivity and collaboration platform. Rust APIs, PostgreSQL, React Native/Expo and Tamagui. **R-I (Identity and Organizations)** first, **R-E (Email Server)** next; Drive and Connect are future contexts.
+Organization-first productivity and collaboration platform. Rust APIs, PostgreSQL, React Native/Expo and Tamagui. **R-I (Identity and Organizations)** first, **R-E (Email Server)** next; **R-D (Drive)** and **R-C (Connect)** are future contexts.
 
-**Status:** HTTP host and local infrastructure foundation only. No operational identity provider, mail server or production deployment.
+**Status:** HTTP host, local infrastructure and organization persistence/provisioning foundations. No operational identity provider, mail server or production deployment.
 
 ```sh
 cargo run --locked -p r-suite-api

@@ -393,7 +393,7 @@ async fn execute(conn: &mut PgConnection, ddl: &str) -> Result<(), ProvisioningE
     Ok(())
 }
 
-fn valid_secret(secret: &str) -> bool {
+pub(crate) fn valid_secret(secret: &str) -> bool {
     (32..=128).contains(&secret.len())
         && secret
             .bytes()
@@ -402,7 +402,7 @@ fn valid_secret(secret: &str) -> bool {
 
 /// PostgreSQL SCRAM verifier serialization using ring's reviewed primitives.
 /// ASCII-only input avoids SASLprep ambiguity. A verifier is sensitive, not a log value.
-fn scram_verifier(secret: &str) -> Result<String, ProvisioningError> {
+pub(crate) fn scram_verifier(secret: &str) -> Result<String, ProvisioningError> {
     use rand::SecureRandom;
     let mut salt = [0u8; 16];
     rand::SystemRandom::new()
