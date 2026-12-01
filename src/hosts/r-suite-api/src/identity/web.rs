@@ -121,7 +121,7 @@ fn check_boundary(request: &Request, origin: &WebOrigin) -> Result<(), StatusCod
     }
     // Same-origin GET requests often omit Origin. Mutations never may.
     match one(headers, "origin")? {
-        Some(value) if value == &origin.origin => {}
+        Some(value) if value == origin.origin => {}
         None if request.method() == Method::GET => {}
         _ => return Err(StatusCode::FORBIDDEN),
     }
