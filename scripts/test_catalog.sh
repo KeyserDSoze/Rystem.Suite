@@ -27,10 +27,15 @@ CREATE DATABASE r_suite_shared OWNER rsuite_catalog_owner;
 REVOKE ALL ON DATABASE r_suite_shared FROM PUBLIC;
 GRANT CONNECT ON DATABASE r_suite_shared TO rsuite_catalog_runtime;
 SQL
-port="$(docker port "$cid" 5432/tcp | sed 's/.*://')"
-export R_SUITE_TEST_MIGRATION_URL="postgres://rsuite_catalog_owner:fixture-owner-only@127.0.0.1:$port/r_suite_shared?sslmode=disable"
-export R_SUITE_TEST_CATALOG_URL="postgres://rsuite_catalog_runtime:fixture-runtime-only@127.0.0.1:$port/r_suite_shared?sslmode=disable"
+set_connection_urls() {
+  port="$(docker port "$cid" 5432/tcp | sed 's/.*://')"
+  export R_SUITE_TEST_MIGRATION_URL="postgres://rsuite_catalog_owner:fixture-owner-only@127.0.0.1:$port/r_suite_shared?sslmode=disable"
+  export R_SUITE_TEST_CATALOG_URL="postgres://rsuite_catalog_runtime:fixture-runtime-only@127.0.0.1:$port/r_suite_shared?sslmode=disable"
+}
+set_connection_urls
 cargo test --locked -p r-suite-postgres --test catalog_contract shared_catalog_migration_and_runtime_permissions -- --ignored --exact
 docker restart "$cid" >/dev/null
 wait_pg
+# Docker may reassign ephemeral host ports across restarts. Resolve the current mapping.
+set_connection_urls
 cargo test --locked -p r-suite-postgres --test catalog_contract persisted_after_restart -- --ignored --exact
