@@ -35,6 +35,12 @@ async fn free_purchase_reconciles_only_enabled_products() {
     )
     .await
     .unwrap();
+    let control = r_suite_postgres::WorkerCatalogPool::connect(
+        &std::env::var("R_SUITE_TEST_WORKER_CATALOG_URL").unwrap(),
+        r_suite_postgres::PoolConfig::new(4).unwrap(),
+    )
+    .await
+    .unwrap();
     let cluster =
         PgConnectOptions::from_str(&std::env::var("R_SUITE_TEST_PROVISIONER_URL").unwrap())
             .unwrap();
@@ -45,7 +51,7 @@ async fn free_purchase_reconciles_only_enabled_products() {
     let secrets = FileSecrets::new(root.clone(), true).unwrap();
     let svc = SubscriptionService::new(catalog.pool().clone());
     let worker = SubscriptionWorker::new(
-        catalog.pool().clone(),
+        control.pool().clone(),
         cluster.clone(),
         secrets.clone(),
         RetryConfig::new(60, 120).unwrap(),
@@ -86,7 +92,7 @@ async fn free_purchase_reconciles_only_enabled_products() {
     assert_eq!(svc.state(org, Application::Drive).await.unwrap(), None);
     assert_eq!(worker.tick().await.unwrap(), SubscriptionTick::Idle);
     let base = "subscription-base-secret-012345678901234567890";
-    Provisioner::new(catalog.pool().clone(), cluster.clone())
+    Provisioner::new(control.pool().clone(), cluster.clone())
         .provision(org, base)
         .await
         .unwrap();
@@ -97,7 +103,7 @@ async fn free_purchase_reconciles_only_enabled_products() {
         .unwrap();
     let read_only = FileSecrets::new(root.clone(), false).unwrap();
     let missing = SubscriptionWorker::new(
-        catalog.pool().clone(),
+        control.pool().clone(),
         cluster.clone(),
         read_only,
         RetryConfig::new(60, 120).unwrap(),
@@ -153,7 +159,7 @@ async fn free_purchase_reconciles_only_enabled_products() {
         .await
         .unwrap();
     assert_ne!(mail_secret, drive_secret);
-    ApplicationAccess::new(catalog.pool().clone(), cluster.clone())
+    ApplicationAccess::new(control.pool().clone(), cluster.clone())
         .enroll(org, Application::Drive, &drive_secret)
         .await
         .unwrap();
@@ -191,7 +197,7 @@ async fn free_purchase_reconciles_only_enabled_products() {
         SubscriptionState::Pending
     );
     let restarted = SubscriptionWorker::new(
-        catalog.pool().clone(),
+        control.pool().clone(),
         cluster.clone(),
         FileSecrets::new(root, false).unwrap(),
         RetryConfig::new(60, 120).unwrap(),

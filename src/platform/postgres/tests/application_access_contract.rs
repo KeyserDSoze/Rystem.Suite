@@ -43,6 +43,12 @@ async fn application_roles_isolate_schemas_and_organizations() {
     )
     .await
     .unwrap();
+    let control = r_suite_postgres::WorkerCatalogPool::connect(
+        &std::env::var("R_SUITE_TEST_WORKER_CATALOG_URL").unwrap(),
+        r_suite_postgres::PoolConfig::new(4).unwrap(),
+    )
+    .await
+    .unwrap();
     let admin = PgConnectOptions::from_str(&std::env::var("R_SUITE_TEST_PROVISIONER_URL").unwrap())
         .unwrap();
     let a = OrganizationId::from_bytes([81; 16]).unwrap();
@@ -52,7 +58,7 @@ async fn application_roles_isolate_schemas_and_organizations() {
     let re = "mail-fixture-secret-012345678901234567890";
     let rd = "drive-fixture-secret-012345678901234567890";
     let rc = "connect-fixture-secret-012345678901234567890";
-    let provisioner = Provisioner::new(catalog.pool().clone(), admin.clone());
+    let provisioner = Provisioner::new(control.pool().clone(), admin.clone());
     for (id, slug) in [(a, "access-a"), (b, "access-b")] {
         sqlx::query(
             "INSERT INTO identity.organizations(id,slug,display_name) VALUES($1::uuid,$2,$2)",
@@ -69,7 +75,7 @@ async fn application_roles_isolate_schemas_and_organizations() {
             .await
             .unwrap();
     }
-    let access = ApplicationAccess::new(catalog.pool().clone(), admin.clone());
+    let access = ApplicationAccess::new(control.pool().clone(), admin.clone());
     let router = ApplicationRouter::new(catalog.pool().clone(), admin.clone());
     for (app, secret) in [
         (Application::Identity, ri),

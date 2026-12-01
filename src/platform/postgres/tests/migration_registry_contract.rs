@@ -27,13 +27,19 @@ async fn upgrade_v1_preserves_data_and_rejects_drift() {
     )
     .await
     .unwrap();
+    let control = r_suite_postgres::WorkerCatalogPool::connect(
+        &std::env::var("R_SUITE_TEST_WORKER_CATALOG_URL").unwrap(),
+        r_suite_postgres::PoolConfig::new(4).unwrap(),
+    )
+    .await
+    .unwrap();
     let admin = PgConnectOptions::from_str(&std::env::var("R_SUITE_TEST_PROVISIONER_URL").unwrap())
         .unwrap();
     let id = OrganizationId::from_bytes([71; 16]).unwrap();
     let secret = "registry-fixture-secret-012345678901234567890";
     sqlx::query("INSERT INTO identity.organizations(id,slug,display_name) VALUES($1::uuid,'registry-first','Registry')")
         .bind(id.to_string()).execute(catalog.pool()).await.unwrap();
-    Provisioner::new(catalog.pool().clone(), admin.clone())
+    Provisioner::new(control.pool().clone(), admin.clone())
         .provision(id, secret)
         .await
         .unwrap();
@@ -55,7 +61,7 @@ async fn upgrade_v1_preserves_data_and_rejects_drift() {
         .await
         .unwrap();
     assert!(TenantDatabase::resolve(catalog.pool(), id).await.is_err());
-    let fleet = SchemaFleet::new(catalog.pool().clone(), admin.clone());
+    let fleet = SchemaFleet::new(control.pool().clone(), admin.clone());
     assert!(fleet.upgrade(id).await.is_err());
     let partial: bool = sqlx::query_scalar("SELECT to_regclass('identity.settings') IS NOT NULL")
         .fetch_one(&mut conn)

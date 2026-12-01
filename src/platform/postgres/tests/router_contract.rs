@@ -29,9 +29,15 @@ async fn bounded_router_reuses_evicts_and_fails_closed() {
     )
     .await
     .unwrap();
+    let control = r_suite_postgres::WorkerCatalogPool::connect(
+        &std::env::var("R_SUITE_TEST_WORKER_CATALOG_URL").unwrap(),
+        r_suite_postgres::PoolConfig::new(4).unwrap(),
+    )
+    .await
+    .unwrap();
     let admin = PgConnectOptions::from_str(&std::env::var("R_SUITE_TEST_PROVISIONER_URL").unwrap())
         .unwrap();
-    let worker = Provisioner::new(catalog.pool().clone(), admin.clone());
+    let worker = Provisioner::new(control.pool().clone(), admin.clone());
     let a = id(11);
     let b = id(12);
     let c = id(13);

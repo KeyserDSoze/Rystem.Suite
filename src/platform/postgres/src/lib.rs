@@ -54,6 +54,21 @@ impl CatalogPool {
     }
 }
 
+/// Dedicated non-DDL catalog identity for trusted reconciliation and schema jobs.
+pub struct WorkerCatalogPool(PgPool);
+
+impl WorkerCatalogPool {
+    pub async fn connect(url: &str, config: PoolConfig) -> Result<Self, CatalogError> {
+        Ok(Self(
+            connect_checked(url, config, "rsuite_catalog_worker").await?,
+        ))
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.0
+    }
+}
+
 async fn connect_checked(
     url: &str,
     config: PoolConfig,
@@ -90,7 +105,7 @@ async fn connect_checked(
          FROM pg_roles WHERE rolname = current_user",
     )
     .bind(role)
-    .bind(role == "rsuite_catalog_runtime")
+    .bind(role != "rsuite_catalog_owner")
     .fetch_one(&pool)
     .await;
     if !matches!(allowed, Ok(true)) {

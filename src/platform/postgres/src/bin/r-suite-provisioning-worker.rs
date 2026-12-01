@@ -2,7 +2,7 @@ use r_suite_postgres::{
     secrets::FileSecrets,
     subscriptions::{SubscriptionTick, SubscriptionWorker},
     worker::{ProvisioningWorker, RetryConfig, Tick},
-    CatalogPool, PoolConfig,
+    PoolConfig, WorkerCatalogPool,
 };
 use sqlx::postgres::PgConnectOptions;
 use std::{env, path::PathBuf, process::ExitCode, str::FromStr, time::Duration};
@@ -18,7 +18,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<(), ()> {
-    let catalog_url = env::var("R_SUITE_CATALOG_URL").map_err(|_| ())?;
+    let catalog_url = env::var("R_SUITE_WORKER_CATALOG_URL").map_err(|_| ())?;
     let cluster_url = env::var("R_SUITE_PROVISIONER_URL").map_err(|_| ())?;
     let root = PathBuf::from(env::var("R_SUITE_SECRET_DIR").map_err(|_| ())?);
     let create = match env::var("R_SUITE_SECRET_MODE").as_deref() {
@@ -27,7 +27,7 @@ async fn run() -> Result<(), ()> {
         _ => return Err(()),
     };
     let secrets = FileSecrets::new(root, create).map_err(|_| ())?;
-    let catalog = CatalogPool::connect(&catalog_url, PoolConfig::new(4).map_err(|_| ())?)
+    let catalog = WorkerCatalogPool::connect(&catalog_url, PoolConfig::new(4).map_err(|_| ())?)
         .await
         .map_err(|_| ())?;
     let cluster = PgConnectOptions::from_str(&cluster_url).map_err(|_| ())?;

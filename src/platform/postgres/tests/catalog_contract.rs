@@ -1,4 +1,4 @@
-use r_suite_postgres::{migrate_shared, CatalogError, CatalogPool, PoolConfig};
+use r_suite_postgres::{migrate_shared, CatalogError, CatalogPool, PoolConfig, WorkerCatalogPool};
 use sqlx::{Connection, PgConnection};
 use std::env;
 
@@ -227,4 +227,7 @@ async fn worker_catalog_permissions_are_separate() {
     worker_conn.close().await.unwrap();
     runtime_pool.pool().close().await;
     assert!(CatalogPool::connect(&worker, config).await.is_err());
+    assert!(WorkerCatalogPool::connect(&runtime, config).await.is_err());
+    let dedicated = WorkerCatalogPool::connect(&worker, config).await.unwrap();
+    dedicated.pool().close().await;
 }

@@ -1,6 +1,6 @@
 # Shared PostgreSQL catalog
 
-First R-I persistence primitive. Dedicated shared database `r_suite_shared`, schema `identity`, embedded SQLx migrations, bounded pool (1–64 connections, 5-second acquire timeout). Role names are explicit: `rsuite_catalog_owner` (non-superuser database owner, migration only) and `rsuite_catalog_runtime` (non-superuser runtime; CONNECT, USAGE and selected table DML, no DELETE or ID changes). Bootstrap by a separate privileged operator; create those login roles with independently generated secrets, create the database owned by the migration role, revoke PUBLIC database privileges, grant runtime CONNECT. Do not assign these roles privileged memberships. Production connections must use verified TLS; isolated fixture uses sslmode=disable. The public schema migration ledger is not accessible to runtime.
+First R-I persistence primitive. Dedicated shared database `r_suite_shared`, schema `identity`, embedded SQLx migrations, bounded pool (1–64 connections, 5-second acquire timeout). Role names are explicit: `rsuite_catalog_owner` (non-superuser database owner, migration only) `rsuite_catalog_runtime` (non-superuser runtime; CONNECT, USAGE and selected table DML, no DELETE or ID changes) and `rsuite_catalog_worker` (separate non-DDL control-plane login). Bootstrap by a separate privileged operator; create those login roles with independently generated secrets, create the database owned by the migration role, revoke PUBLIC database privileges, grant runtime and worker CONNECT. Do not assign these roles privileged memberships. Production connections must use verified TLS; isolated fixture uses sslmode=disable. The public schema migration ledger is not accessible to runtime.
 
 Apply migrations with `R_SUITE_MIGRATION_URL` injected securely, then `cargo run --locked -p r-suite-postgres --bin r-suite-catalog-migrate`. No DSN or underlying SQL errors printed by the migrator. The API does not yet use this catalog; no organization HTTP endpoints; the provisioning worker can create databases from the catalog. #12 defines domain behavior; #5 implements provisioning; #13 adds authorized management endpoints. This migration's constraints do not implement lifecycle transitions.
 
@@ -10,7 +10,7 @@ Run real database integration tests with `bash scripts/test_catalog.sh` (isolate
 ## Local provisioning worker
 
 After secure role bootstrap and catalog migrations, supply the following environment variables from a trusted source (never commit passwords):
-- R_SUITE_CATALOG_URL: restricted catalog runtime DSN.
+- R_SUITE_WORKER_CATALOG_URL: dedicated rsuite_catalog_worker DSN (no runtime DSN fallback).
 - R_SUITE_PROVISIONER_URL: separate rsuite_provisioner DSN to the same trusted cluster.
 - R_SUITE_SECRET_DIR: absolute private directory with mode 0700, writable only by the worker.
 - R_SUITE_SECRET_MODE: create for local durable generation; read-only (default) for existing private files.
@@ -19,7 +19,7 @@ Run `cargo run --locked -p r-suite-postgres --bin r-suite-provisioning-worker`. 
 
 ## Organization schema upgrades
 
-Exactly one logical database per organization; private schemas identity (R-I), mail (R-E), drive and connect (reserved), plus r_suite for platform metadata. New databases apply the current release manifest before ready. Apply shared migration first, then run `cargo run --locked -p r-suite-postgres --bin r-suite-schema-upgrade` with trusted R_SUITE_CATALOG_URL and R_SUITE_PROVISIONER_URL. The command scans ready non-archived organizations in bounded pages, one upgrade at a time; it exits nonzero if any fails. Rerun after correcting failures. Existing databases default to schema version 0 and are not routable until upgraded. Existing cached/borrowed connections require draining during deployment; distributed revocation is #55. Release 2 adds private identity.settings and mail.settings tables; drive/connect remain on version 1. No application runtime grants yet. Future features must add versioned migrations and least-privilege app grants. Keep migration files immutable.
+Exactly one logical database per organization; private schemas identity (R-I), mail (R-E), drive and connect (reserved), plus r_suite for platform metadata. New databases apply the current release manifest before ready. Apply shared migration first, then run `cargo run --locked -p r-suite-postgres --bin r-suite-schema-upgrade` with trusted R_SUITE_WORKER_CATALOG_URL and R_SUITE_PROVISIONER_URL. The command scans ready non-archived organizations in bounded pages, one upgrade at a time; it exits nonzero if any fails. Rerun after correcting failures. Existing databases default to schema version 0 and are not routable until upgraded. Existing cached/borrowed connections require draining during deployment; distributed revocation is #55. Release 2 adds private identity.settings and mail.settings tables; drive/connect remain on version 1. No application runtime grants yet. Future features must add versioned migrations and least-privilege app grants. Keep migration files immutable.
 
 ## Multi-version release registry
 
@@ -31,3 +31,7 @@ Trusted SubscriptionService requests a Free plan for an organization from the su
 
 ## Direct product licenses
 LicenseService in the shared catalog provides trusted direct grant/revoke, seat limit override, usage and current eligibility. Free defaults to NULL (unlimited); zero blocks new assignments. Actor IDs are internal audit metadata. No hard delete, no group-derived assignment yet, no HTTP API. The current catalog runtime has broad grants, so quota serialization is an internal contract rather than a database boundary against arbitrary SQL. Narrow roles and authenticated enforcement follow #55/#74.
+
+## Worker catalog role cutover (#107)
+
+Before migration 0012, stop old worker/schema-upgrade processes; bootstrap `rsuite_catalog_worker` as LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS, with an independent secret and CONNECT on `r_suite_shared`, no memberships or ownership. Revoke PUBLIC database privileges as before. Apply the migration with the catalog owner, then inject only `R_SUITE_WORKER_CATALOG_URL` and the separate provisioner DSN into the control-plane processes. The worker role has no user credential/session/recovery grants and cannot insert organizations or change lifecycle. The API runtime retains read-only provisioning audit/schedule access; worker-only writes are enforced by PostgreSQL. Runtime readiness column writes and subscription request/outcome grants remain shared pending a separate transition boundary; do not treat this as protection from all forged catalog state. No production rollout or downgrade is authorized.

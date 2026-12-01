@@ -41,6 +41,12 @@ async fn worker_reconciles_and_recovers() {
     )
     .await
     .unwrap();
+    let control = r_suite_postgres::WorkerCatalogPool::connect(
+        &std::env::var("R_SUITE_TEST_WORKER_CATALOG_URL").unwrap(),
+        r_suite_postgres::PoolConfig::new(4).unwrap(),
+    )
+    .await
+    .unwrap();
     let admin = PgConnectOptions::from_str(&std::env::var("R_SUITE_TEST_PROVISIONER_URL").unwrap())
         .unwrap();
     // Fixture only: earlier integration tests share this isolated database.
@@ -60,7 +66,7 @@ async fn worker_reconciles_and_recovers() {
     }
     let retry = RetryConfig::new(60, 120).unwrap();
     let reader = FileSecrets::new(path.clone(), false).unwrap();
-    let missing = ProvisioningWorker::new(catalog.pool().clone(), admin.clone(), reader, retry);
+    let missing = ProvisioningWorker::new(control.pool().clone(), admin.clone(), reader, retry);
     assert_eq!(missing.tick().await.unwrap(), Tick::Retry(a));
     let state: (i32, String) = sqlx::query_as("SELECT attempts,last_result FROM identity.provisioning_schedule WHERE organization_id=$1::uuid")
         .bind(a.to_string()).fetch_one(catalog.pool()).await.unwrap();
@@ -77,12 +83,12 @@ async fn worker_reconciles_and_recovers() {
             .unwrap()
     );
     let worker = ProvisioningWorker::new(
-        catalog.pool().clone(),
+        control.pool().clone(),
         admin.clone(),
         secrets.clone(),
         retry,
     );
-    let other = ProvisioningWorker::new(catalog.pool().clone(), admin.clone(), secrets, retry);
+    let other = ProvisioningWorker::new(control.pool().clone(), admin.clone(), secrets, retry);
     let (one, two) = tokio::join!(worker.tick(), other.tick());
     let results = [one.unwrap(), two.unwrap()];
     assert!(results.contains(&Tick::Ready(b)));
@@ -90,9 +96,9 @@ async fn worker_reconciles_and_recovers() {
     assert_eq!(worker.tick().await.unwrap(), Tick::Idle);
     // Make retry due without sleeping.
     sqlx::query("UPDATE identity.provisioning_schedule SET next_attempt_at=now() WHERE organization_id=$1::uuid")
-        .bind(a.to_string()).execute(catalog.pool()).await.unwrap();
+        .bind(a.to_string()).execute(control.pool()).await.unwrap();
     let restarted = ProvisioningWorker::new(
-        catalog.pool().clone(),
+        control.pool().clone(),
         admin.clone(),
         FileSecrets::new(path.clone(), false).unwrap(),
         retry,

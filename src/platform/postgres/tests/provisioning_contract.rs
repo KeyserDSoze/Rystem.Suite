@@ -27,9 +27,15 @@ async fn two_organizations_retry_and_isolate() {
     )
     .await
     .unwrap();
+    let control = r_suite_postgres::WorkerCatalogPool::connect(
+        &std::env::var("R_SUITE_TEST_WORKER_CATALOG_URL").unwrap(),
+        r_suite_postgres::PoolConfig::new(4).unwrap(),
+    )
+    .await
+    .unwrap();
     let admin = PgConnectOptions::from_str(&std::env::var("R_SUITE_TEST_PROVISIONER_URL").unwrap())
         .unwrap();
-    let worker = Provisioner::new(catalog.pool().clone(), admin.clone());
+    let worker = Provisioner::new(control.pool().clone(), admin.clone());
     let a = id(2);
     let b = id(3);
     let unknown = id(4);
@@ -59,7 +65,7 @@ async fn two_organizations_retry_and_isolate() {
     .unwrap();
     conn.close().await.unwrap();
     let ta = worker.provision(a, secret_a).await.unwrap();
-    let unavailable = Provisioner::new(catalog.pool().clone(), admin.clone().port(1));
+    let unavailable = Provisioner::new(control.pool().clone(), admin.clone().port(1));
     assert!(unavailable.provision(b, secret_b).await.is_err());
     let failed: String = sqlx::query_scalar(
         "SELECT provisioning_state FROM identity.organizations WHERE id=$1::uuid",

@@ -22,9 +22,15 @@ async fn one_database_per_org_schema_upgrade_and_isolation() {
     )
     .await
     .unwrap();
+    let control = r_suite_postgres::WorkerCatalogPool::connect(
+        &std::env::var("R_SUITE_TEST_WORKER_CATALOG_URL").unwrap(),
+        r_suite_postgres::PoolConfig::new(4).unwrap(),
+    )
+    .await
+    .unwrap();
     let admin = PgConnectOptions::from_str(&std::env::var("R_SUITE_TEST_PROVISIONER_URL").unwrap())
         .unwrap();
-    let worker = Provisioner::new(catalog.pool().clone(), admin.clone());
+    let worker = Provisioner::new(control.pool().clone(), admin.clone());
     let a = OrganizationId::from_bytes([61; 16]).unwrap();
     let b = OrganizationId::from_bytes([62; 16]).unwrap();
     let secret = "schema-test-fixture-secret-012345678901234567890";
@@ -77,7 +83,7 @@ async fn one_database_per_org_schema_upgrade_and_isolation() {
             .is_err());
         pool.close().await;
     }
-    let fleet = SchemaFleet::new(catalog.pool().clone(), admin.clone());
+    let fleet = SchemaFleet::new(control.pool().clone(), admin.clone());
     fleet.upgrade(a).await.unwrap();
     // Simulate older catalog state and corrupt marker in only one organization.
     sqlx::query(

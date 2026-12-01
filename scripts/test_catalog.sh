@@ -79,11 +79,22 @@ chmod 700 "$secret_dir"
 export R_SUITE_TEST_SECRET_DIR="$secret_dir"
 cargo test --locked -p r-suite-postgres --test worker_contract worker_reconciles_and_recovers -- --ignored --exact
 # Exercise the real process (not just the tick function) on the same isolated fixture.
-cargo build --locked -p r-suite-postgres --bin r-suite-provisioning-worker
+cargo build --locked -p r-suite-postgres --bin r-suite-provisioning-worker --bin r-suite-schema-upgrade
+export R_SUITE_WORKER_CATALOG_URL="$R_SUITE_TEST_WORKER_CATALOG_URL"
 export R_SUITE_CATALOG_URL="$R_SUITE_TEST_CATALOG_URL"
 export R_SUITE_PROVISIONER_URL="$R_SUITE_TEST_PROVISIONER_URL"
 export R_SUITE_SECRET_DIR="$secret_dir"
 export R_SUITE_SECRET_MODE=create
+# Both control-plane executables must fail before work with missing or API DSNs.
+for executable in r-suite-provisioning-worker r-suite-schema-upgrade; do
+  rc=0
+  timeout 10 env -u R_SUITE_WORKER_CATALOG_URL "target/debug/$executable" || rc=$?
+  test "$rc" = 1
+  rc=0
+  timeout 10 env R_SUITE_WORKER_CATALOG_URL="$R_SUITE_TEST_CATALOG_URL" "target/debug/$executable" || rc=$?
+  test "$rc" = 1
+done
+echo "Control-plane executables reject missing worker DSN and API credentials."
 catalog_sql() {
   docker exec -e PGPASSWORD=fixture-runtime-only "$cid" psql -h 127.0.0.1 \
     -U rsuite_catalog_runtime -d r_suite_shared -v ON_ERROR_STOP=1 -Atqc "$1"
