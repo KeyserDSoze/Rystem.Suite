@@ -132,6 +132,24 @@ fn valid_phc(hash: &str) -> bool {
             .is_ok_and(|b| b.len() == 32 && STANDARD_NO_PAD.encode(b) == output)
 }
 
+/// Server-selected session audience, not a client request parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionAudience {
+    Internal,
+    Native,
+    Web,
+}
+
+impl SessionAudience {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Internal => "internal",
+            Self::Native => "native",
+            Self::Web => "web",
+        }
+    }
+}
+
 /// A bearer token returned only to the trusted caller; not Debug/Display.
 pub struct IssuedSession {
     id: String,
@@ -195,6 +213,17 @@ impl AuthService {
         password: &str,
         ttl_seconds: u32,
     ) -> Result<IssuedSession, AuthError> {
+        self.login_for(handle, password, ttl_seconds, SessionAudience::Internal)
+            .await
+    }
+
+    pub async fn login_for(
+        &self,
+        handle: &str,
+        password: &str,
+        ttl_seconds: u32,
+        audience: SessionAudience,
+    ) -> Result<IssuedSession, AuthError> {
         if !(60..=86400).contains(&ttl_seconds) {
             return Err(AuthError::InvalidConfiguration);
         }
@@ -233,9 +262,9 @@ impl AuthService {
         if current != Some(version) {
             return Err(AuthError::InvalidCredentials);
         }
-        sqlx::query("INSERT INTO identity.sessions(id,principal_id,token_digest,credential_version,expires_at)
-            VALUES($1::uuid,$2::uuid,$3,$4,clock_timestamp()+make_interval(secs=>$5))")
-            .bind(&id).bind(&principal).bind(hash.as_ref()).bind(version).bind(f64::from(ttl_seconds))
+        sqlx::query("INSERT INTO identity.sessions(id,principal_id,token_digest,credential_version,expires_at,audience)
+            VALUES($1::uuid,$2::uuid,$3,$4,clock_timestamp()+make_interval(secs=>$5),$6)")
+            .bind(&id).bind(&principal).bind(hash.as_ref()).bind(version).bind(f64::from(ttl_seconds)).bind(audience.code())
             .execute(&mut *tx).await.map_err(unavailable)?;
         audit(
             &mut tx,
@@ -252,15 +281,25 @@ impl AuthService {
     /// Current global principal only. Organization, license, permission and
     /// session assurance still require separate checks.
     pub async fn authenticate(&self, token: &str) -> Result<PrincipalId, AuthError> {
+        self.authenticate_for(token, SessionAudience::Internal).await
+    }
+
+    pub async fn authenticate_for(
+        &self,
+        token: &str,
+        audience: SessionAudience,
+    ) -> Result<PrincipalId, AuthError> {
         let hash = token_digest(token)?;
         let principal: Option<Vec<u8>> = sqlx::query_scalar(
             "SELECT uuid_send(p.id) FROM identity.sessions s
              JOIN identity.principals p ON p.id=s.principal_id
              JOIN identity.password_credentials c ON c.principal_id=p.id
              WHERE s.token_digest=$1 AND s.revoked_at IS NULL AND s.expires_at>clock_timestamp()
-             AND s.credential_version=c.credential_version AND p.status='active'",
+             AND s.credential_version=c.credential_version AND p.status='active'
+             AND s.audience=$2",
         )
         .bind(hash.as_ref())
+        .bind(audience.code())
         .fetch_optional(&self.pool)
         .await
         .map_err(unavailable)?;
@@ -270,13 +309,22 @@ impl AuthService {
     }
 
     pub async fn logout(&self, token: &str) -> Result<bool, AuthError> {
+        self.logout_for(token, SessionAudience::Internal).await
+    }
+
+    pub async fn logout_for(
+        &self,
+        token: &str,
+        audience: SessionAudience,
+    ) -> Result<bool, AuthError> {
         let hash = token_digest(token)?;
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
         let row: Option<(String, String)> = sqlx::query_as(
             "UPDATE identity.sessions SET revoked_at=clock_timestamp()
-            WHERE token_digest=$1 AND revoked_at IS NULL RETURNING id::text,principal_id::text",
+            WHERE token_digest=$1 AND revoked_at IS NULL AND audience=$2 RETURNING id::text,principal_id::text",
         )
         .bind(hash.as_ref())
+        .bind(audience.code())
         .fetch_optional(&mut *tx)
         .await
         .map_err(unavailable)?;

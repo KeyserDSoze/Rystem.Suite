@@ -12,7 +12,7 @@ use axum::{
 };
 use r_i_infrastructure::{
     admission::{AdmissionError, AdmissionPolicies, GuardedIdentity, TrustedSource},
-    authentication::{AuthError, PasswordEngine},
+    authentication::{AuthError, PasswordEngine, SessionAudience},
 };
 use r_suite_cache::{Budget, RateLimiter, RatePolicy};
 use r_suite_postgres::{CatalogPool, PoolConfig};
@@ -141,7 +141,7 @@ impl NativeIdentity {
     pub async fn dependencies_ready(&self) -> bool {
         let (database, cache) = tokio::join!(
             tokio::time::timeout(Duration::from_secs(2),
-                sqlx::query("SELECT 1 FROM identity.sessions, identity.password_credentials, identity.principals LIMIT 0")
+                sqlx::query("SELECT audience FROM identity.sessions, identity.password_credentials, identity.principals LIMIT 0")
                     .execute(&self.catalog)),
             self.limiter.check_ready()
         );
@@ -251,11 +251,12 @@ async fn login(
     match state
         .identity
         .guarded
-        .login(
+        .login_for(
             TrustedSource::direct_peer(peer),
             &handle,
             &password,
             TTL_SECONDS,
+            SessionAudience::Native,
         )
         .await
     {
@@ -297,7 +298,7 @@ async fn session(State(state): State<HttpState>, headers: HeaderMap) -> Response
         Ok(token) => token,
         Err(status) => return error(status),
     };
-    match state.identity.guarded.authenticate(token).await {
+    match state.identity.guarded.authenticate_for(token, SessionAudience::Native).await {
         Ok(principal) => Json(json!({"principal_id":principal.to_string()})).into_response(),
         Err(failure) => admission_error(failure),
     }
@@ -308,7 +309,7 @@ async fn logout(State(state): State<HttpState>, headers: HeaderMap) -> Response 
         Ok(token) => token,
         Err(status) => return error(status),
     };
-    match state.identity.guarded.logout(token).await {
+    match state.identity.guarded.logout_for(token, SessionAudience::Native).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(failure) => admission_error(failure),
     }

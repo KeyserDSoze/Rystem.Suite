@@ -7,7 +7,7 @@ use axum::{
 use r_i_domain::principals::PrincipalId;
 use r_i_infrastructure::{
     admission::{AdmissionPolicies, GuardedIdentity},
-    authentication::{AuthService, PasswordEngine},
+    authentication::{AuthService, PasswordEngine, SessionAudience},
 };
 use r_suite_api::{
     identity::{web::WebOrigin, NativeIdentity},
@@ -96,12 +96,13 @@ async fn browser_cookie_and_csrf_contract() {
         Budget::new(3, 60).unwrap(),
     );
     let limiter = RateLimiter::connect(&url, true, [89; 32]).await.unwrap();
-    let guarded = GuardedIdentity::new(
+    let policies = AdmissionPolicies::new(policy, policy, policy, policy, policy, policy);
+    let native = NativeIdentity::new(
+        GuardedIdentity::new(&catalog, engine.clone(), limiter.clone(), policies),
         &catalog,
-        engine,
         limiter.clone(),
-        AdmissionPolicies::new(policy, policy, policy, policy, policy, policy),
-    );
+    ).router(Readiness::new(true));
+    let guarded = GuardedIdentity::new(&catalog, engine, limiter.clone(), policies);
     let router = NativeIdentity::new(guarded, &catalog, limiter)
         .web_router(Readiness::new(true), WebOrigin::parse(ORIGIN).unwrap());
     let payload = json!({"handle":"web-alice","password":phrase}).to_string();
@@ -247,6 +248,26 @@ async fn browser_cookie_and_csrf_contract() {
         .0,
         StatusCode::FORBIDDEN
     );
+    // A cookie token cannot authenticate or revoke a session through the
+    // native bearer API; logout remains idempotent for a foreign audience.
+    let web_bearer = format!("Bearer {}", pair.split_once('=').unwrap().1);
+    let native_session = "/api/v1/identity/session";
+    let header = [("authorization", web_bearer.as_str())];
+    assert_eq!(call(&native, "GET", native_session, "", &header).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(call(&native, "DELETE", native_session, "", &header).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(call(&router, "GET", SESSION, "", &read).await.0, StatusCode::OK);
+    let native_token = raw.login_for("web-alice", phrase, 3600, SessionAudience::Native).await.unwrap();
+    let foreign_cookie = format!("__Host-rsuite_session={}", native_token.token());
+    let foreign_read = [read[0], read[1], ("cookie", foreign_cookie.as_str())];
+    assert_eq!(call(&router, "GET", SESSION, "", &foreign_read).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(call(&router, "DELETE", SESSION, "", &[good[0],good[1],good[2],foreign_read[2]]).await.0, StatusCode::NO_CONTENT);
+    let native_bearer = format!("Bearer {}", native_token.token());
+    assert_eq!(call(&native, "GET", native_session, "", &[("authorization", native_bearer.as_str())]).await.0, StatusCode::OK);
+    let legacy = raw.login("web-alice", phrase, 3600).await.unwrap();
+    let legacy_bearer = format!("Bearer {}", legacy.token());
+    assert_eq!(call(&native, "GET", native_session, "", &[("authorization", legacy_bearer.as_str())]).await.0, StatusCode::UNAUTHORIZED);
+    let legacy_cookie = format!("__Host-rsuite_session={}", legacy.token());
+    assert_eq!(call(&router, "GET", SESSION, "", &[read[0],read[1],("cookie",legacy_cookie.as_str())]).await.0, StatusCode::UNAUTHORIZED);
     let duplicate = format!("{pair}; {pair}");
     assert_eq!(
         call(

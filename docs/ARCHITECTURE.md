@@ -49,3 +49,6 @@ The Axum composition root can explicitly enable development-loopback identity mo
 
 ## Browser session transport
 Internal browser-only Axum composition uses a host-only Secure HttpOnly SameSite=Strict cookie, same-origin Host/Origin and required non-simple CSRF header, no CORS, fixed TTL and no bearer in JSON. Mutating requests require exact Origin. Browser routes reject native Authorization and forwarded headers; the native router remains separate. Logout revokes server-side then clears cookie; fresh login requires absence of existing session cookie. Cookie and bearer are presentation transports over the same opaque session format, not a cryptographic transport binding. Actual TLS, trusted ingress, browser test, production assurance and role hardening remain #90/#55. Web router is not mounted by executable.
+
+## Session audience isolation
+New opaque sessions persist immutable internal/native/web audience. HTTP handlers select audience server-side on issuance, validation and revocation. Legacy rows migrate to internal; existing HTTP clients must reauthenticate. No token format change or cryptographic TLS/device binding. All old binaries must be drained before migration, as their validation does not check audience. Existing internal recovery is not externally mounted; transport-aware recovery and production TLS/ingress remain open.

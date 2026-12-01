@@ -13,7 +13,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use r_i_infrastructure::admission::TrustedSource;
+use r_i_infrastructure::{admission::TrustedSource, authentication::SessionAudience};
 use serde_json::{json, Value};
 use std::{io, net::SocketAddr, sync::Arc};
 
@@ -209,11 +209,12 @@ async fn login(
     match state
         .identity
         .guarded
-        .login(
+        .login_for(
             TrustedSource::direct_peer(peer),
             &handle,
             &password,
             TTL_SECONDS,
+            SessionAudience::Web,
         )
         .await
     {
@@ -233,7 +234,7 @@ async fn session(State(state): State<HttpState>, headers: HeaderMap) -> Response
         Ok(None) => return error(StatusCode::UNAUTHORIZED),
         Err(status) => return error(status),
     };
-    match state.identity.guarded.authenticate(token).await {
+    match state.identity.guarded.authenticate_for(token, SessionAudience::Web).await {
         Ok(principal) => Json(json!({"principal_id":principal.to_string()})).into_response(),
         Err(failure) => admission_error(failure),
     }
@@ -242,7 +243,7 @@ async fn session(State(state): State<HttpState>, headers: HeaderMap) -> Response
 async fn logout(State(state): State<HttpState>, headers: HeaderMap) -> Response {
     match session_cookie(&headers) {
         Ok(Some(token)) => {
-            if let Err(failure) = state.identity.guarded.logout(token).await {
+            if let Err(failure) = state.identity.guarded.logout_for(token, SessionAudience::Web).await {
                 return admission_error(failure);
             }
         }
