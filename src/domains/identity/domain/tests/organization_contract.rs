@@ -1,4 +1,6 @@
-use r_i_domain::{Lifecycle, Organization, OrganizationError, OrganizationEvent, OrganizationId, Provisioning};
+use r_i_domain::{
+    Lifecycle, Organization, OrganizationError, OrganizationEvent, OrganizationId, Provisioning,
+};
 
 fn id() -> OrganizationId {
     OrganizationId::from_bytes([1; 16]).unwrap()
@@ -14,11 +16,17 @@ fn id_name_and_slug_invariants() {
     assert_eq!(id().as_bytes(), &[1; 16]);
     assert_eq!(id().to_string(), "01010101-0101-0101-0101-010101010101");
     for slug in ["", "-abc", "abc-", "ABC", "a_b", "a b", "è"] {
-        assert_eq!(Organization::create(id(), slug, "Acme").unwrap_err(), OrganizationError::InvalidSlug);
+        assert_eq!(
+            Organization::create(id(), slug, "Acme").unwrap_err(),
+            OrganizationError::InvalidSlug
+        );
     }
     assert!(Organization::create(id(), &"a".repeat(64), "Acme").is_err());
     for name in ["", "   ", "a\nb", "\u{0000}"] {
-        assert_eq!(Organization::create(id(), "acme", name).unwrap_err(), OrganizationError::InvalidName);
+        assert_eq!(
+            Organization::create(id(), "acme", name).unwrap_err(),
+            OrganizationError::InvalidName
+        );
     }
     assert!(Organization::create(id(), "acme", &"a".repeat(201)).is_err());
     let org = Organization::create(id(), "acme-1", "  Azienda È  ").unwrap();
@@ -32,7 +40,10 @@ fn new_organization_emits_one_created_event_and_starts_pending() {
     let mut org = organization();
     assert_eq!(org.lifecycle(), Lifecycle::Pending);
     assert_eq!(org.provisioning(), Provisioning::Pending);
-    assert_eq!(org.drain_events(), vec![OrganizationEvent::Created { id: id() }]);
+    assert_eq!(
+        org.drain_events(),
+        vec![OrganizationEvent::Created { id: id() }]
+    );
     assert!(org.drain_events().is_empty());
 }
 
@@ -64,8 +75,22 @@ fn provisioning_retries_and_lifecycle_are_explicit() {
     assert!(org.start_provisioning().is_err());
     let events = org.drain_events();
     assert_eq!(events.len(), 9);
-    assert_eq!(events[0], OrganizationEvent::ProvisioningChanged { id: id(), from: Provisioning::Pending, to: Provisioning::Running });
-    assert_eq!(events[8], OrganizationEvent::LifecycleChanged { id: id(), from: Lifecycle::Suspended, to: Lifecycle::Archived });
+    assert_eq!(
+        events[0],
+        OrganizationEvent::ProvisioningChanged {
+            id: id(),
+            from: Provisioning::Pending,
+            to: Provisioning::Running
+        }
+    );
+    assert_eq!(
+        events[8],
+        OrganizationEvent::LifecycleChanged {
+            id: id(),
+            from: Lifecycle::Suspended,
+            to: Lifecycle::Archived
+        }
+    );
     assert!(org.drain_events().is_empty());
 }
 
