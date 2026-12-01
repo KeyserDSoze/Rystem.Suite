@@ -47,7 +47,13 @@ impl LicenseService {
 
     /// The caller authorizes the actor and product. Active assignments
     /// reserve seats even when their user becomes disabled.
-    pub async fn grant(&self, org: OrganizationId, app: Application, principal: PrincipalId, actor: PrincipalId) -> Result<bool, LicenseError> {
+    pub async fn grant(
+        &self,
+        org: OrganizationId,
+        app: Application,
+        principal: PrincipalId,
+        actor: PrincipalId,
+    ) -> Result<bool, LicenseError> {
         let mut tx = self.catalog.begin().await.map_err(unavailable)?;
         // Consistent ordering with the identity repository: principal,
         // organization, membership, then subscription. All license writers
@@ -55,7 +61,10 @@ impl LicenseService {
         let principal_active: Option<bool> = sqlx::query_scalar(
             "SELECT status='active' FROM identity.principals WHERE id=$1::uuid FOR UPDATE",
         )
-        .bind(principal.to_string()).fetch_optional(&mut *tx).await.map_err(unavailable)?;
+        .bind(principal.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(unavailable)?;
         if principal_active != Some(true) {
             return Err(LicenseError::NotEligible);
         }
@@ -64,7 +73,11 @@ impl LicenseService {
              AND schema_version=$2 AND schema_last_result='ready'
              FROM identity.organizations WHERE id=$1::uuid FOR UPDATE",
         )
-        .bind(org.to_string()).bind(CURRENT_VERSION).fetch_optional(&mut *tx).await.map_err(unavailable)?;
+        .bind(org.to_string())
+        .bind(CURRENT_VERSION)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(unavailable)?;
         if org_ready != Some(true) {
             return Err(LicenseError::NotEligible);
         }
@@ -72,7 +85,11 @@ impl LicenseService {
             "SELECT status='active' FROM identity.memberships
              WHERE principal_id=$1::uuid AND organization_id=$2::uuid FOR UPDATE",
         )
-        .bind(principal.to_string()).bind(org.to_string()).fetch_optional(&mut *tx).await.map_err(unavailable)?;
+        .bind(principal.to_string())
+        .bind(org.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(unavailable)?;
         if member != Some(true) {
             return Err(LicenseError::NotEligible);
         }
@@ -84,8 +101,12 @@ impl LicenseService {
             "SELECT status FROM subscriptions.user_licenses
              WHERE organization_id=$1::uuid AND product=$2 AND principal_id=$3::uuid",
         )
-        .bind(org.to_string()).bind(app.schema()).bind(principal.to_string())
-        .fetch_optional(&mut *tx).await.map_err(unavailable)?;
+        .bind(org.to_string())
+        .bind(app.schema())
+        .bind(principal.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(unavailable)?;
         match state.as_deref() {
             Some("active") => {
                 tx.commit().await.map_err(unavailable)?;
@@ -105,8 +126,12 @@ impl LicenseService {
              ON CONFLICT(organization_id,product,principal_id) DO UPDATE
              SET status='active',updated_at=now()",
         )
-        .bind(org.to_string()).bind(app.schema()).bind(principal.to_string())
-        .execute(&mut *tx).await.map_err(unavailable)?;
+        .bind(org.to_string())
+        .bind(app.schema())
+        .bind(principal.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
         audit(&mut tx, org, app, actor, LicenseEvent::Granted(principal)).await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(true)
@@ -114,7 +139,13 @@ impl LicenseService {
 
     /// Explicit revoke releases a seat even after membership or subscription
     /// disable. Never deletes the license or its audit history.
-    pub async fn revoke(&self, org: OrganizationId, app: Application, principal: PrincipalId, actor: PrincipalId) -> Result<bool, LicenseError> {
+    pub async fn revoke(
+        &self,
+        org: OrganizationId,
+        app: Application,
+        principal: PrincipalId,
+        actor: PrincipalId,
+    ) -> Result<bool, LicenseError> {
         let mut tx = self.catalog.begin().await.map_err(unavailable)?;
         lock_subscription(&mut tx, org, app).await?;
         let result = sqlx::query(
@@ -133,7 +164,13 @@ impl LicenseService {
 
     /// Trusted platform quota override. NULL means unlimited; zero means no
     /// seats. Reducing the limit below reserved seats is rejected.
-    pub async fn set_limit(&self, org: OrganizationId, app: Application, limit: SeatLimit, actor: PrincipalId) -> Result<bool, LicenseError> {
+    pub async fn set_limit(
+        &self,
+        org: OrganizationId,
+        app: Application,
+        limit: SeatLimit,
+        actor: PrincipalId,
+    ) -> Result<bool, LicenseError> {
         let mut tx = self.catalog.begin().await.map_err(unavailable)?;
         let (previous, _) = lock_subscription(&mut tx, org, app).await?;
         if previous == limit.value() {
@@ -149,15 +186,30 @@ impl LicenseService {
             "UPDATE subscriptions.organization_subscriptions SET seat_limit=$3,updated_at=now()
              WHERE organization_id=$1::uuid AND product=$2",
         )
-        .bind(org.to_string()).bind(app.schema()).bind(limit.value())
-        .execute(&mut *tx).await.map_err(unavailable)?;
-        audit(&mut tx, org, app, actor, LicenseEvent::LimitChanged(previous, limit.value())).await?;
+        .bind(org.to_string())
+        .bind(app.schema())
+        .bind(limit.value())
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        audit(
+            &mut tx,
+            org,
+            app,
+            actor,
+            LicenseEvent::LimitChanged(previous, limit.value()),
+        )
+        .await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(true)
     }
 
     /// Snapshot of reserved seats, not the number of currently active users.
-    pub async fn usage(&self, org: OrganizationId, app: Application) -> Result<SeatUsage, LicenseError> {
+    pub async fn usage(
+        &self,
+        org: OrganizationId,
+        app: Application,
+    ) -> Result<SeatUsage, LicenseError> {
         let row: Option<(Option<i32>,i64)> = sqlx::query_as(
             "SELECT s.seat_limit,(SELECT count(*) FROM subscriptions.user_licenses l
              WHERE l.organization_id=s.organization_id AND l.product=s.product AND l.status='active')
@@ -171,7 +223,12 @@ impl LicenseService {
     /// Current user-level product eligibility. A single query checks every
     /// prerequisite; errors must be treated as denial, never as access.
     /// Global R-I sign-in does not call this product-specific check.
-    pub async fn can_use(&self, org: OrganizationId, app: Application, principal: PrincipalId) -> Result<bool, LicenseError> {
+    pub async fn can_use(
+        &self,
+        org: OrganizationId,
+        app: Application,
+        principal: PrincipalId,
+    ) -> Result<bool, LicenseError> {
         sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM subscriptions.user_licenses l
              JOIN subscriptions.organization_subscriptions s USING(organization_id,product)
@@ -192,7 +249,11 @@ fn unavailable(_: sqlx::Error) -> LicenseError {
     LicenseError::Unavailable
 }
 
-async fn lock_subscription(tx: &mut Transaction<'_,Postgres>, org: OrganizationId, app: Application) -> Result<(Option<i32>,bool),LicenseError> {
+async fn lock_subscription(
+    tx: &mut Transaction<'_, Postgres>,
+    org: OrganizationId,
+    app: Application,
+) -> Result<(Option<i32>, bool), LicenseError> {
     sqlx::query_as(
         "SELECT seat_limit,state='active' AND billing_status='approved_free'
          FROM subscriptions.organization_subscriptions WHERE organization_id=$1::uuid AND product=$2 FOR UPDATE",
@@ -201,7 +262,11 @@ async fn lock_subscription(tx: &mut Transaction<'_,Postgres>, org: OrganizationI
     .ok_or(LicenseError::NotEligible)
 }
 
-async fn count_reserved(tx: &mut Transaction<'_,Postgres>, org: OrganizationId, app: Application) -> Result<i64,LicenseError> {
+async fn count_reserved(
+    tx: &mut Transaction<'_, Postgres>,
+    org: OrganizationId,
+    app: Application,
+) -> Result<i64, LicenseError> {
     sqlx::query_scalar("SELECT count(*) FROM subscriptions.user_licenses WHERE organization_id=$1::uuid AND product=$2 AND status='active'")
         .bind(org.to_string()).bind(app.schema()).fetch_one(&mut **tx).await.map_err(unavailable)
 }
@@ -209,14 +274,20 @@ async fn count_reserved(tx: &mut Transaction<'_,Postgres>, org: OrganizationId, 
 enum LicenseEvent {
     Granted(PrincipalId),
     Revoked(PrincipalId),
-    LimitChanged(Option<i32>,Option<i32>),
+    LimitChanged(Option<i32>, Option<i32>),
 }
 
-async fn audit(tx: &mut Transaction<'_,Postgres>,org: OrganizationId,app: Application,actor: PrincipalId,event: LicenseEvent) -> Result<(),LicenseError> {
-    let (name,principal,previous,next) = match event {
-        LicenseEvent::Granted(id) => ("granted",Some(id.to_string()),None,None),
-        LicenseEvent::Revoked(id) => ("revoked",Some(id.to_string()),None,None),
-        LicenseEvent::LimitChanged(previous,next) => ("limit_changed",None,previous,next),
+async fn audit(
+    tx: &mut Transaction<'_, Postgres>,
+    org: OrganizationId,
+    app: Application,
+    actor: PrincipalId,
+    event: LicenseEvent,
+) -> Result<(), LicenseError> {
+    let (name, principal, previous, next) = match event {
+        LicenseEvent::Granted(id) => ("granted", Some(id.to_string()), None, None),
+        LicenseEvent::Revoked(id) => ("revoked", Some(id.to_string()), None, None),
+        LicenseEvent::LimitChanged(previous, next) => ("limit_changed", None, previous, next),
     };
     sqlx::query("INSERT INTO subscriptions.license_events(organization_id,product,principal_id,actor_id,event,previous_limit,new_limit) VALUES($1::uuid,$2,$3::uuid,$4::uuid,$5,$6,$7)")
         .bind(org.to_string()).bind(app.schema()).bind(principal).bind(actor.to_string()).bind(name).bind(previous).bind(next)

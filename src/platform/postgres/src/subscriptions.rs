@@ -140,7 +140,8 @@ impl SubscriptionService {
             .fetch_optional(&mut *tx)
             .await
             .map_err(|_| SubscriptionError::Unavailable)?;
-            let (version, price, currency, seat_limit) = plan.ok_or(SubscriptionError::NotEligible)?;
+            let (version, price, currency, seat_limit) =
+                plan.ok_or(SubscriptionError::NotEligible)?;
             approve_free(price, &currency)?;
             sqlx::query(
                 "INSERT INTO subscriptions.organization_subscriptions
