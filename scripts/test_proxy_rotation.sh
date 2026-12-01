@@ -27,16 +27,16 @@ rotation_edge_ready() {
 }
 rotation_backend_probe() {
   local leaf="$1"
-  curl -fsS --noproxy '*' --cacert "$tmp/server.pem" \
+  curl -sS --noproxy '*' --cacert "$tmp/server.pem" \
     --cert "$tmp/$leaf.pem" --key "$tmp/$leaf.key" \
     --header 'Host: localhost:18445' \
     --header 'X-Forwarded-For: 192.0.2.100' --header 'X-Forwarded-Proto: https' \
-    --max-time 3 https://localhost:18444/readyz >/dev/null 2>&1
+    --max-time 3 -o /dev/null -w '%{http_code}' https://localhost:18444/readyz 2>/dev/null
 }
 
 # Both leaves chain to the same CA, but only the original is initially pinned.
-rotation_backend_probe proxy
-if rotation_backend_probe other; then echo "Unpinned leaf accepted" >&2; exit 1; fi
+test "$(rotation_backend_probe proxy)" = 200
+test "$(rotation_backend_probe other || true)" = 000
 openssl x509 -in "$tmp/other.pem" -outform DER -out "$tmp/other.der"
 rotation_edge_start
 rotation_edge_ready
@@ -49,14 +49,19 @@ test "$(rotation_request /api/v1/identity/web/sessions \
   --cookie-jar "$rotation_cookie")" = 201
 test "$(rotation_request /api/v1/identity/web/session --cookie "$rotation_cookie")" = 200
 
-# RED contract: the local rotation procedure must exist and restart only the
+# The local rotation procedure restarts only the
 # backend with the new exact leaf pin, preserving its database and HMAC config.
 source scripts/rotate_proxy_leaf.sh
 restart_proxy_with_leaf "$tmp/other.der"
+for i in {1..30}; do
+  kill -0 "$pid" || exit 1
+  if [ "$(rotation_backend_probe other || true)" = 200 ]; then break; fi
+  sleep 1
+done
 
 # The old leaf is still valid under the CA but must no longer reach HTTP.
-rotation_backend_probe other
-if rotation_backend_probe proxy; then echo "Retired leaf accepted" >&2; exit 1; fi
+test "$(rotation_backend_probe other)" = 200
+test "$(rotation_backend_probe proxy || true)" = 000
 # The edge still presents the retired leaf: it must fail closed, not bypass TLS.
 test "$(rotation_request /readyz)" = 502
 test "$(rotation_request /api/v1/identity/web/session --cookie "$rotation_cookie")" = 502
