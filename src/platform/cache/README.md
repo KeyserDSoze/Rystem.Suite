@@ -1,3 +1,7 @@
-# cache
-Adapter placeholder; implement with contract tests.
+# Cache and distributed security limits
 
+The security limiter is a separate trusted adapter, not general cache or identity storage. Pinned redis-rs 0.32.7, async multiplexed connection, authenticated Valkey, certificate-validated TLS unless explicit local-development plaintext. Fixed windows begin at first admitted request. Atomic Lua checks global, canonical source IP, and canonical subject per operation, then increments all three or denies. HMAC-SHA256 pseudonyms keep IPs and login handles out of keys (not anonymous data). One shared random 32-byte key and consistent policy across replicas; never rotate without a deliberate migration because counters would reset. No production secret in source. No raw identifiers/URLs/errors in logs.
+
+On timeout, malformed counter, saturation or outage return Unavailable, never permit. No automatic retries of ambiguous writes; supervisor must replace failed connection. A Valkey script error can leave earlier increments committed, which is conservative denial, not rollback. TTL bounds lifetime, global budget bounds admission/key creation under consistent configuration; no eviction, isolated memory limit. Fixed windows allow boundary bursts; do not treat as full abuse prevention. Trusted callers must normalize identifiers and derive source IP from verified network context; no trust in arbitrary forwarded headers. This is a standalone primary implementation, not Redis Cluster multi-key support or HA/failover durability; counter loss or failover may reset quotas. Require operational readiness, TLS integration, ACLs, telemetry and abuse tests before exposure. #85 wires to R-I; #84 covers separately scoped data cache.
+
+Run `bash scripts/test_cache.sh` against Docker. The test shuts down its isolated Valkey to verify fail-closed behavior.
