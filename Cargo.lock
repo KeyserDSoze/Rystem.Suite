@@ -1039,6 +1039,7 @@ dependencies = [
  "base64",
  "r-i-application",
  "r-i-domain",
+ "r-suite-cache",
  "r-suite-postgres",
  "ring",
  "sqlx",

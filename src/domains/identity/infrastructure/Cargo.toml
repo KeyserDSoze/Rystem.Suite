@@ -11,6 +11,7 @@ base64 = "=0.22.1"
 ring = "=0.17.14"
 r-i-application = { path = "../application" }
 r-i-domain = { path = "../domain" }
+r-suite-cache = { path = "../../../platform/cache" }
 r-suite-postgres = { path = "../../../platform/postgres" }
 sqlx.workspace = true
 

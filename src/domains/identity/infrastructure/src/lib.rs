@@ -89,3 +89,5 @@ pub mod invitations;
 pub mod authentication;
 
 pub mod recovery;
+
+pub mod admission;
