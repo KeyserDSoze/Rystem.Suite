@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Run only against a fresh, isolated test project. Never delete a user's development volumes.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+project="rsuite-ci-${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}"
+export COMPOSE_PROJECT_NAME="$project"
+compose=(docker compose --env-file docker/.env.example -f docker/compose.yml)
+test_compose=("${compose[@]}" -f docker/compose.test.yml)
+tmp="$(mktemp -d)"
+cleanup() {
+  "${test_compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+"${compose[@]}" config --format json > "$tmp/config.json"
+python3 - "$tmp/config.json" <<'PY'
+import json, sys
+c = json.load(open(sys.argv[1]))
+s = c["services"]
+assert set(s) == {"api", "postgres", "nats", "valkey", "object-storage"}, s.keys()
+for name in s:
+    assert s[name].get("healthcheck", {}).get("test"), name
+for name in ("postgres", "nats", "valkey", "object-storage"):
+    assert not s[name].get("ports"), name
+    assert any(v["type"] == "volume" for v in s[name]["volumes"]), name
+    assert ":latest" not in s[name]["image"], name
+assert s["api"]["ports"][0]["host_ip"] == "127.0.0.1"
+assert s["api"]["read_only"]
+PY
+"${test_compose[@]}" up --build --wait --wait-timeout 240
+api_port=$("${test_compose[@]}" port api 8080 | sed 's/.*://')
+nats_port=$("${test_compose[@]}" port nats 4222 | sed 's/.*://')
+s3_port=$("${test_compose[@]}" port object-storage 8333 | sed 's/.*://')
+curl -fsS "http://127.0.0.1:$api_port/healthz" | grep -q '"status":"ok"'
+curl -fsS "http://127.0.0.1:$api_port/readyz" | grep -q '"status":"ready"'
+# Fixture values are explicitly test-only. They never represent production credentials.
+pg() {
+  "${test_compose[@]}" exec -T postgres sh -ec 'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -At' <<< "$1"
+}
+vk() {
+  "${test_compose[@]}" exec -T valkey sh -ec 'VALKEYCLI_AUTH="$VALKEY_PASSWORD" valkey-cli "$@"' sh "$@"
+}
+test "$(pg "CREATE TABLE IF NOT EXISTS smoke (id text PRIMARY KEY); INSERT INTO smoke VALUES ('persisted'); SELECT count(*) FROM smoke;" | tail -1)" = 1
+test "$(vk SET rsuite:smoke persisted)" = OK
+if "${test_compose[@]}" exec -T postgres sh -ec 'PGPASSWORD=incorrect psql -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "select 1"' >/dev/null 2>&1; then
+  echo "unexpected PostgreSQL authentication success"; exit 1
+fi
+"${test_compose[@]}" exec -T valkey valkey-cli PING | grep -q NOAUTH
+python3 scripts/nats_smoke.py "$nats_port" write
+export AWS_ACCESS_KEY_ID=rsuite-dev-access AWS_SECRET_ACCESS_KEY=rsuite-dev-object-secret AWS_DEFAULT_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true AWS_PAGER=""
+aws_s3() { aws --endpoint-url "http://127.0.0.1:$s3_port" s3api "$@"; }
+aws_s3 create-bucket --bucket rsuite-smoke >/dev/null
+printf 'persistent object proof' > "$tmp/input"
+aws_s3 put-object --bucket rsuite-smoke --key proof --body "$tmp/input" >/dev/null
+if aws --no-sign-request --endpoint-url "http://127.0.0.1:$s3_port" s3api get-object --bucket rsuite-smoke --key proof "$tmp/unauthorized" >/dev/null 2>&1; then
+  echo "unexpected anonymous object access"; exit 1
+fi
+# Re-create stateful services, not volumes. API stays up.
+"${test_compose[@]}" up -d --force-recreate --no-deps --wait --wait-timeout 240 postgres nats valkey object-storage
+nats_port=$("${test_compose[@]}" port nats 4222 | sed 's/.*://')
+s3_port=$("${test_compose[@]}" port object-storage 8333 | sed 's/.*://')
+test "$(pg "SELECT id FROM smoke;")" = persisted
+test "$(vk GET rsuite:smoke)" = persisted
+python3 scripts/nats_smoke.py "$nats_port" read
+aws_s3 get-object --bucket rsuite-smoke --key proof "$tmp/output" >/dev/null
+cmp "$tmp/input" "$tmp/output"
+echo "All local infrastructure persistence contracts passed."

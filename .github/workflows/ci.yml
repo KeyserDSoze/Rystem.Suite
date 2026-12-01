@@ -43,3 +43,10 @@ jobs:
           kill -TERM "$pid"
           timeout 15 tail --pid="$pid" -f /dev/null
           wait "$pid"
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Compose topology and persistence contracts
+        run: bash scripts/test_docker.sh
