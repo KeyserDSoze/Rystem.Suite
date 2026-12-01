@@ -93,5 +93,5 @@ pub mod provisioning;
 
 pub mod router;
 
-pub mod worker;
 pub mod secrets;
+pub mod worker;

@@ -7,6 +7,7 @@ cleanup() {
   local status=$?
   if [ "$status" -ne 0 ]; then docker logs "$cid" >&2 || true; fi
   docker rm -f "$cid" >/dev/null 2>&1 || true
+  if [ -n "${secret_dir:-}" ]; then rm -rf "$secret_dir"; fi
   return "$status"
 }
 trap cleanup EXIT

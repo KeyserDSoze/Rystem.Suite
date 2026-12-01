@@ -1,13 +1,20 @@
+use r_suite_postgres::worker::RetryConfig;
+use std::time::Duration;
+#[cfg(unix)]
 use r_i_domain::OrganizationId;
+#[cfg(unix)]
 use r_suite_postgres::{
     provisioning::TenantDatabase,
     secrets::FileSecrets,
-    worker::{ProvisioningWorker, RetryConfig, Tick},
+    worker::{ProvisioningWorker, Tick},
     CatalogPool, PoolConfig,
 };
+#[cfg(unix)]
 use sqlx::postgres::PgConnectOptions;
-use std::{path::PathBuf, str::FromStr, time::Duration};
+#[cfg(unix)]
+use std::{path::PathBuf, str::FromStr};
 
+#[cfg(unix)]
 fn id(n: u8) -> OrganizationId {
     OrganizationId::from_bytes([n; 16]).unwrap()
 }
@@ -49,7 +56,9 @@ async fn worker_reconciles_and_recovers() {
     let state: (i32, String) = sqlx::query_as("SELECT attempts,last_result FROM identity.provisioning_schedule WHERE organization_id=$1::uuid")
         .bind(a.to_string()).fetch_one(catalog.pool()).await.unwrap();
     assert_eq!(state, (1, "secret_unavailable".into()));
-    let secret = secrets.load(a).await.unwrap();
+    let (one,two) = tokio::join!(secrets.load(a), secrets.load(a));
+    let secret = one.unwrap();
+    assert_eq!(secret, two.unwrap());
     assert_eq!(secret, FileSecrets::new(path.clone(), false).unwrap().load(a).await.unwrap());
     let worker = ProvisioningWorker::new(catalog.pool().clone(), admin.clone(), secrets.clone(), retry);
     let other = ProvisioningWorker::new(catalog.pool().clone(), admin.clone(), secrets, retry);
