@@ -99,3 +99,5 @@ pub mod worker;
 pub mod schemas;
 
 pub mod application_access;
+
+pub mod subscriptions;

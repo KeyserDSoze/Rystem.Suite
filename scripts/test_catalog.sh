@@ -117,3 +117,9 @@ cargo test --locked -p r-suite-postgres --test schema_contract one_database_per_
 cargo test --locked -p r-suite-postgres --test migration_registry_contract upgrade_v1_preserves_data_and_rejects_drift -- --ignored --exact
 
 cargo test --locked -p r-suite-postgres --test application_access_contract application_roles_isolate_schemas_and_organizations -- --ignored --exact
+
+secret_dir="$(mktemp -d)"
+chmod 700 "$secret_dir"
+export R_SUITE_TEST_SECRET_DIR="$secret_dir"
+cargo test --locked -p r-suite-postgres --test subscription_contract free_purchase_reconciles_only_enabled_products -- --ignored --exact
+rm -rf "$secret_dir"
