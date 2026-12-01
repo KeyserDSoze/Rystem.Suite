@@ -61,3 +61,6 @@ Internal TrustedIngress adapter accepts only an allowlisted canonical socket pee
 
 ## Authenticated proxy hop (local only)
 Explicit development-proxy-mtls host uses rustls mandatory client authentication to a dedicated configured CA, plus exact client leaf DER identity before HTTP dispatch. Resumption and early data disabled. Only numeric loopback listeners and exact loopback peer allowlists. TrustedIngress consumes single proxy-overwritten IP/HTTPS assertions and retains browser Host/Origin/CSRF checks. No public deployment or real edge configured; #97 covers overwrite/strip policy, network isolation, certificate rotation, HTTP/2 edge and browser E2E; #55 production gates remain.
+
+## Local edge integration
+Versioned Nginx loopback HTTPS/HTTP2 edge fixture authenticates upstream server and presents pinned mTLS client certificate. It reconstructs a small explicit header set, replaces forwarding assertions from socket source, preserves exact authority and passes browser security headers to existing guard. It never trusts incoming forwarding metadata, does not retry credential mutations, and exposes only identity web and probe paths. Isolated Linux CI only; host networking is not a production isolation boundary. Browser E2E, certificate rotation, production proxy/header normalization review, AKS ingress and #55 remain open.

@@ -1,6 +1,6 @@
 //! Explicit proxy boundary for an authenticated ingress hop.
 //!
-//! The executable deliberately does not enable this mode. An IP allowlist
+//! Only the explicit development-proxy-mtls executable mode enables this adapter. An IP allowlist
 //! alone does not authenticate a peer; the composition root must authenticate
 //! and isolate the proxy hop before using this adapter.
 
