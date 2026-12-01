@@ -27,9 +27,8 @@ done
 name="rsuite-edge-${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}"
 cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
-docker run -d --name "$name" --network host \
-  -v "$PWD/docker/edge/nginx.development.conf:/etc/nginx/nginx.conf:ro" \
-  -v "$tmp/edge:/run/rsuite-edge:ro" nginx:1.28.0-alpine >/dev/null
+source scripts/launch_local_edge.sh
+start_local_edge "$name" "$tmp/edge"
 for i in {1..30}; do
   if curl -fsS --noproxy '*' --cacert "$tmp/edge-ca.pem" --max-time 3 https://localhost:18445/readyz >/dev/null; then break; fi
   sleep 1

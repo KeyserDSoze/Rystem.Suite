@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # Sourced by test_proxy_mtls.sh after the initial Nginx edge smoke.
 # Real PostgreSQL, Valkey and TLS; never print cookies or private keys.
+source scripts/launch_local_edge.sh
 rotation_edge_name="rsuite-rotation-${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}"
 rotation_edge_start() {
-  docker run -d --name "$rotation_edge_name" --network host \
-    -v "$PWD/docker/edge/nginx.development.conf:/etc/nginx/nginx.conf:ro" \
-    -v "$tmp/edge:/run/rsuite-edge:ro" nginx:1.28.0-alpine >/dev/null
+  start_local_edge "$rotation_edge_name" "$tmp/edge"
 }
 rotation_edge_stop() {
   docker rm -f "$rotation_edge_name" >/dev/null
