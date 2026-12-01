@@ -294,6 +294,39 @@ async fn browser_cookie_and_csrf_contract() {
     let fresh = call(&router, "POST", LOGIN, &payload, &good).await;
     assert_eq!(fresh.0, StatusCode::CREATED);
     assert_ne!(fresh.1["set-cookie"], issued.1["set-cookie"]);
+    let fresh_pair = fresh.1["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let fresh_read = [read[0], read[1], ("cookie", fresh_pair)];
+    assert_eq!(
+        call(&router, "GET", SESSION, "", &fresh_read).await.0,
+        StatusCode::OK
+    );
+    let wrong = json!({"handle":"web-alice","password":"wrong"}).to_string();
+    let denied = call(&router, "POST", LOGIN, &wrong, &good).await;
+    assert_eq!(denied.0, StatusCode::UNAUTHORIZED);
+    assert!(!denied.1.contains_key("set-cookie"));
+    let limited = call(&router, "POST", LOGIN, &payload, &good).await;
+    assert_eq!(limited.0, StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        limited.1["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
+    assert!(!limited.1.contains_key("set-cookie"));
+    raw.set_password(id, "fixture rotated web passphrase", id)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&router, "GET", SESSION, "", &fresh_read).await.0,
+        StatusCode::UNAUTHORIZED
+    );
     let doc = router
         .clone()
         .oneshot(
