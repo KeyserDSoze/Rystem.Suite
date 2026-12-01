@@ -223,14 +223,18 @@ async fn browser_cookie_and_csrf_contract() {
         .unwrap()
         .wrap(router.clone());
     let forwarded = [
-        good[0], good[1], good[2],
+        good[0],
+        good[1],
+        good[2],
         ("x-forwarded-for", "198.51.100.91"),
         ("x-forwarded-proto", "https"),
     ];
     let mut invalid_origin = forwarded;
     invalid_origin[1] = ("origin", "https://evil.example");
     assert_eq!(
-        call(&proxied, "POST", LOGIN, &payload, &invalid_origin).await.0,
+        call(&proxied, "POST", LOGIN, &payload, &invalid_origin)
+            .await
+            .0,
         StatusCode::FORBIDDEN
     );
     let issued = call(&proxied, "POST", LOGIN, &payload, &forwarded).await;
@@ -398,10 +402,16 @@ async fn browser_cookie_and_csrf_contract() {
     let mut conn = client.get_multiplexed_async_connection().await.unwrap();
     let source_keys: Vec<String> = redis::cmd("KEYS")
         .arg("rsuite:security:v1:login:source:*")
-        .query_async(&mut conn).await.unwrap();
+        .query_async(&mut conn)
+        .await
+        .unwrap();
     assert_eq!(source_keys.len(), 2);
     for key in source_keys {
-        let count: u32 = redis::cmd("GET").arg(key).query_async(&mut conn).await.unwrap();
+        let count: u32 = redis::cmd("GET")
+            .arg(key)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
         assert_eq!(count, 1);
     }
 

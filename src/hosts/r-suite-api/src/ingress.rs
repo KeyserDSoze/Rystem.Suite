@@ -12,7 +12,11 @@ use axum::{
     Json, Router,
 };
 use serde_json::json;
-use std::{io, net::{IpAddr, SocketAddr}, sync::Arc};
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
 const FORWARDED_FOR: &str = "x-forwarded-for";
 const FORWARDED_PROTO: &str = "x-forwarded-proto";
@@ -42,7 +46,9 @@ impl TrustedIngress {
             }
             canonical.push(peer);
         }
-        Ok(Self { peers: canonical.into() })
+        Ok(Self {
+            peers: canonical.into(),
+        })
     }
 
     /// The caller must guarantee an authenticated, isolated single proxy hop
@@ -54,16 +60,22 @@ impl TrustedIngress {
     }
 
     fn resolve(&self, request: &Request) -> Result<(SocketAddr, IpAddr), StatusCode> {
-        let peer = request.extensions().get::<ConnectInfo<SocketAddr>>()
-            .ok_or(StatusCode::FORBIDDEN)?.0;
+        let peer = request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .ok_or(StatusCode::FORBIDDEN)?
+            .0;
         if !self.peers.contains(&peer.ip().to_canonical()) {
             return Err(StatusCode::FORBIDDEN);
         }
         let headers = request.headers();
         if headers.keys().any(|name| {
             let name = name.as_str();
-            name == "forwarded" || name == "x-real-ip" ||
-                (name.starts_with("x-forwarded-") && name != FORWARDED_FOR && name != FORWARDED_PROTO)
+            name == "forwarded"
+                || name == "x-real-ip"
+                || (name.starts_with("x-forwarded-")
+                    && name != FORWARDED_FOR
+                    && name != FORWARDED_PROTO)
         }) {
             return Err(StatusCode::BAD_REQUEST);
         }
@@ -73,7 +85,8 @@ impl TrustedIngress {
             let value = value.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
             if value.split(',').any(|part| {
                 let part = part.trim();
-                part.eq_ignore_ascii_case(FORWARDED_FOR) || part.eq_ignore_ascii_case(FORWARDED_PROTO)
+                part.eq_ignore_ascii_case(FORWARDED_FOR)
+                    || part.eq_ignore_ascii_case(FORWARDED_PROTO)
             }) {
                 return Err(StatusCode::BAD_REQUEST);
             }
@@ -85,7 +98,10 @@ impl TrustedIngress {
         if raw.is_empty() || raw.len() > 45 {
             return Err(StatusCode::BAD_REQUEST);
         }
-        let client = raw.parse::<IpAddr>().map_err(|_| StatusCode::BAD_REQUEST)?.to_canonical();
+        let client = raw
+            .parse::<IpAddr>()
+            .map_err(|_| StatusCode::BAD_REQUEST)?
+            .to_canonical();
         if !usable(client) {
             return Err(StatusCode::BAD_REQUEST);
         }
@@ -94,12 +110,16 @@ impl TrustedIngress {
 }
 
 fn usable(ip: IpAddr) -> bool {
-    !ip.is_unspecified() && !ip.is_multicast() &&
-        !matches!(ip, IpAddr::V4(address) if address.is_broadcast())
+    !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !matches!(ip, IpAddr::V4(address) if address.is_broadcast())
 }
 
 fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, "invalid trusted ingress configuration")
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "invalid trusted ingress configuration",
+    )
 }
 
 fn single<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, StatusCode> {
@@ -111,7 +131,11 @@ fn single<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, StatusCode>
     value.to_str().map_err(|_| StatusCode::BAD_REQUEST)
 }
 
-async fn boundary(State(policy): State<TrustedIngress>, mut request: Request, next: Next) -> Response {
+async fn boundary(
+    State(policy): State<TrustedIngress>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let mut response = match policy.resolve(&request) {
         Ok((peer, client)) => {
             request.headers_mut().remove(FORWARDED_FOR);
@@ -119,11 +143,15 @@ async fn boundary(State(policy): State<TrustedIngress>, mut request: Request, ne
             request.extensions_mut().insert(ProxyPeer(peer));
             // Existing TrustedSource normalization and distributed rate limits
             // now receive the verified hop's client assertion, never its port.
-            request.extensions_mut().insert(ConnectInfo(SocketAddr::new(client, 0)));
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::new(client, 0)));
             next.run(request).await
         }
         Err(status) => (status, Json(json!({"error":"invalid_ingress"}))).into_response(),
     };
-    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
