@@ -5,6 +5,13 @@ cd "$(dirname "$0")/.."
 cid="$(docker run --rm -d -e POSTGRES_PASSWORD=fixture-bootstrap-only   -e POSTGRES_INITDB_ARGS='--auth-host=scram-sha-256 --auth-local=scram-sha-256'   -p 127.0.0.1::5432 postgres:17.12-alpine)"
 cleanup() {
   local status=$?
+  if [ -n "${worker_pid:-}" ]; then
+    kill -TERM "$worker_pid" 2>/dev/null || true
+    if ! timeout 10 tail --pid="$worker_pid" -f /dev/null; then
+      kill -KILL "$worker_pid" 2>/dev/null || true
+    fi
+    wait "$worker_pid" 2>/dev/null || true
+  fi
   if [ "$status" -ne 0 ]; then docker logs "$cid" >&2 || true; fi
   docker rm -f "$cid" >/dev/null 2>&1 || true
   if [ -n "${secret_dir:-}" ]; then rm -rf "$secret_dir"; fi
@@ -56,4 +63,51 @@ secret_dir="$(mktemp -d)"
 chmod 700 "$secret_dir"
 export R_SUITE_TEST_SECRET_DIR="$secret_dir"
 cargo test --locked -p r-suite-postgres --test worker_contract worker_reconciles_and_recovers -- --ignored --exact
+# Exercise the real process (not just the tick function) on the same isolated fixture.
+cargo build --locked -p r-suite-postgres --bin r-suite-provisioning-worker
+export R_SUITE_CATALOG_URL="$R_SUITE_TEST_CATALOG_URL"
+export R_SUITE_PROVISIONER_URL="$R_SUITE_TEST_PROVISIONER_URL"
+export R_SUITE_SECRET_DIR="$secret_dir"
+export R_SUITE_SECRET_MODE=create
+catalog_sql() {
+  docker exec -e PGPASSWORD=fixture-runtime-only "$cid" psql -h 127.0.0.1 \
+    -U rsuite_catalog_runtime -d r_suite_shared -v ON_ERROR_STOP=1 -Atqc "$1"
+}
+start_worker() {
+  target/debug/r-suite-provisioning-worker &
+  worker_pid=$!
+}
+stop_worker() {
+  kill -TERM "$worker_pid"
+  timeout 15 tail --pid="$worker_pid" -f /dev/null
+  wait "$worker_pid"
+  unset worker_pid
+}
+wait_ready() {
+  local org="$1"
+  for i in {1..45}; do
+    kill -0 "$worker_pid" || return 1
+    if [ "$(catalog_sql "SELECT last_result FROM identity.provisioning_schedule WHERE organization_id='$org'")" = ready ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+first=43434343-4343-4343-4343-434343434343
+second=44444444-4444-4444-4444-444444444444
+catalog_sql "INSERT INTO identity.organizations(id,slug,display_name) VALUES ('$first','process-first','First')"
+start_worker
+wait_ready "$first"
+stop_worker
+test -s "$secret_dir/$first.secret"
+first_digest="$(sha256sum "$secret_dir/$first.secret")"
+catalog_sql "INSERT INTO identity.organizations(id,slug,display_name) VALUES ('$second','process-second','Second')"
+start_worker
+wait_ready "$second"
+stop_worker
+test -s "$secret_dir/$second.secret"
+test "$first_digest" = "$(sha256sum "$secret_dir/$first.secret")"
+test "$(catalog_sql "SELECT count(*) FROM identity.provisioning_attempts WHERE organization_id='$first' AND outcome='ready'")" = 1
+echo "Provisioning worker process restart and SIGTERM verified."
 rm -rf "$secret_dir"

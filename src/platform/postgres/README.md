@@ -2,6 +2,17 @@
 
 First R-I persistence primitive. Dedicated shared database `r_suite_shared`, schema `identity`, embedded SQLx migrations, bounded pool (1–64 connections, 5-second acquire timeout). Role names are explicit: `rsuite_catalog_owner` (non-superuser database owner, migration only) and `rsuite_catalog_runtime` (non-superuser runtime; CONNECT, USAGE and selected table DML, no DELETE or ID changes). Bootstrap by a separate privileged operator; create those login roles with independently generated secrets, create the database owned by the migration role, revoke PUBLIC database privileges, grant runtime CONNECT. Do not assign these roles privileged memberships. Production connections must use verified TLS; isolated fixture uses sslmode=disable. The public schema migration ledger is not accessible to runtime.
 
-Apply migrations with `R_SUITE_MIGRATION_URL` injected securely, then `cargo run --locked -p r-suite-postgres --bin r-suite-catalog-migrate`. No DSN or underlying SQL errors printed by the migrator. The API does not yet use this catalog; no organization endpoints or organization database creation. #12 defines domain behavior; #5 implements provisioning; #13 adds authorized management endpoints. This migration's constraints do not implement lifecycle transitions.
+Apply migrations with `R_SUITE_MIGRATION_URL` injected securely, then `cargo run --locked -p r-suite-postgres --bin r-suite-catalog-migrate`. No DSN or underlying SQL errors printed by the migrator. The API does not yet use this catalog; no organization HTTP endpoints; the provisioning worker can create databases from the catalog. #12 defines domain behavior; #5 implements provisioning; #13 adds authorized management endpoints. This migration's constraints do not implement lifecycle transitions.
 
 Run real database integration tests with `bash scripts/test_catalog.sh` (isolated Docker fixture with test-only credentials). Unit tests, lint and release builds run on all three supported operating systems; live PostgreSQL contracts run on Linux. For actual production migration/backup and credential rotation see upcoming #42 and #10.
+
+
+## Local provisioning worker
+
+After secure role bootstrap and catalog migrations, supply the following environment variables from a trusted source (never commit passwords):
+- R_SUITE_CATALOG_URL: restricted catalog runtime DSN.
+- R_SUITE_PROVISIONER_URL: separate rsuite_provisioner DSN to the same trusted cluster.
+- R_SUITE_SECRET_DIR: absolute private directory with mode 0700, writable only by the worker.
+- R_SUITE_SECRET_MODE: create for local durable generation; read-only (default) for existing private files.
+
+Run `cargo run --locked -p r-suite-postgres --bin r-suite-provisioning-worker`. It reconciles pending organizations automatically, schedules capped retries in the shared catalog, and drains an in-flight tick on SIGTERM. Provisioning readiness does not activate the organization. File credentials are not encrypted by the adapter; use a protected encrypted volume and secure backups. Native Windows file generation is intentionally unsupported. Docker/AKS wiring and external shared secret backend are tracked in #57; permission hardening and distributed revocation in #55. The integration script also launches, stops and restarts the actual binary against its disposable PostgreSQL fixture.

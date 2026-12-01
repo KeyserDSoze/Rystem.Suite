@@ -118,10 +118,10 @@ impl<S: SecretProvider> ProvisioningWorker<S> {
             "INSERT INTO identity.provisioning_schedule
                 (organization_id,attempts,last_result,next_attempt_at)
              VALUES ($1::uuid,$2,$3,CASE WHEN $3='ready' THEN NULL
-                                        ELSE now()+make_interval(secs => $4) END)
+                                        ELSE clock_timestamp()+make_interval(secs => $4) END)
              ON CONFLICT (organization_id) DO UPDATE SET attempts=EXCLUDED.attempts,
                  last_result=EXCLUDED.last_result,next_attempt_at=EXCLUDED.next_attempt_at,
-                 updated_at=now()",
+                 updated_at=clock_timestamp()",
         )
         .bind(id.to_string())
         .bind(attempts)
