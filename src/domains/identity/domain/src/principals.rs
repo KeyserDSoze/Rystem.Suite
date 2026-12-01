@@ -44,8 +44,10 @@ impl LoginHandle {
         let bytes = raw.as_bytes();
         if !(3..=64).contains(&bytes.len())
             || !bytes[0].is_ascii_alphanumeric()
-            || !bytes[bytes.len()-1].is_ascii_alphanumeric()
-            || !bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(*b,b'.'|b'_'|b'-'))
+            || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'_' | b'-'))
         {
             return Err(IdentityError::InvalidHandle);
         }
@@ -90,7 +92,12 @@ impl Principal {
         })
     }
 
-    pub fn restore(id: PrincipalId, handle: &str, name: &str, status: Status) -> Result<Self, IdentityError> {
+    pub fn restore(
+        id: PrincipalId,
+        handle: &str,
+        name: &str,
+        status: Status,
+    ) -> Result<Self, IdentityError> {
         let mut principal = Self::create(id, handle, name)?;
         if principal.handle.as_str() != handle {
             return Err(IdentityError::InvalidHandle);
@@ -103,10 +110,18 @@ impl Principal {
         Ok(principal)
     }
 
-    pub fn id(&self) -> PrincipalId { self.id }
-    pub fn handle(&self) -> &LoginHandle { &self.handle }
-    pub fn display_name(&self) -> &str { &self.display_name }
-    pub fn status(&self) -> Status { self.status }
+    pub fn id(&self) -> PrincipalId {
+        self.id
+    }
+    pub fn handle(&self) -> &LoginHandle {
+        &self.handle
+    }
+    pub fn display_name(&self) -> &str {
+        &self.display_name
+    }
+    pub fn status(&self) -> Status {
+        self.status
+    }
 
     pub fn disable(&mut self) -> bool {
         if self.status == Status::Disabled {
@@ -139,7 +154,11 @@ pub struct Membership {
 
 impl Membership {
     pub fn create(principal: PrincipalId, organization: OrganizationId) -> Self {
-        Self { principal, organization, status: Status::Active }
+        Self {
+            principal,
+            organization,
+            status: Status::Active,
+        }
     }
 
     pub fn disable(&mut self) -> bool {
