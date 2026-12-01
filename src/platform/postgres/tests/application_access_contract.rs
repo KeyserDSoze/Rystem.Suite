@@ -110,6 +110,27 @@ async fn application_roles_isolate_schemas_and_organizations() {
                 app.schema()
             );
             sqlx::query(&own).execute(&pool).await.unwrap();
+            let read = format!(
+                "SELECT value::text::boolean FROM {}.settings WHERE key='test'",
+                app.schema()
+            );
+            let value: bool = sqlx::query_scalar(&read).fetch_one(&pool).await.unwrap();
+            assert!(value);
+            let update = format!(
+                "UPDATE {}.settings SET value='false'::jsonb WHERE key='test'",
+                app.schema()
+            );
+            assert_eq!(
+                sqlx::query(&update).execute(&pool).await.unwrap().rows_affected(),
+                1
+            );
+            let value: bool = sqlx::query_scalar(&read).fetch_one(&pool).await.unwrap();
+            assert!(!value);
+            let delete = format!("DELETE FROM {}.settings WHERE key='test'", app.schema());
+            assert_eq!(
+                sqlx::query(&delete).execute(&pool).await.unwrap().rows_affected(),
+                1
+            );
             let other = if app == Application::Identity {
                 "mail"
             } else {
@@ -151,6 +172,21 @@ async fn application_roles_isolate_schemas_and_organizations() {
         .connect(b, Application::Identity, ri, 1)
         .await
         .is_err());
+    let other_secret = "other-tenant-identity-fixture-012345678901234567890";
+    access
+        .enroll(b, Application::Identity, other_secret)
+        .await
+        .unwrap();
+    assert!(router
+        .connect(b, Application::Identity, ri, 1)
+        .await
+        .is_err());
+    router
+        .connect(b, Application::Identity, other_secret, 1)
+        .await
+        .unwrap()
+        .close()
+        .await;
     let cross = admin
         .clone()
         .database(DatabaseNames::new(b).database())
@@ -174,6 +210,25 @@ async fn application_roles_isolate_schemas_and_organizations() {
         .is_err());
     sqlx::query(&format!(
         "REVOKE USAGE ON SCHEMA mail FROM {}",
+        Application::Identity.role(a)
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "GRANT SELECT ON mail.settings TO {}",
+        Application::Identity.role(a)
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    assert!(router
+        .connect(a, Application::Identity, ri, 1)
+        .await
+        .is_err());
+    assert!(access.enroll(a, Application::Identity, ri).await.is_err());
+    sqlx::query(&format!(
+        "REVOKE SELECT ON mail.settings FROM {}",
         Application::Identity.role(a)
     ))
     .execute(&mut conn)
