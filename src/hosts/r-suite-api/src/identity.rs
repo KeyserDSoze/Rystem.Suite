@@ -354,3 +354,5 @@ async fn openapi() -> Json<Value> {
     });
     Json(doc)
 }
+
+pub mod web;
