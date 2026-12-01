@@ -49,6 +49,8 @@ python3 scripts/test_proxy_mtls.py "$tmp"
 bash scripts/test_nginx_edge.sh "$tmp"
 # Sourced so the fixture retains ownership of the backend child process.
 source scripts/test_proxy_rotation.sh
+# Rotate the browser-facing CA separately, with the upstream pin unchanged.
+source scripts/test_edge_ca_rotation.sh
 kill -TERM "$pid"
 timeout 15 tail --pid="$pid" -f /dev/null
 wait "$pid"
