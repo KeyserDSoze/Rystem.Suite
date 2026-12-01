@@ -57,9 +57,10 @@ impl LicenseService {
         let mut tx = self.catalog.begin().await.map_err(unavailable)?;
         // Consistent ordering with the identity repository: principal,
         // organization, membership, then subscription. All license writers
-        // serialize on the same subscription row.
+        // serialize on the same subscription row. NO KEY UPDATE allows
+        // foreign-key checks from a concurrent revocation audit.
         let principal_active: Option<bool> = sqlx::query_scalar(
-            "SELECT status='active' FROM identity.principals WHERE id=$1::uuid FOR UPDATE",
+            "SELECT status='active' FROM identity.principals WHERE id=$1::uuid FOR NO KEY UPDATE",
         )
         .bind(principal.to_string())
         .fetch_optional(&mut *tx)
@@ -71,7 +72,7 @@ impl LicenseService {
         let org_ready: Option<bool> = sqlx::query_scalar(
             "SELECT lifecycle_state='active' AND provisioning_state='ready'
              AND schema_version=$2 AND schema_last_result='ready'
-             FROM identity.organizations WHERE id=$1::uuid FOR UPDATE",
+             FROM identity.organizations WHERE id=$1::uuid FOR NO KEY UPDATE",
         )
         .bind(org.to_string())
         .bind(CURRENT_VERSION)
@@ -83,7 +84,7 @@ impl LicenseService {
         }
         let member: Option<bool> = sqlx::query_scalar(
             "SELECT status='active' FROM identity.memberships
-             WHERE principal_id=$1::uuid AND organization_id=$2::uuid FOR UPDATE",
+             WHERE principal_id=$1::uuid AND organization_id=$2::uuid FOR NO KEY UPDATE",
         )
         .bind(principal.to_string())
         .bind(org.to_string())
