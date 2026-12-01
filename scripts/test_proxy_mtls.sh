@@ -3,7 +3,9 @@
 set -euo pipefail
 tmp="$(mktemp -d)"
 pid=""
+rotation_edge_name=""
 cleanup() {
+  if [ -n "$rotation_edge_name" ]; then docker rm -f "$rotation_edge_name" >/dev/null 2>&1 || true; fi
   if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null || true; if ! timeout 12 tail --pid="$pid" -f /dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi; wait "$pid" 2>/dev/null || true; fi
   rm -rf "$tmp"
 }
@@ -45,6 +47,8 @@ for i in {1..30}; do
 done
 python3 scripts/test_proxy_mtls.py "$tmp"
 bash scripts/test_nginx_edge.sh "$tmp"
+# Sourced so the fixture retains ownership of the backend child process.
+source scripts/test_proxy_rotation.sh
 kill -TERM "$pid"
 timeout 15 tail --pid="$pid" -f /dev/null
 wait "$pid"
