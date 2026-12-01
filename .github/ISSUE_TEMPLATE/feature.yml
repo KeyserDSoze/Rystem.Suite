@@ -1,0 +1,24 @@
+name: Feature
+description: Observable functionality with acceptance tests
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: objective
+    attributes:
+      label: Objective and dependencies
+    validations:
+      required: true
+  - type: textarea
+    id: red
+    attributes:
+      label: RED tests
+    validations:
+      required: true
+  - type: textarea
+    id: green
+    attributes:
+      label: GREEN acceptance criteria
+    validations:
+      required: true
+

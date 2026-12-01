@@ -1,0 +1,5 @@
+# ADR 0002 — Portable infrastructure
+Status: Proposed; verify with integration and persistence tests.
+
+PostgreSQL + SQLx; NATS JetStream durable messaging; Valkey cache; SeaweedFS S3-compatible object storage (Apache-2.0 candidate), compare Garage (AGPL) and RustFS (Apache-2.0 candidate). Verify API coverage, licensing, backup, durability and health before production selection. OpenTelemetry Collector, Prometheus, Grafana OSS, Loki, Tempo for telemetry. Use CloudNativePG on Kubernetes, cert-manager, ingress/Gateway API, Helm; Docker Compose single-machine services with named volumes. AKS uses CSI Premium SSD PVCs, separate volumes per stateful replica, retention and tested backups. Local SSD bind mounts optional on Linux. No hostPath for production. Terraform Azure infrastructure requested; Terraform modern releases are BSL, so offer OpenTofu as OSI-open alternative; validate both where feasible, choose before production. GitHub Actions OIDC federation; no long-lived Azure credentials. Azure outbound TCP/25 is subscription-dependent; verify and plan authenticated relay or external SMTP gateway. No cloud resources provisioned in scaffold.
+
