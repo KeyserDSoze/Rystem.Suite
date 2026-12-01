@@ -14,7 +14,10 @@ rotation_request() {
   local path="$1"
   shift
   curl -sS --noproxy '*' --cacert "$tmp/edge.pem" --max-time 5 \
-    -H 'X-RSuite-CSRF: 1' -o /dev/null -w '%{http_code}' "$@" "https://localhost:18445$path"
+    -H "${ROTATION_CSRF_HEADER-X-RSuite-CSRF: 1}" -o /dev/null -w '%{http_code}' "$@" "https://localhost:18445$path"
+}
+rotation_request_without_csrf() {
+  ROTATION_CSRF_HEADER="X-RSuite-CSRF:" rotation_request "$@"
 }
 rotation_edge_ready() {
   local i
@@ -65,7 +68,7 @@ expect_rotation_status "session issuance before rotation" 201 rotation_request /
   --data '{"handle":"web-alice","password":"fixture rotated web passphrase"}' \
   --cookie-jar "$rotation_cookie"
 expect_rotation_status "session before rotation" 200 rotation_request /api/v1/identity/web/session --cookie "$rotation_cookie"
-expect_rotation_status "GET without CSRF rejected" 403 rotation_request /api/v1/identity/web/session --cookie "$rotation_cookie" -H "X-RSuite-CSRF:"
+expect_rotation_status "GET without CSRF rejected" 403 rotation_request_without_csrf /api/v1/identity/web/session --cookie "$rotation_cookie"
 
 # The local rotation procedure restarts only the
 # backend with the new exact leaf pin, preserving its database and HMAC config.
