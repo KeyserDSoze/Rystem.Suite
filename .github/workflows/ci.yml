@@ -11,4 +11,14 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - run: python3 -m unittest discover -s tests -p 'test_*.py'
-
+  rust-red:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - run: rustc --version
+      - name: Generate initial Cargo lockfile
+        run: |
+          cargo generate-lockfile
+          cat Cargo.lock
+      - name: RED host behavior contracts
+        run: cargo test --workspace --locked --all-targets
