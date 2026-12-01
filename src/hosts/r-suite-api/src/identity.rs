@@ -221,7 +221,9 @@ struct LoginRequest {
     password: String,
 }
 
-fn parse_login(body: Result<Json<LoginRequest>, JsonRejection>) -> Result<LoginRequest, StatusCode> {
+fn parse_login(
+    body: Result<Json<LoginRequest>, JsonRejection>,
+) -> Result<LoginRequest, StatusCode> {
     let Json(request) = body.map_err(|rejection| match rejection.status() {
         StatusCode::PAYLOAD_TOO_LARGE => StatusCode::PAYLOAD_TOO_LARGE,
         StatusCode::UNSUPPORTED_MEDIA_TYPE => StatusCode::UNSUPPORTED_MEDIA_TYPE,

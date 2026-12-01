@@ -1,7 +1,9 @@
 //! Browser cookie transport, intentionally not mounted by the executable.
 //! The caller must enforce verified TLS and trusted ingress before exposure.
 
-use super::{admission_error, error, parse_login, HttpState, LoginRequest, NativeIdentity, TTL_SECONDS};
+use super::{
+    admission_error, error, parse_login, HttpState, LoginRequest, NativeIdentity, TTL_SECONDS,
+};
 use crate::Readiness;
 use axum::{
     extract::{rejection::JsonRejection, ConnectInfo, DefaultBodyLimit, Request, State},
@@ -35,7 +37,9 @@ impl WebOrigin {
         let authority = raw.strip_prefix("https://").ok_or_else(invalid)?;
         if authority.len() > 259
             || authority.is_empty()
-            || !authority.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b,b'.'|b'-'|b':'))
+            || !authority.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b':')
+            })
         {
             return Err(invalid());
         }
@@ -46,8 +50,10 @@ impl WebOrigin {
                 !label.is_empty()
                     && label.len() <= 63
                     && label.as_bytes()[0].is_ascii_alphanumeric()
-                    && label.as_bytes()[label.len()-1].is_ascii_alphanumeric()
-                    && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
             })
         {
             return Err(invalid());
@@ -69,16 +75,19 @@ impl NativeIdentity {
     /// Build a separate browser-only router. Never attach it to a plaintext
     /// listener; the executable intentionally does not select this mode.
     pub fn web_router(self, readiness: Readiness, origin: WebOrigin) -> Router {
-        let state = HttpState { identity: Arc::new(self), readiness };
+        let state = HttpState {
+            identity: Arc::new(self),
+            readiness,
+        };
         let routes = Router::new()
             .route(LOGIN, post(login))
             .route(SESSION, get(session).delete(logout))
             .layer(DefaultBodyLimit::max(8192))
             .layer(middleware::from_fn_with_state(origin, boundary));
         Router::new()
-            .route("/healthz",get(crate::health))
-            .route("/readyz",get(super::ready))
-            .route("/openapi.json",get(openapi))
+            .route("/healthz", get(crate::health))
+            .route("/readyz", get(super::ready))
+            .route("/openapi.json", get(openapi))
             .merge(routes)
             .with_state(state)
     }
@@ -127,9 +136,16 @@ async fn boundary(State(origin): State<WebOrigin>, request: Request, next: Next)
         Ok(()) => next.run(request).await,
         Err(status) => error(status),
     };
-    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
-    response.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     response
 }
 
@@ -151,7 +167,11 @@ fn session_cookie(headers: &HeaderMap) -> Result<Option<&str>, StatusCode> {
             if token.is_some() {
                 return Err(StatusCode::BAD_REQUEST);
             }
-            if value.len() != 43 || !value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'-'|b'_')) {
+            if value.len() != 43
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
                 return Err(StatusCode::BAD_REQUEST);
             }
             token = Some(value);
@@ -162,8 +182,10 @@ fn session_cookie(headers: &HeaderMap) -> Result<Option<&str>, StatusCode> {
 
 fn set_cookie(response: &mut Response, token: &str, max_age: u32) {
     // Token is produced by the opaque session service (base64url only).
-    let mut value = HeaderValue::from_str(&format!("{COOKIE}={token}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}"))
-        .expect("validated opaque session cookie");
+    let mut value = HeaderValue::from_str(&format!(
+        "{COOKIE}={token}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}"
+    ))
+    .expect("validated opaque session cookie");
     value.set_sensitive(true);
     response.headers_mut().insert(header::SET_COOKIE, value);
 }
@@ -184,17 +206,28 @@ async fn login(
         Ok(request) => request,
         Err(status) => return error(status),
     };
-    match state.identity.guarded.login(TrustedSource::direct_peer(peer), &handle, &password, TTL_SECONDS).await {
+    match state
+        .identity
+        .guarded
+        .login(
+            TrustedSource::direct_peer(peer),
+            &handle,
+            &password,
+            TTL_SECONDS,
+        )
+        .await
+    {
         Ok(issued) => {
-            let mut response = (StatusCode::CREATED,Json(json!({"expires_in":TTL_SECONDS}))).into_response();
-            set_cookie(&mut response,issued.token(),TTL_SECONDS);
+            let mut response =
+                (StatusCode::CREATED, Json(json!({"expires_in":TTL_SECONDS}))).into_response();
+            set_cookie(&mut response, issued.token(), TTL_SECONDS);
             response
         }
         Err(failure) => admission_error(failure),
     }
 }
 
-async fn session(State(state): State<HttpState>,headers: HeaderMap) -> Response {
+async fn session(State(state): State<HttpState>, headers: HeaderMap) -> Response {
     let token = match session_cookie(&headers) {
         Ok(Some(token)) => token,
         Ok(None) => return error(StatusCode::UNAUTHORIZED),
@@ -206,7 +239,7 @@ async fn session(State(state): State<HttpState>,headers: HeaderMap) -> Response 
     }
 }
 
-async fn logout(State(state): State<HttpState>,headers: HeaderMap) -> Response {
+async fn logout(State(state): State<HttpState>, headers: HeaderMap) -> Response {
     match session_cookie(&headers) {
         Ok(Some(token)) => {
             if let Err(failure) = state.identity.guarded.logout(token).await {
@@ -217,13 +250,14 @@ async fn logout(State(state): State<HttpState>,headers: HeaderMap) -> Response {
         Err(status) => return error(status),
     }
     let mut response = StatusCode::NO_CONTENT.into_response();
-    set_cookie(&mut response,"",0);
+    set_cookie(&mut response, "", 0);
     response
 }
 
 async fn openapi() -> Json<Value> {
     let mut doc = crate::openapi_document();
-    doc["components"] = json!({"securitySchemes":{"webSession":{"type":"apiKey","in":"cookie","name":COOKIE}}});
+    doc["components"] =
+        json!({"securitySchemes":{"webSession":{"type":"apiKey","in":"cookie","name":COOKIE}}});
     let csrf = json!({"name":CSRF,"in":"header","required":true,"schema":{"const":"1"}});
     doc["paths"][LOGIN] = json!({"post":{
         "operationId":"webLogin",
