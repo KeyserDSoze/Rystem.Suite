@@ -2,6 +2,7 @@
 members = [
     "src/hosts/r-suite-api",
     "src/platform/postgres",
+    "src/platform/cache",
     "src/domains/identity/domain",
     "src/domains/identity/application",
     "src/domains/identity/infrastructure",
