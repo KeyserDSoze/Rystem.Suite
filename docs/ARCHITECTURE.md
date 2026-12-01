@@ -58,3 +58,6 @@ Explicit development-web-https mode mounts browser-only routes on loopback using
 
 ## Explicit trusted proxy boundary
 Internal TrustedIngress adapter accepts only an allowlisted canonical socket peer and one proxy-overwritten client-IP and HTTPS assertion. It rejects ambiguous, duplicate, multi-hop and unexpected forwarding metadata; consumes accepted headers and preserves the actual proxy peer separately while forwarding canonical source to existing admission. The browser boundary still checks exact Host/Origin and CSRF. Direct mode still rejects all forwarding metadata. Proxy mode is not mounted in the executable; #94 requires an authenticated isolated hop, real proxy overwrite/strip policy and browser/TLS E2E. No IP-only trust claim or public deployment.
+
+## Authenticated proxy hop (local only)
+Explicit development-proxy-mtls host uses rustls mandatory client authentication to a dedicated configured CA, plus exact client leaf DER identity before HTTP dispatch. Resumption and early data disabled. Only numeric loopback listeners and exact loopback peer allowlists. TrustedIngress consumes single proxy-overwritten IP/HTTPS assertions and retains browser Host/Origin/CSRF checks. No public deployment or real edge configured; #97 covers overwrite/strip policy, network isolation, certificate rotation, HTTP/2 edge and browser E2E; #55 production gates remain.

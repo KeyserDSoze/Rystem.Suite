@@ -1,7 +1,7 @@
 use r_suite_api::{
     app,
     identity::IdentityConfig,
-    tls::{self, HttpsConfig},
+    tls::{self, HttpsConfig, ProxyHttpsConfig},
     Config, Readiness,
 };
 use std::{env, io};
@@ -31,7 +31,14 @@ async fn main() -> io::Result<()> {
             ));
         }
     };
-    let (router, tls_config) = if mode.as_deref() == Some("development-web-https") {
+    let mut proxy = None;
+    let (router, tls_config) = if mode.as_deref() == Some("development-proxy-mtls") {
+        let (origin, ingress, tls) = ProxyHttpsConfig::from_env(config.bind)?;
+        let identity = IdentityConfig::parse(Some("development-loopback"), config.bind)?
+            .ok_or_else(|| io::Error::other("identity configuration unavailable"))?;
+        proxy = Some((ingress, tls));
+        (identity.load().await?.web_router(readiness.clone(), origin), None)
+    } else if mode.as_deref() == Some("development-web-https") {
         let (origin, tls_config) = HttpsConfig::from_env(config.bind)?;
         let identity = IdentityConfig::parse(Some("development-loopback"), config.bind)?
             .ok_or_else(|| io::Error::other("identity configuration unavailable"))?;
@@ -67,6 +74,10 @@ async fn main() -> io::Result<()> {
         shutdown_readiness.set(false);
     };
     readiness.set(true);
+    if let Some((ingress, tls_config)) = proxy {
+        println!("R-Suite development mTLS proxy hop listening on {}", config.bind);
+        return tls::serve_proxy(listener, router, ingress, tls_config, shutdown).await;
+    }
     if let Some(tls_config) = tls_config {
         println!("R-Suite development HTTPS listening on {}", config.bind);
         return tls::serve(listener, router, tls_config, shutdown).await;
