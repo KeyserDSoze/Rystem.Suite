@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 project="rsuite-ci-${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}"
 export COMPOSE_PROJECT_NAME="$project"
+export R_SUITE_HTTP_PORT=0 POSTGRES_PASSWORD=rsuite-dev-postgres-secret NATS_TOKEN=rsuite-dev-nats-token VALKEY_PASSWORD=rsuite-dev-valkey-secret S3_ACCESS_KEY=rsuite-dev-access S3_SECRET_KEY=rsuite-dev-object-secret
 compose=(docker compose --env-file docker/.env.example -f docker/compose.yml)
 test_compose=("${compose[@]}" -f docker/compose.test.yml)
 tmp="$(mktemp -d)"
@@ -47,7 +48,7 @@ if "${test_compose[@]}" exec -T postgres sh -ec 'PGPASSWORD=incorrect psql -h 12
 fi
 "${test_compose[@]}" exec -T valkey valkey-cli PING | grep -q NOAUTH
 python3 scripts/nats_smoke.py "$nats_port" write
-export AWS_ACCESS_KEY_ID=rsuite-dev-access AWS_SECRET_ACCESS_KEY=rsuite-dev-object-secret AWS_DEFAULT_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true AWS_PAGER=""
+export AWS_ACCESS_KEY_ID=rsuite-dev-access AWS_SECRET_ACCESS_KEY=rsuite-dev-object-secret AWS_DEFAULT_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true AWS_PAGER="" AWS_REQUEST_CHECKSUM_CALCULATION=when_required AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
 aws_s3() { aws --endpoint-url "http://127.0.0.1:$s3_port" s3api "$@"; }
 aws_s3 create-bucket --bucket rsuite-smoke >/dev/null
 printf 'persistent object proof' > "$tmp/input"

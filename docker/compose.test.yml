@@ -1,0 +1,8 @@
+# Used ONLY by the isolated smoke project. Random localhost ports.
+services:
+  nats:
+    ports:
+      - "127.0.0.1::4222"
+  object-storage:
+    ports:
+      - "127.0.0.1::8333"

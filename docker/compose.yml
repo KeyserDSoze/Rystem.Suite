@@ -1,0 +1,86 @@
+# Single-host development only. No HA or production secrets.
+services:
+  api:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    environment:
+      R_SUITE_BIND: "0.0.0.0:8080"
+    ports:
+      - "127.0.0.1:${R_SUITE_HTTP_PORT:-8080}:8080"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    stop_grace_period: 30s
+
+  postgres:
+    image: postgres:17.12-alpine
+    environment:
+      POSTGRES_DB: r_suite_shared
+      POSTGRES_USER: rsuite_dev
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set a local PostgreSQL password}"
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "PGPASSWORD=$$POSTGRES_PASSWORD psql -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB -Atqc 'SELECT 1'"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+    stop_grace_period: 30s
+
+  nats:
+    image: nats:2.12.15-alpine
+    environment:
+      NATS_TOKEN: "${NATS_TOKEN:?Set a local NATS token}"
+    command: ["-c", "/etc/nats/r-suite.conf"]
+    volumes:
+      - nats-data:/data
+      - ./nats.conf:/etc/nats/r-suite.conf:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+    stop_grace_period: 30s
+
+  valkey:
+    image: valkey/valkey:8.1.12-alpine
+    environment:
+      VALKEY_PASSWORD: "${VALKEY_PASSWORD:?Set a local Valkey password}"
+    command: ["sh", "-ec", "exec valkey-server --requirepass \"$$VALKEY_PASSWORD\" --appendonly yes --appendfsync always --maxmemory 128mb --maxmemory-policy noeviction"]
+    volumes:
+      - valkey-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "VALKEYCLI_AUTH=$$VALKEY_PASSWORD valkey-cli PING | grep -qx PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+    stop_grace_period: 30s
+
+  object-storage:
+    image: chrislusf/seaweedfs:4.56
+    command: ["mini", "-dir=/data"]
+    environment:
+      AWS_ACCESS_KEY_ID: "${S3_ACCESS_KEY:?Set a local S3 access key}"
+      AWS_SECRET_ACCESS_KEY: "${S3_SECRET_KEY:?Set a local S3 secret key}"
+    volumes:
+      - object-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8333/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 36
+      start_period: 20s
+    stop_grace_period: 30s
+
+volumes:
+  postgres-data:
+  nats-data:
+  valkey-data:
+  object-data:
