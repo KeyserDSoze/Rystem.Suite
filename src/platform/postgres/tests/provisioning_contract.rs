@@ -1,5 +1,7 @@
 use r_i_domain::OrganizationId;
-use r_suite_postgres::provisioning::{DatabaseNames, Provisioner, ProvisioningError, TenantDatabase};
+use r_suite_postgres::provisioning::{
+    DatabaseNames, Provisioner, ProvisioningError, TenantDatabase,
+};
 use sqlx::{postgres::PgConnectOptions, Connection, PgConnection};
 use std::str::FromStr;
 
