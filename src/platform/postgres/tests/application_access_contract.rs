@@ -1,6 +1,6 @@
 use r_i_domain::OrganizationId;
 use r_suite_postgres::{
-    application_access::{Application, ApplicationAccess, ApplicationRouter},
+    application_access::{AccessError, Application, ApplicationAccess, ApplicationRouter},
     provisioning::{DatabaseNames, Provisioner},
     CatalogPool, PoolConfig,
 };
@@ -270,6 +270,61 @@ async fn application_roles_isolate_schemas_and_organizations() {
     .unwrap();
     router
         .connect(a, Application::Identity, ri, 1)
+        .await
+        .unwrap()
+        .close()
+        .await;
+    // The owner may have additional private schemas; they are not app grants.
+    sqlx::query("CREATE SCHEMA acl_probe")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE acl_probe.probe (id integer)")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let role = Application::Identity.role(a);
+    for (privilege, object) in [
+        ("USAGE", "SCHEMA acl_probe"),
+        ("CREATE", "SCHEMA acl_probe"),
+        ("SELECT", "TABLE acl_probe.probe"),
+        ("SELECT (id)", "TABLE acl_probe.probe"),
+    ] {
+        let grant = format!("GRANT {privilege} ON {object} TO {role}");
+        let revoke = format!("REVOKE {privilege} ON {object} FROM {role}");
+        sqlx::query(&grant).execute(&mut conn).await.unwrap();
+        let rejected = match router.connect(a, Application::Identity, ri, 1).await {
+            Err(AccessError::IdentityMismatch) => true,
+            Ok(pool) => {
+                pool.close().await;
+                false
+            }
+            Err(_) => false,
+        };
+        let retry = access.enroll(a, Application::Identity, ri).await;
+        sqlx::query(&revoke).execute(&mut conn).await.unwrap();
+        assert!(rejected, "application router accepted drift: {grant}");
+        assert!(
+            matches!(retry, Err(AccessError::IdentityMismatch)),
+            "enrollment retry accepted drift: {grant}"
+        );
+        router
+            .connect(a, Application::Identity, ri, 1)
+            .await
+            .unwrap()
+            .close()
+            .await;
+    }
+    sqlx::query("DROP TABLE acl_probe.probe")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("DROP SCHEMA acl_probe")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    router
+        .connect(b, Application::Identity, other_secret, 1)
         .await
         .unwrap()
         .close()
