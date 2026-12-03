@@ -113,8 +113,15 @@ async fn free_purchase_reconciles_only_enabled_products() {
         SubscriptionTick::Retry(org, Application::Mail)
     );
     assert_eq!(worker.tick().await.unwrap(), SubscriptionTick::Idle);
+    // Fixture clock adjustment only; normal retries use worker backoff.
+    let owner = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("R_SUITE_TEST_MIGRATION_URL").unwrap())
+        .await
+        .unwrap();
     sqlx::query("UPDATE subscriptions.organization_subscriptions SET next_attempt_at=now() WHERE organization_id=$1::uuid AND product='mail'")
-        .bind(org.to_string()).execute(catalog.pool()).await.unwrap();
+        .bind(org.to_string()).execute(&owner).await.unwrap();
+    owner.close().await;
     let (a, b) = tokio::join!(worker.tick(), worker.tick());
     let outcomes = [a.unwrap(), b.unwrap()];
     assert!(outcomes.contains(&SubscriptionTick::Activated(org, Application::Mail)));

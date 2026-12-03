@@ -71,8 +71,11 @@ async fn licenses_enforce_membership_subscription_and_concurrent_seats() {
         sqlx::query("INSERT INTO identity.memberships(principal_id,organization_id) VALUES($1::uuid,$2::uuid)")
             .bind(id.to_string()).bind(org.to_string()).execute(catalog.pool()).await.unwrap();
     }
-    sqlx::query("INSERT INTO subscriptions.organization_subscriptions(organization_id,product,plan_key,plan_version,price_minor,currency,billing_status,state,last_result) VALUES($1::uuid,'mail','free',1,0,'EUR','approved_free','active','ready')")
+    sqlx::query("INSERT INTO subscriptions.organization_subscriptions(organization_id,product,plan_key,plan_version,price_minor,currency,billing_status,state,last_result,next_attempt_at) VALUES($1::uuid,'mail','free',1,0,'EUR','approved_free','pending','requested',now())")
         .bind(a.to_string()).execute(catalog.pool()).await.unwrap();
+    // Fixture-only activation; the actual worker is tested separately.
+    sqlx::query("UPDATE subscriptions.organization_subscriptions SET state='active',last_result='ready',attempts=1,next_attempt_at=NULL WHERE organization_id=$1::uuid AND product='mail'")
+        .bind(a.to_string()).execute(control.pool()).await.unwrap();
     assert!(!service.can_use(a, app, u).await.unwrap());
     assert_eq!(service.usage(a, app).await.unwrap().limit, None);
     assert_eq!(
