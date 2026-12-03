@@ -52,11 +52,13 @@ async fn invitation_expiry_recipient_race_and_atomic_membership() {
         .execute(catalog.pool())
         .await
         .unwrap();
-        sqlx::query("UPDATE identity.organizations SET provisioning_state='ready' WHERE id=$1::uuid")
-            .bind(id.to_string())
-            .execute(control.pool())
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE identity.organizations SET provisioning_state='ready' WHERE id=$1::uuid",
+        )
+        .bind(id.to_string())
+        .execute(control.pool())
+        .await
+        .unwrap();
         sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
             .bind(id.to_string())
             .execute(catalog.pool())

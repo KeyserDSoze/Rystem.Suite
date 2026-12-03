@@ -49,11 +49,13 @@ async fn principals_memberships_and_selection_are_isolated() {
         .execute(catalog.pool())
         .await
         .unwrap();
-        sqlx::query("UPDATE identity.organizations SET provisioning_state='ready' WHERE id=$1::uuid")
-            .bind(id.to_string())
-            .execute(control.pool())
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE identity.organizations SET provisioning_state='ready' WHERE id=$1::uuid",
+        )
+        .bind(id.to_string())
+        .execute(control.pool())
+        .await
+        .unwrap();
         sqlx::query("UPDATE identity.organizations SET lifecycle_state=$2 WHERE id=$1::uuid")
             .bind(id.to_string())
             .bind(state)

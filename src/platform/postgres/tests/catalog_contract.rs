@@ -256,14 +256,16 @@ async fn organization_readiness_is_worker_owned() {
     let runtime = CatalogPool::connect(&env::var("R_SUITE_TEST_CATALOG_URL").unwrap(), config)
         .await
         .unwrap();
-    let worker =
-        WorkerCatalogPool::connect(&env::var("R_SUITE_TEST_WORKER_CATALOG_URL").unwrap(), config)
-            .await
-            .unwrap();
+    let worker = WorkerCatalogPool::connect(
+        &env::var("R_SUITE_TEST_WORKER_CATALOG_URL").unwrap(),
+        config,
+    )
+    .await
+    .unwrap();
     // Use the existing pending organization from the catalog migration test.
     let id = "00000000-0000-4000-8000-000000000001";
-    let org = OrganizationId::from_bytes([0, 0, 0, 0, 0, 0, 64, 0, 128, 0, 0, 0, 0, 0, 0, 1])
-        .unwrap();
+    let org =
+        OrganizationId::from_bytes([0, 0, 0, 0, 0, 0, 64, 0, 128, 0, 0, 0, 0, 0, 0, 1]).unwrap();
     let mut conn = runtime.pool().acquire().await.unwrap();
     let before: (String, String, i32, String) = sqlx::query_as(
         "SELECT lifecycle_state,provisioning_state,schema_version,schema_last_result
