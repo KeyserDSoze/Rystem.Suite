@@ -111,9 +111,22 @@ impl TenantDatabase {
             .map_err(|_| ProvisioningError::Infrastructure)?;
         let valid: Result<bool, _> = sqlx::query_scalar(
             "SELECT current_database()=$1 AND current_user=$2
-             AND session_user=current_user
-             AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)
+             AND session_user=current_user AND rolcanlogin
+             AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls OR rolinherit)
              AND NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member=pg_roles.oid)
+             AND EXISTS (SELECT 1 FROM pg_database d WHERE d.datname=current_database()
+                         AND pg_get_userbyid(d.datdba)='rsuite_provisioner')
+             AND NOT has_database_privilege(current_user,current_database(),
+                                            'CREATE,TEMP,CONNECT WITH GRANT OPTION')
+             AND NOT EXISTS (
+                 SELECT 1 FROM pg_namespace n
+                 WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+                 AND (n.nspowner=pg_roles.oid OR has_schema_privilege(
+                      current_user,n.oid,'CREATE,USAGE WITH GRANT OPTION')))
+             AND NOT EXISTS (
+                 SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                 WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+                 AND c.relowner=pg_roles.oid)
              AND EXISTS (SELECT 1 FROM r_suite.organization_identity
                          WHERE singleton AND organization_id=$3::uuid)
              FROM pg_roles WHERE rolname=current_user",
