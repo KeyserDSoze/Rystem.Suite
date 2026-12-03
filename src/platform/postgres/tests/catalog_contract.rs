@@ -245,3 +245,108 @@ async fn worker_catalog_permissions_are_separate() {
     let dedicated = WorkerCatalogPool::connect(&worker, config).await.unwrap();
     dedicated.pool().close().await;
 }
+
+#[tokio::test]
+#[ignore = "isolated PostgreSQL fixture"]
+async fn organization_readiness_is_worker_owned() {
+    use r_i_domain::OrganizationId;
+    use r_suite_postgres::{provisioning::TenantDatabase, schemas::CURRENT_VERSION};
+
+    let config = PoolConfig::new(1).unwrap();
+    let runtime = CatalogPool::connect(&env::var("R_SUITE_TEST_CATALOG_URL").unwrap(), config)
+        .await
+        .unwrap();
+    let worker =
+        WorkerCatalogPool::connect(&env::var("R_SUITE_TEST_WORKER_CATALOG_URL").unwrap(), config)
+            .await
+            .unwrap();
+    // Use the existing pending organization from the catalog migration test.
+    let id = "00000000-0000-4000-8000-000000000001";
+    let org = OrganizationId::from_bytes([0, 0, 0, 0, 0, 0, 64, 0, 128, 0, 0, 0, 0, 0, 0, 1])
+        .unwrap();
+    let mut conn = runtime.pool().acquire().await.unwrap();
+    let before: (String, String, i32, String) = sqlx::query_as(
+        "SELECT lifecycle_state,provisioning_state,schema_version,schema_last_result
+         FROM identity.organizations WHERE id=$1::uuid",
+    )
+    .bind(id)
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        before,
+        ("pending".into(), "pending".into(), 0, "pending".into())
+    );
+
+    // Each probe uses the same already-open runtime connection, with rollback
+    // even on the RED implementation so no forged state survives the test.
+    for query in [
+        "UPDATE identity.organizations SET provisioning_state='ready' WHERE id=$1::uuid",
+        "UPDATE identity.organizations SET schema_version=2 WHERE id=$1::uuid",
+        "UPDATE identity.organizations SET schema_last_result='ready' WHERE id=$1::uuid",
+        "UPDATE identity.organizations SET lifecycle_state='active',provisioning_state='ready',schema_version=2,schema_last_result='ready' WHERE id=$1::uuid",
+        "INSERT INTO identity.organizations(id,slug,display_name,provisioning_state) SELECT id,'readiness-probe','Probe','ready' FROM identity.organizations WHERE id=$1::uuid AND false",
+        "INSERT INTO identity.organizations(id,slug,display_name,schema_version) SELECT id,'readiness-probe','Probe',2 FROM identity.organizations WHERE id=$1::uuid AND false",
+        "INSERT INTO identity.organizations(id,slug,display_name,schema_last_result) SELECT id,'readiness-probe','Probe','ready' FROM identity.organizations WHERE id=$1::uuid AND false",
+    ] {
+        let mut tx = conn.begin().await.unwrap();
+        let result = sqlx::query(query).bind(id).execute(&mut *tx).await;
+        tx.rollback().await.unwrap();
+        assert!(
+            matches!(result, Err(sqlx::Error::Database(ref e)) if e.code().as_deref() == Some("42501")),
+            "runtime must lack readiness write privilege: {query}"
+        );
+    }
+    let after: (String, String, i32, String) = sqlx::query_as(
+        "SELECT lifecycle_state,provisioning_state,schema_version,schema_last_result
+         FROM identity.organizations WHERE id=$1::uuid",
+    )
+    .bind(id)
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(after, before);
+    // Legitimate metadata/lifecycle writes remain available. Roll back the
+    // deliberately simulated activation; actual provisioning is tested separately.
+    let mut tx = conn.begin().await.unwrap();
+    assert_eq!(
+        sqlx::query("UPDATE identity.organizations SET display_name='Probe',lifecycle_state='active' WHERE id=$1::uuid")
+            .bind(id).execute(&mut *tx).await.unwrap().rows_affected(),
+        1
+    );
+    tx.rollback().await.unwrap();
+    drop(conn);
+    assert!(matches!(
+        TenantDatabase::resolve(runtime.pool(), org).await,
+        Err(r_suite_postgres::provisioning::ProvisioningError::NotRoutable)
+    ));
+
+    let mut tx = worker.pool().begin().await.unwrap();
+    assert_eq!(
+        sqlx::query("UPDATE identity.organizations SET provisioning_state='ready',schema_version=$2,schema_last_result='ready' WHERE id=$1::uuid")
+            .bind(id).bind(CURRENT_VERSION).execute(&mut *tx).await.unwrap().rows_affected(),
+        1
+    );
+    let ready: (String, i32, String) = sqlx::query_as(
+        "SELECT provisioning_state,schema_version,schema_last_result FROM identity.organizations WHERE id=$1::uuid",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(ready, ("ready".into(), CURRENT_VERSION, "ready".into()));
+    tx.rollback().await.unwrap();
+    for query in [
+        "UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid",
+        "UPDATE identity.organizations SET display_name='Probe' WHERE id=$1::uuid",
+        "UPDATE identity.organizations SET slug='readiness-probe' WHERE id=$1::uuid",
+    ] {
+        let result = sqlx::query(query).bind(id).execute(worker.pool()).await;
+        assert!(
+            matches!(result, Err(sqlx::Error::Database(ref e)) if e.code().as_deref() == Some("42501")),
+            "worker must lack metadata/lifecycle write privilege: {query}"
+        );
+    }
+    runtime.pool().close().await;
+    worker.pool().close().await;
+}
