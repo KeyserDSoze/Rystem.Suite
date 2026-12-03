@@ -1,5 +1,5 @@
 use r_i_domain::OrganizationId;
-use r_suite_postgres::provisioning::{DatabaseNames, Provisioner, TenantDatabase};
+use r_suite_postgres::provisioning::{DatabaseNames, Provisioner, ProvisioningError, TenantDatabase};
 use sqlx::{postgres::PgConnectOptions, Connection, PgConnection};
 use std::str::FromStr;
 
@@ -120,6 +120,67 @@ async fn two_organizations_retry_and_isolate() {
         .is_err());
     pa.close().await;
     pb.close().await;
+    // Introduce one drift at a time using only the isolated fixture owner.
+    // Restore it before asserting so the RED run leaves no extra privilege.
+    let mut conn = PgConnection::connect_with(&admin.clone().database(names.database()))
+        .await
+        .unwrap();
+    let role = names.runtime_role();
+    let database = names.database();
+    for (grant, revoke) in [
+        (
+            format!("GRANT CREATE ON DATABASE {database} TO {role}"),
+            format!("REVOKE CREATE ON DATABASE {database} FROM {role}"),
+        ),
+        (
+            format!("GRANT TEMP ON DATABASE {database} TO {role}"),
+            format!("REVOKE TEMP ON DATABASE {database} FROM {role}"),
+        ),
+        (
+            format!("GRANT CONNECT ON DATABASE {database} TO {role} WITH GRANT OPTION"),
+            format!("REVOKE GRANT OPTION FOR CONNECT ON DATABASE {database} FROM {role}"),
+        ),
+        (
+            format!("GRANT CREATE ON SCHEMA r_suite TO {role}"),
+            format!("REVOKE CREATE ON SCHEMA r_suite FROM {role}"),
+        ),
+        (
+            format!("GRANT USAGE ON SCHEMA r_suite TO {role} WITH GRANT OPTION"),
+            format!("REVOKE GRANT OPTION FOR USAGE ON SCHEMA r_suite FROM {role}"),
+        ),
+        (
+            format!("ALTER ROLE {role} INHERIT"),
+            format!("ALTER ROLE {role} NOINHERIT"),
+        ),
+    ] {
+        sqlx::query(&grant).execute(&mut conn).await.unwrap();
+        let rejected = match ta.connect(admin.clone(), secret_a, 1).await {
+            Err(ProvisioningError::IdentityMismatch) => true,
+            Ok(pool) => {
+                pool.close().await;
+                false
+            }
+            Err(_) => false,
+        };
+        let retry = worker.provision(a, secret_a).await;
+        sqlx::query(&revoke).execute(&mut conn).await.unwrap();
+        assert!(rejected, "legacy runtime accepted drift: {grant}");
+        assert!(
+            matches!(retry, Err(ProvisioningError::IdentityMismatch)),
+            "ready provisioning retry accepted drift: {grant}"
+        );
+        ta.connect(admin.clone(), secret_a, 1)
+            .await
+            .unwrap()
+            .close()
+            .await;
+    }
+    conn.close().await.unwrap();
+    tb.connect(admin.clone(), secret_b, 1)
+        .await
+        .unwrap()
+        .close()
+        .await;
     sqlx::query("UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id=$1::uuid")
         .bind(a.to_string())
         .execute(catalog.pool())
