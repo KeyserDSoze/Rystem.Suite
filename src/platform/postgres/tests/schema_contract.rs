@@ -91,7 +91,7 @@ async fn one_database_per_org_schema_upgrade_and_isolation() {
     )
     .bind(a.to_string())
     .bind(b.to_string())
-    .execute(catalog.pool())
+    .execute(control.pool())
     .await
     .unwrap();
     assert!(TenantDatabase::resolve(catalog.pool(), a).await.is_err());

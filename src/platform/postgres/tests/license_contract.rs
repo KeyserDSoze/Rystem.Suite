@@ -23,6 +23,12 @@ async fn licenses_enforce_membership_subscription_and_concurrent_seats() {
     )
     .await
     .unwrap();
+    let control = r_suite_postgres::WorkerCatalogPool::connect(
+        &std::env::var("R_SUITE_TEST_WORKER_CATALOG_URL").unwrap(),
+        PoolConfig::new(1).unwrap(),
+    )
+    .await
+    .unwrap();
     let service = LicenseService::new(catalog.pool().clone());
     let a = OrganizationId::from_bytes([121; 16]).unwrap();
     let b = OrganizationId::from_bytes([122; 16]).unwrap();
@@ -40,8 +46,14 @@ async fn licenses_enforce_membership_subscription_and_concurrent_seats() {
         .execute(catalog.pool())
         .await
         .unwrap();
-        sqlx::query("UPDATE identity.organizations SET lifecycle_state='active',provisioning_state='ready',schema_version=$2,schema_last_result='ready' WHERE id=$1::uuid")
-            .bind(id.to_string()).bind(CURRENT_VERSION).execute(catalog.pool()).await.unwrap();
+        // Fixture-only readiness: production readiness comes from provisioning.
+        sqlx::query("UPDATE identity.organizations SET provisioning_state='ready',schema_version=$2,schema_last_result='ready' WHERE id=$1::uuid")
+            .bind(id.to_string()).bind(CURRENT_VERSION).execute(control.pool()).await.unwrap();
+        sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
+            .bind(id.to_string())
+            .execute(catalog.pool())
+            .await
+            .unwrap();
     }
     for (id, handle, org) in [
         (u, "license-user-a", a),

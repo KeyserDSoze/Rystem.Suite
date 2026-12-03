@@ -23,6 +23,12 @@ async fn invitation_expiry_recipient_race_and_atomic_membership() {
     )
     .await
     .unwrap();
+    let control = r_suite_postgres::WorkerCatalogPool::connect(
+        &std::env::var("R_SUITE_TEST_WORKER_CATALOG_URL").unwrap(),
+        PoolConfig::new(1).unwrap(),
+    )
+    .await
+    .unwrap();
     let owner = PgPoolOptions::new()
         .max_connections(1)
         .connect(&std::env::var("R_SUITE_TEST_MIGRATION_URL").unwrap())
@@ -46,7 +52,16 @@ async fn invitation_expiry_recipient_race_and_atomic_membership() {
         .execute(catalog.pool())
         .await
         .unwrap();
-        sqlx::query("UPDATE identity.organizations SET lifecycle_state='active',provisioning_state='ready' WHERE id=$1::uuid").bind(id.to_string()).execute(catalog.pool()).await.unwrap();
+        sqlx::query("UPDATE identity.organizations SET provisioning_state='ready' WHERE id=$1::uuid")
+            .bind(id.to_string())
+            .execute(control.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
+            .bind(id.to_string())
+            .execute(catalog.pool())
+            .await
+            .unwrap();
     }
     for (id, handle) in [
         (alice, "invite-alice"),

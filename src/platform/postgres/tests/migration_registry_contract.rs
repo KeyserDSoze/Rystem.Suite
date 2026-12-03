@@ -57,7 +57,7 @@ async fn upgrade_v1_preserves_data_and_rejects_drift() {
         .execute(&mut conn).await.unwrap();
     sqlx::query("UPDATE identity.organizations SET schema_version=1 WHERE id=$1::uuid")
         .bind(id.to_string())
-        .execute(catalog.pool())
+        .execute(control.pool())
         .await
         .unwrap();
     assert!(TenantDatabase::resolve(catalog.pool(), id).await.is_err());
@@ -94,7 +94,7 @@ async fn upgrade_v1_preserves_data_and_rejects_drift() {
     // An older executable cannot downgrade a catalog from a newer release.
     sqlx::query("UPDATE identity.organizations SET schema_version=3 WHERE id=$1::uuid")
         .bind(id.to_string())
-        .execute(catalog.pool())
+        .execute(control.pool())
         .await
         .unwrap();
     assert!(TenantDatabase::resolve(catalog.pool(), id).await.is_err());
@@ -111,7 +111,7 @@ async fn upgrade_v1_preserves_data_and_rejects_drift() {
     assert_eq!(version, 3);
     sqlx::query("UPDATE identity.organizations SET schema_version=2 WHERE id=$1::uuid")
         .bind(id.to_string())
-        .execute(catalog.pool())
+        .execute(control.pool())
         .await
         .unwrap();
     // A competing fleet job cannot pass the catalog-wide admission lock.

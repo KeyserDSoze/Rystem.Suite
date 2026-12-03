@@ -22,6 +22,12 @@ async fn principals_memberships_and_selection_are_isolated() {
     )
     .await
     .unwrap();
+    let control = r_suite_postgres::WorkerCatalogPool::connect(
+        &std::env::var("R_SUITE_TEST_WORKER_CATALOG_URL").unwrap(),
+        PoolConfig::new(1).unwrap(),
+    )
+    .await
+    .unwrap();
     let repo = PgIdentityRepository::new(&catalog);
     let actor = principal(110);
     let alice = principal(111);
@@ -43,8 +49,17 @@ async fn principals_memberships_and_selection_are_isolated() {
         .execute(catalog.pool())
         .await
         .unwrap();
-        sqlx::query("UPDATE identity.organizations SET lifecycle_state=$2,provisioning_state='ready' WHERE id=$1::uuid")
-            .bind(id.to_string()).bind(state).execute(catalog.pool()).await.unwrap();
+        sqlx::query("UPDATE identity.organizations SET provisioning_state='ready' WHERE id=$1::uuid")
+            .bind(id.to_string())
+            .execute(control.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE identity.organizations SET lifecycle_state=$2 WHERE id=$1::uuid")
+            .bind(id.to_string())
+            .bind(state)
+            .execute(catalog.pool())
+            .await
+            .unwrap();
     }
     create_principal(&repo, actor, "fixture-admin", "Admin", actor)
         .await
