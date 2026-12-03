@@ -352,3 +352,87 @@ async fn organization_readiness_is_worker_owned() {
     runtime.pool().close().await;
     worker.pool().close().await;
 }
+
+#[tokio::test]
+#[ignore = "isolated PostgreSQL fixture"]
+async fn subscription_transitions_are_role_scoped() {
+    let runtime = CatalogPool::connect(
+        &env::var("R_SUITE_TEST_CATALOG_URL").unwrap(),
+        PoolConfig::new(1).unwrap(),
+    )
+    .await
+    .unwrap();
+    let worker = WorkerCatalogPool::connect(
+        &env::var("R_SUITE_TEST_WORKER_CATALOG_URL").unwrap(),
+        PoolConfig::new(1).unwrap(),
+    )
+    .await
+    .unwrap();
+    // Existing pending fixture organization; keep this product disabled at the
+    // end so the subsequent real worker tests cannot pick it up.
+    let id = "00000000-0000-4000-8000-000000000001";
+    sqlx::query("INSERT INTO subscriptions.organization_subscriptions(organization_id,product,plan_key,plan_version,price_minor,currency,billing_status,state,last_result,next_attempt_at) VALUES($1::uuid,'identity','free',1,0,'EUR','approved_free','pending','requested',now())")
+        .bind(id).execute(runtime.pool()).await.unwrap();
+
+    let runtime_denied = [
+        "INSERT INTO subscriptions.organization_subscriptions(organization_id,product,plan_key,plan_version,price_minor,currency,billing_status,state,last_result) VALUES($1::uuid,'drive','free',1,0,'EUR','approved_free','active','ready')",
+        "INSERT INTO subscriptions.organization_subscriptions(organization_id,product,plan_key,plan_version,price_minor,currency,billing_status,state,last_result) VALUES($1::uuid,'connect','free',1,0,'EUR','approved_free','disabled','disabled')",
+        "UPDATE subscriptions.organization_subscriptions SET state='active',last_result='ready',next_attempt_at=NULL WHERE organization_id=$1::uuid AND product='identity'",
+        "UPDATE subscriptions.organization_subscriptions SET attempts=1,last_result='secret_unavailable' WHERE organization_id=$1::uuid AND product='identity'",
+        "UPDATE subscriptions.organization_subscriptions SET next_attempt_at=now()+interval '1 day' WHERE organization_id=$1::uuid AND product='identity'",
+        "INSERT INTO subscriptions.activation_events(organization_id,product,event,source) VALUES($1::uuid,'identity','activated','worker')",
+        "INSERT INTO subscriptions.activation_events(organization_id,product,event,source,actor_id) VALUES($1::uuid,'identity','retry','platform_admin','aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')",
+    ];
+    let worker_denied = [
+        "UPDATE subscriptions.organization_subscriptions SET state='disabled',last_result='disabled',next_attempt_at=NULL WHERE organization_id=$1::uuid AND product='identity'",
+        "UPDATE subscriptions.organization_subscriptions SET state='active',last_result='ready',next_attempt_at=NULL WHERE organization_id=$1::uuid AND product='identity'",
+        "INSERT INTO subscriptions.activation_events(organization_id,product,event,source,actor_id) VALUES($1::uuid,'identity','disabled','platform_admin','aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')",
+        "INSERT INTO subscriptions.activation_events(organization_id,product,event,source) VALUES($1::uuid,'identity','requested','worker')",
+    ];
+    for (pool, queries) in [
+        (runtime.pool(), runtime_denied.as_slice()),
+        (worker.pool(), worker_denied.as_slice()),
+    ] {
+        for query in queries {
+            let mut tx = pool.begin().await.unwrap();
+            let result = sqlx::query(query).bind(id).execute(&mut *tx).await;
+            tx.rollback().await.unwrap();
+            assert!(
+                matches!(result, Err(sqlx::Error::Database(ref e)) if e.code().as_deref() == Some("42501")),
+                "subscription role must reject: {query}"
+            );
+        }
+    }
+    let state: (String, String, i32) = sqlx::query_as(
+        "SELECT state,last_result,attempts FROM subscriptions.organization_subscriptions WHERE organization_id=$1::uuid AND product='identity'",
+    )
+    .bind(id)
+    .fetch_one(runtime.pool())
+    .await
+    .unwrap();
+    assert_eq!(state, ("pending".into(), "requested".into(), 0));
+
+    sqlx::query("UPDATE subscriptions.organization_subscriptions SET attempts=1,state='active',last_result='ready',next_attempt_at=NULL WHERE organization_id=$1::uuid AND product='identity'")
+        .bind(id).execute(worker.pool()).await.unwrap();
+    sqlx::query("INSERT INTO subscriptions.activation_events(organization_id,product,event,source) VALUES($1::uuid,'identity','activated','worker')")
+        .bind(id).execute(worker.pool()).await.unwrap();
+    sqlx::query("UPDATE subscriptions.organization_subscriptions SET seat_limit=3 WHERE organization_id=$1::uuid AND product='identity'")
+        .bind(id).execute(runtime.pool()).await.unwrap();
+    sqlx::query("UPDATE subscriptions.organization_subscriptions SET state='disabled',last_result='disabled',next_attempt_at=NULL WHERE organization_id=$1::uuid AND product='identity'")
+        .bind(id).execute(runtime.pool()).await.unwrap();
+    let denied = sqlx::query("UPDATE subscriptions.organization_subscriptions SET state='pending',last_result='requested',attempts=0,next_attempt_at=now() WHERE organization_id=$1::uuid AND product='identity'")
+        .bind(id).execute(worker.pool()).await;
+    assert!(
+        matches!(denied, Err(sqlx::Error::Database(ref e)) if e.code().as_deref() == Some("42501"))
+    );
+    let state: (String, String, i32, Option<i32>) = sqlx::query_as(
+        "SELECT state,last_result,attempts,seat_limit FROM subscriptions.organization_subscriptions WHERE organization_id=$1::uuid AND product='identity'",
+    )
+    .bind(id)
+    .fetch_one(runtime.pool())
+    .await
+    .unwrap();
+    assert_eq!(state, ("disabled".into(), "disabled".into(), 1, Some(3)));
+    runtime.pool().close().await;
+    worker.pool().close().await;
+}

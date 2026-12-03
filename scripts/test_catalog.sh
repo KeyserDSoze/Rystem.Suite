@@ -67,6 +67,7 @@ cargo test --locked -p r-suite-postgres --test catalog_contract persisted_after_
 cargo test --locked -p r-suite-postgres --test catalog_contract catalog_rejects_role_and_ownership_drift -- --ignored --exact
 cargo test --locked -p r-suite-postgres --test catalog_contract worker_catalog_permissions_are_separate -- --ignored --exact
 cargo test --locked -p r-suite-postgres --test catalog_contract organization_readiness_is_worker_owned -- --ignored --exact
+cargo test --locked -p r-suite-postgres --test catalog_contract subscription_transitions_are_role_scoped -- --ignored --exact
 unset R_SUITE_TEST_BOOTSTRAP_URL
 
 cargo test --locked -p r-suite-postgres --test provisioning_contract two_organizations_retry_and_isolate -- --ignored --exact
