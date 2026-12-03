@@ -221,6 +221,9 @@ async fn worker_catalog_permissions_are_separate() {
         "UPDATE identity.organizations SET lifecycle_state='active' WHERE false",
         "INSERT INTO subscriptions.organization_subscriptions SELECT * FROM subscriptions.organization_subscriptions WHERE false",
         "UPDATE subscriptions.product_plans SET available=false WHERE false",
+        "UPDATE identity.provisioning_schedule SET organization_id=organization_id WHERE false",
+        "UPDATE identity.provisioning_schedule SET organization_id=organization_id,attempts=1 WHERE false",
+        "INSERT INTO identity.provisioning_schedule(organization_id,attempts,last_result,updated_at) SELECT id,1,'ready',now() FROM identity.organizations WHERE false",
     ] {
         let result = sqlx::query(query).execute(&mut worker_conn).await;
         assert!(
