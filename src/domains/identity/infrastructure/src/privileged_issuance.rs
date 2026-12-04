@@ -12,6 +12,12 @@ pub enum IssuanceError {
     Unavailable,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssuanceOperation {
+    Issue,
+    Rotate,
+}
+
 /// A fresh bearer, returned only after commit. No Debug or Display implementation.
 pub struct PrivilegedProof {
     id: String,
@@ -50,6 +56,28 @@ impl PrivilegedGrantAuthority {
     /// Remove the grant; existing proofs cannot revive after regrant.
     pub async fn remove_grant(&self, principal: PrincipalId) -> Result<bool, IssuanceError> {
         self.manage_grant(principal, false).await
+    }
+
+    /// Approve exactly one issue or rotation for the current grant and TTL.
+    /// The server expires unused approvals after five minutes.
+    pub async fn approve(
+        &self,
+        principal: PrincipalId,
+        ttl_seconds: u32,
+        operation: IssuanceOperation,
+    ) -> Result<i64, IssuanceError> {
+        if !(60..=900).contains(&ttl_seconds) {
+            return Err(IssuanceError::InvalidLifetime);
+        }
+        let id: Option<i64> =
+            sqlx::query_scalar("SELECT identity.approve_platform_admin_issuance($1::uuid,$2,$3)")
+                .bind(principal.to_string())
+                .bind(ttl_seconds as i32)
+                .bind(operation == IssuanceOperation::Rotate)
+                .fetch_one(self.catalog.pool())
+                .await
+                .map_err(unavailable)?;
+        id.ok_or(IssuanceError::Denied)
     }
 
     async fn manage_grant(&self, principal: PrincipalId, add: bool) -> Result<bool, IssuanceError> {
