@@ -258,10 +258,14 @@ async fn credentials_and_sessions_fail_closed() {
     .await
     .unwrap();
     assert_eq!(invalid, "invalid_lifetime");
-    let retired = sqlx::query("SELECT identity.issue_platform_admin_session(NULL::uuid,NULL::uuid,NULL::bytea,60,false)")
-        .execute(&issuer_pool)
-        .await;
-    assert!(matches!(retired, Err(sqlx::Error::Database(ref e)) if e.code().as_deref()==Some("42883")));
+    let retired = sqlx::query(
+        "SELECT identity.issue_platform_admin_session(NULL::uuid,NULL::uuid,NULL::bytea,60,false)",
+    )
+    .execute(&issuer_pool)
+    .await;
+    assert!(
+        matches!(retired, Err(sqlx::Error::Database(ref e)) if e.code().as_deref()==Some("42883"))
+    );
     issuer_pool.close().await;
     assert!(matches!(
         issuer.issue(principal, 0, 60).await,
@@ -379,7 +383,10 @@ async fn credentials_and_sessions_fail_closed() {
         issuer.issue(principal, selected, 60).await,
         Err(IssuanceError::Denied)
     ));
-    let pending = grantor.list_pending_approvals(principal, 0, 100).await.unwrap();
+    let pending = grantor
+        .list_pending_approvals(principal, 0, 100)
+        .await
+        .unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].id, approval);
     assert!(grantor.cancel_approval(principal, approval).await.unwrap());
@@ -449,7 +456,10 @@ async fn credentials_and_sessions_fail_closed() {
     .await
     .unwrap();
     assert!(unconsumed);
-    let rotated = issuer.rotate(principal, rotation_approval, 600).await.unwrap();
+    let rotated = issuer
+        .rotate(principal, rotation_approval, 600)
+        .await
+        .unwrap();
     assert_ne!(proof.token(), rotated.token());
     assert_eq!(
         admin
@@ -541,7 +551,9 @@ async fn credentials_and_sessions_fail_closed() {
             link,
         ] {
             assert_eq!(
-                issuer.issue_to_file(principal, file_approval, 600, &path).await,
+                issuer
+                    .issue_to_file(principal, file_approval, 600, &path)
+                    .await,
                 Err(DeliveryError::Destination)
             );
         }
@@ -648,7 +660,10 @@ async fn credentials_and_sessions_fail_closed() {
         for output in [
             operator(&issuer_url, &["remove-grant", &principal_arg]),
             operator(&issuer_url, &["grant", &principal_arg]),
-            operator(&grantor_url, &["issue", &principal_arg, "1", "600", path_arg]),
+            operator(
+                &grantor_url,
+                &["issue", &principal_arg, "1", "600", path_arg],
+            ),
         ] {
             assert!(!output.status.success());
             assert!(output.stdout.is_empty());
@@ -657,13 +672,19 @@ async fn credentials_and_sessions_fail_closed() {
         let output = operator(&grantor_url, &["remove-grant", &principal_arg]);
         assert!(output.status.success());
         assert_eq!(output.stdout, b"changed\n");
-        let denied = operator(&issuer_url, &["issue", &principal_arg, "1", "600", path_arg]);
+        let denied = operator(
+            &issuer_url,
+            &["issue", &principal_arg, "1", "600", path_arg],
+        );
         assert!(!denied.status.success());
         assert!(!path.exists());
         let output = operator(&grantor_url, &["grant", &principal_arg]);
         assert!(output.status.success());
         assert_eq!(output.stdout, b"changed\n");
-        let denied = operator(&issuer_url, &["issue", &principal_arg, "1", "600", path_arg]);
+        let denied = operator(
+            &issuer_url,
+            &["issue", &principal_arg, "1", "600", path_arg],
+        );
         assert!(!denied.status.success());
         assert!(!path.exists());
         let denied = operator(&issuer_url, &["approve-issue", &principal_arg, "600"]);
@@ -689,7 +710,10 @@ async fn credentials_and_sessions_fail_closed() {
         );
         assert!(repeated.status.success());
         assert_eq!(repeated.stdout, b"unchanged\n");
-        let denied = operator(&issuer_url, &["issue", &principal_arg, "1", "600", path_arg]);
+        let denied = operator(
+            &issuer_url,
+            &["issue", &principal_arg, "1", "600", path_arg],
+        );
         assert!(!denied.status.success());
         assert!(!path.exists());
         let approved = operator(&grantor_url, &["approve-issue", &principal_arg, "600"]);
@@ -712,7 +736,10 @@ async fn credentials_and_sessions_fail_closed() {
         let legacy = operator(&issuer_url, &["issue", &principal_arg, "600", path_arg]);
         assert!(!legacy.status.success());
         assert!(!path.exists());
-        let output = operator(&issuer_url, &["issue", &principal_arg, approved_id, "600", path_arg]);
+        let output = operator(
+            &issuer_url,
+            &["issue", &principal_arg, approved_id, "600", path_arg],
+        );
         assert!(output.status.success());
         let session = String::from_utf8(output.stdout).unwrap();
         let session = session.trim();
@@ -732,7 +759,13 @@ async fn credentials_and_sessions_fail_closed() {
         let next_path = root.join("rotated");
         let output = operator(
             &issuer_url,
-            &["rotate", &principal_arg, rotation_id, "600", next_path.to_str().unwrap()],
+            &[
+                "rotate",
+                &principal_arg,
+                rotation_id,
+                "600",
+                next_path.to_str().unwrap(),
+            ],
         );
         assert!(output.status.success());
         let next_id = String::from_utf8(output.stdout).unwrap();
