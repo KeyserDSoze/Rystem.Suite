@@ -125,15 +125,15 @@ async fn credentials_and_sessions_fail_closed() {
             .is_err());
     }
     assert!(matches!(
-        issuer.issue(principal, 0).await,
+        issuer.issue(principal, 1, 0).await,
         Err(IssuanceError::InvalidLifetime)
     ));
     assert!(matches!(
-        issuer.issue(principal, 901).await,
+        issuer.issue(principal, 1, 901).await,
         Err(IssuanceError::InvalidLifetime)
     ));
     assert!(matches!(
-        issuer.issue(actor, 60).await,
+        issuer.issue(actor, 1, 60).await,
         Err(IssuanceError::Denied)
     ));
     let grantor = PrivilegedGrantAuthority::connect(
@@ -170,7 +170,7 @@ async fn credentials_and_sessions_fail_closed() {
         "SELECT * FROM identity.password_credentials",
         "DELETE FROM identity.platform_lifecycle_admins",
         "UPDATE identity.platform_admin_sessions SET revoked_at=NULL",
-        "SELECT identity.issue_platform_admin_session(NULL::uuid,NULL::uuid,NULL::bytea,60,false)",
+        "SELECT identity.issue_platform_admin_session(NULL::uuid,NULL::uuid,NULL::bytea,60,false,1)",
         "SELECT identity.revoke_platform_admin_session(NULL::uuid,NULL::uuid)",
         "SELECT identity.change_privileged_organization_lifecycle(NULL::bytea,NULL::uuid,'active')",
         "CREATE TABLE identity.grantor_probe(id int)",
@@ -247,20 +247,24 @@ async fn credentials_and_sessions_fail_closed() {
                 .await
                 .is_err()
         );
-        assert!(sqlx::query("SELECT identity.issue_platform_admin_session(NULL::uuid,NULL::uuid,NULL::bytea,60,false)")
+        assert!(sqlx::query("SELECT identity.issue_platform_admin_session(NULL::uuid,NULL::uuid,NULL::bytea,60,false,1)")
             .execute(pool).await.is_err());
     }
     let invalid: String = sqlx::query_scalar(
-        "SELECT identity.issue_platform_admin_session($1::uuid,gen_random_uuid(),decode(repeat('00',32),'hex'),901,false)",
+        "SELECT identity.issue_platform_admin_session($1::uuid,gen_random_uuid(),decode(repeat('00',32),'hex'),901,false,1)",
     )
     .bind(principal.to_string())
     .fetch_one(&issuer_pool)
     .await
     .unwrap();
     assert_eq!(invalid, "invalid_lifetime");
+    let retired = sqlx::query("SELECT identity.issue_platform_admin_session(NULL::uuid,NULL::uuid,NULL::bytea,60,false)")
+        .execute(&issuer_pool)
+        .await;
+    assert!(matches!(retired, Err(sqlx::Error::Database(ref e)) if e.code().as_deref()==Some("42883")));
     issuer_pool.close().await;
     assert!(matches!(
-        issuer.issue(principal, 60).await,
+        issuer.issue(principal, 0, 60).await,
         Err(IssuanceError::Denied)
     ));
     assert!(matches!(
@@ -274,7 +278,7 @@ async fn credentials_and_sessions_fail_closed() {
     sqlx::query("UPDATE identity.platform_admin_issuance_approvals SET approved_at=statement_timestamp()-interval '10 minutes',expires_at=statement_timestamp()-interval '5 minutes' WHERE id=$1")
         .bind(expired).execute(&owner).await.unwrap();
     assert!(matches!(
-        issuer.issue(principal, 61).await,
+        issuer.issue(principal, expired, 61).await,
         Err(IssuanceError::Denied)
     ));
     assert!(!grantor.cancel_approval(principal, expired).await.unwrap());
@@ -339,22 +343,38 @@ async fn credentials_and_sessions_fail_closed() {
     }
     assert!(grantor.cancel_approval(principal, other).await.unwrap());
     assert!(matches!(
-        issuer.issue(principal, 62).await,
+        issuer.issue(principal, cancelled, 62).await,
         Err(IssuanceError::Denied)
     ));
     assert!(matches!(
-        issuer.rotate(principal, 60).await,
+        issuer.rotate(principal, approval, 60).await,
         Err(IssuanceError::Denied)
     ));
-    let proof = issuer.issue(principal, 60).await.unwrap();
+    let selected = grantor
+        .approve(principal, 60, IssuanceOperation::Issue)
+        .await
+        .unwrap();
     assert!(matches!(
-        issuer.issue(principal, 60).await,
+        issuer.issue(actor, selected, 60).await,
         Err(IssuanceError::Denied)
     ));
+    assert!(matches!(
+        issuer.issue(principal, selected, 62).await,
+        Err(IssuanceError::Denied)
+    ));
+    let proof = issuer.issue(principal, selected, 60).await.unwrap();
+    assert!(matches!(
+        issuer.issue(principal, selected, 60).await,
+        Err(IssuanceError::Denied)
+    ));
+    let pending = grantor.list_pending_approvals(principal, 0, 100).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, approval);
+    assert!(grantor.cancel_approval(principal, approval).await.unwrap());
     let consumed: String = sqlx::query_scalar(
         "SELECT consumed_session_id::text FROM identity.platform_admin_issuance_approvals WHERE id=$1",
     )
-    .bind(approval)
+    .bind(selected)
     .fetch_one(&owner)
     .await
     .unwrap();
@@ -364,7 +384,7 @@ async fn credentials_and_sessions_fail_closed() {
         .await
         .unwrap()
         .is_empty());
-    assert!(!grantor.cancel_approval(principal, approval).await.unwrap());
+    assert!(!grantor.cancel_approval(principal, selected).await.unwrap());
     let cancelled_rotation = grantor
         .approve(principal, 600, IssuanceOperation::Rotate)
         .await
@@ -374,7 +394,7 @@ async fn credentials_and_sessions_fail_closed() {
         .await
         .unwrap());
     assert!(matches!(
-        issuer.rotate(principal, 600).await,
+        issuer.rotate(principal, cancelled_rotation, 600).await,
         Err(IssuanceError::Denied)
     ));
     let rotation_approval = grantor
@@ -392,7 +412,7 @@ async fn credentials_and_sessions_fail_closed() {
     sqlx::query("CREATE TRIGGER fixture_reject_new_proof BEFORE INSERT ON identity.platform_admin_sessions FOR EACH ROW EXECUTE FUNCTION identity.fixture_reject_new_proof()")
         .execute(&owner).await.unwrap();
     assert!(matches!(
-        issuer.rotate(principal, 600).await,
+        issuer.rotate(principal, rotation_approval, 600).await,
         Err(IssuanceError::Unavailable)
     ));
     sqlx::query("DROP TRIGGER fixture_reject_new_proof ON identity.platform_admin_sessions")
@@ -417,7 +437,7 @@ async fn credentials_and_sessions_fail_closed() {
     .await
     .unwrap();
     assert!(unconsumed);
-    let rotated = issuer.rotate(principal, 600).await.unwrap();
+    let rotated = issuer.rotate(principal, rotation_approval, 600).await.unwrap();
     assert_ne!(proof.token(), rotated.token());
     assert_eq!(
         admin
@@ -498,6 +518,10 @@ async fn credentials_and_sessions_fail_closed() {
         fs::write(&occupied, "sentinel").unwrap();
         let link = root.join("link");
         symlink(&occupied, &link).unwrap();
+        let file_approval = grantor
+            .approve(principal, 600, IssuanceOperation::Issue)
+            .await
+            .unwrap();
         for path in [
             public.join("proof"),
             linked.join("proof"),
@@ -505,7 +529,7 @@ async fn credentials_and_sessions_fail_closed() {
             link,
         ] {
             assert_eq!(
-                issuer.issue_to_file(principal, 600, &path).await,
+                issuer.issue_to_file(principal, file_approval, 600, &path).await,
                 Err(DeliveryError::Destination)
             );
         }
@@ -519,13 +543,9 @@ async fn credentials_and_sessions_fail_closed() {
         .unwrap();
         assert_eq!(count, 5);
         assert!(fs::read_to_string(&occupied).unwrap() == "sentinel");
-        grantor
-            .approve(principal, 600, IssuanceOperation::Issue)
-            .await
-            .unwrap();
         let first_path = root.join("first");
         let first_id = issuer
-            .issue_to_file(principal, 600, &first_path)
+            .issue_to_file(principal, file_approval, 600, &first_path)
             .await
             .unwrap();
         assert_eq!(
@@ -540,13 +560,13 @@ async fn credentials_and_sessions_fail_closed() {
                 .await,
             Err(LifecycleAdminError::InvalidTransition)
         );
-        grantor
+        let file_rotation = grantor
             .approve(principal, 600, IssuanceOperation::Rotate)
             .await
             .unwrap();
         let next_path = root.join("next");
         let next_id = issuer
-            .rotate_to_file(principal, 600, &next_path)
+            .rotate_to_file(principal, file_rotation, 600, &next_path)
             .await
             .unwrap();
         assert_ne!(first_id, next_id);
@@ -590,15 +610,15 @@ async fn credentials_and_sessions_fail_closed() {
             "R_SUITE_TEST_MIGRATION_URL",
         ] {
             let url = std::env::var(var).unwrap();
-            let output = operator(&url, &["issue", &principal_arg, "600", path_arg]);
+            let output = operator(&url, &["issue", &principal_arg, "1", "600", path_arg]);
             assert!(!output.status.success());
             assert!(output.stdout.is_empty());
             assert!(!path.exists());
         }
         for args in [
             vec!["grant", "not-a-uuid"],
-            vec!["issue", &principal_arg, "901", path_arg],
-            vec!["issue", &principal_arg, "600", "relative"],
+            vec!["issue", &principal_arg, "1", "901", path_arg],
+            vec!["issue", &principal_arg, "1", "600", "relative"],
             vec!["grant", &principal_arg, "unexpected"],
         ] {
             let output = operator(&issuer_url, &args);
@@ -616,7 +636,7 @@ async fn credentials_and_sessions_fail_closed() {
         for output in [
             operator(&issuer_url, &["remove-grant", &principal_arg]),
             operator(&issuer_url, &["grant", &principal_arg]),
-            operator(&grantor_url, &["issue", &principal_arg, "600", path_arg]),
+            operator(&grantor_url, &["issue", &principal_arg, "1", "600", path_arg]),
         ] {
             assert!(!output.status.success());
             assert!(output.stdout.is_empty());
@@ -625,13 +645,13 @@ async fn credentials_and_sessions_fail_closed() {
         let output = operator(&grantor_url, &["remove-grant", &principal_arg]);
         assert!(output.status.success());
         assert_eq!(output.stdout, b"changed\n");
-        let denied = operator(&issuer_url, &["issue", &principal_arg, "600", path_arg]);
+        let denied = operator(&issuer_url, &["issue", &principal_arg, "1", "600", path_arg]);
         assert!(!denied.status.success());
         assert!(!path.exists());
         let output = operator(&grantor_url, &["grant", &principal_arg]);
         assert!(output.status.success());
         assert_eq!(output.stdout, b"changed\n");
-        let denied = operator(&issuer_url, &["issue", &principal_arg, "600", path_arg]);
+        let denied = operator(&issuer_url, &["issue", &principal_arg, "1", "600", path_arg]);
         assert!(!denied.status.success());
         assert!(!path.exists());
         let denied = operator(&issuer_url, &["approve-issue", &principal_arg, "600"]);
@@ -657,19 +677,14 @@ async fn credentials_and_sessions_fail_closed() {
         );
         assert!(repeated.status.success());
         assert_eq!(repeated.stdout, b"unchanged\n");
-        let denied = operator(&issuer_url, &["issue", &principal_arg, "600", path_arg]);
+        let denied = operator(&issuer_url, &["issue", &principal_arg, "1", "600", path_arg]);
         assert!(!denied.status.success());
         assert!(!path.exists());
         let approved = operator(&grantor_url, &["approve-issue", &principal_arg, "600"]);
         assert!(approved.status.success());
-        assert!(
-            String::from_utf8(approved.stdout)
-                .unwrap()
-                .trim()
-                .parse::<i64>()
-                .unwrap()
-                > 0
-        );
+        let approved_id = String::from_utf8(approved.stdout).unwrap();
+        let approved_id = approved_id.trim();
+        assert!(approved_id.parse::<i64>().unwrap() > 0);
         let listed = operator(&grantor_url, &["list-approvals", &principal_arg, "0", "10"]);
         assert!(listed.status.success());
         let listing = String::from_utf8(listed.stdout).unwrap();
@@ -682,7 +697,10 @@ async fn credentials_and_sessions_fail_closed() {
         let denied = operator(&issuer_url, &["list-approvals", &principal_arg, "0", "10"]);
         assert!(!denied.status.success());
         assert!(denied.stdout.is_empty());
-        let output = operator(&issuer_url, &["issue", &principal_arg, "600", path_arg]);
+        let legacy = operator(&issuer_url, &["issue", &principal_arg, "600", path_arg]);
+        assert!(!legacy.status.success());
+        assert!(!path.exists());
+        let output = operator(&issuer_url, &["issue", &principal_arg, approved_id, "600", path_arg]);
         assert!(output.status.success());
         let session = String::from_utf8(output.stdout).unwrap();
         let session = session.trim();
@@ -697,10 +715,12 @@ async fn credentials_and_sessions_fail_closed() {
         );
         let approved = operator(&grantor_url, &["approve-rotate", &principal_arg, "600"]);
         assert!(approved.status.success());
+        let rotation_id = String::from_utf8(approved.stdout).unwrap();
+        let rotation_id = rotation_id.trim();
         let next_path = root.join("rotated");
         let output = operator(
             &issuer_url,
-            &["rotate", &principal_arg, "600", next_path.to_str().unwrap()],
+            &["rotate", &principal_arg, rotation_id, "600", next_path.to_str().unwrap()],
         );
         assert!(output.status.success());
         let next_id = String::from_utf8(output.stdout).unwrap();
@@ -860,7 +880,7 @@ async fn credentials_and_sessions_fail_closed() {
         .unwrap()
         .is_empty());
     assert!(matches!(
-        issuer.issue(principal, 63).await,
+        issuer.issue(principal, former_grant_approval, 63).await,
         Err(IssuanceError::Denied)
     ));
     let wrong_audit: i64 = sqlx::query_scalar(
@@ -896,7 +916,7 @@ async fn credentials_and_sessions_fail_closed() {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             tokio::join!(
                 grantor.cancel_approval(principal, racing),
-                issuer.issue(principal, 64)
+                issuer.issue(principal, racing, 64)
             )
         })
         .await
