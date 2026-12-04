@@ -107,7 +107,7 @@ async fn credentials_and_sessions_fail_closed() {
         .execute(&owner)
         .await
         .unwrap();
-    use r_i_infrastructure::privileged_issuance::{IssuanceError, PrivilegedIssuer};
+    use r_i_infrastructure::privileged_issuance::{IssuanceError, PrivilegedGrantAuthority, PrivilegedIssuer};
     let issuer =
         PrivilegedIssuer::connect(&std::env::var("R_SUITE_TEST_ISSUER_CATALOG_URL").unwrap())
             .await
@@ -134,6 +134,36 @@ async fn credentials_and_sessions_fail_closed() {
         issuer.issue(actor, 60).await,
         Err(IssuanceError::Denied)
     ));
+    let grantor =
+        PrivilegedGrantAuthority::connect(&std::env::var("R_SUITE_TEST_GRANTOR_CATALOG_URL").unwrap())
+            .await
+            .unwrap();
+    assert!(PrivilegedIssuer::connect(&std::env::var("R_SUITE_TEST_GRANTOR_CATALOG_URL").unwrap()).await.is_err());
+    for var in [
+        "R_SUITE_TEST_ISSUER_CATALOG_URL",
+        "R_SUITE_TEST_CATALOG_URL",
+        "R_SUITE_TEST_ADMIN_CATALOG_URL",
+        "R_SUITE_TEST_WORKER_CATALOG_URL",
+        "R_SUITE_TEST_MIGRATION_URL",
+    ] {
+        assert!(PrivilegedGrantAuthority::connect(&std::env::var(var).unwrap()).await.is_err());
+    }
+    let grantor_pool = sqlx::PgPool::connect(&std::env::var("R_SUITE_TEST_GRANTOR_CATALOG_URL").unwrap()).await.unwrap();
+    for statement in [
+        "SELECT * FROM identity.platform_admin_sessions",
+        "SELECT * FROM identity.platform_lifecycle_admins",
+        "SELECT * FROM identity.platform_admin_issuance_events",
+        "SELECT * FROM identity.password_credentials",
+        "DELETE FROM identity.platform_lifecycle_admins",
+        "UPDATE identity.platform_admin_sessions SET revoked_at=NULL",
+        "SELECT identity.issue_platform_admin_session(NULL::uuid,NULL::uuid,NULL::bytea,60,false)",
+        "SELECT identity.revoke_platform_admin_session(NULL::uuid,NULL::uuid)",
+        "SELECT identity.change_privileged_organization_lifecycle(NULL::bytea,NULL::uuid,'active')",
+        "CREATE TABLE identity.grantor_probe(id int)",
+    ] {
+        assert!(sqlx::query(statement).execute(&grantor_pool).await.is_err());
+    }
+    grantor_pool.close().await;
     let issuer_pool =
         sqlx::PgPool::connect(&std::env::var("R_SUITE_TEST_ISSUER_CATALOG_URL").unwrap())
             .await
@@ -153,6 +183,8 @@ async fn credentials_and_sessions_fail_closed() {
     ] {
         assert!(sqlx::query(statement).execute(&issuer_pool).await.is_err());
     }
+    assert!(sqlx::query("SELECT identity.manage_platform_admin_grant(NULL::uuid,true)")
+        .execute(&issuer_pool).await.is_err());
     for pool in [catalog.pool(), admin_catalog.pool()] {
         assert!(
             sqlx::query("SELECT identity.manage_platform_admin_grant(NULL::uuid,true)")
@@ -349,6 +381,7 @@ async fn credentials_and_sessions_fail_closed() {
         fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
         let principal_arg = principal.to_string();
         let issuer_url = std::env::var("R_SUITE_TEST_ISSUER_CATALOG_URL").unwrap();
+        let grantor_url = std::env::var("R_SUITE_TEST_GRANTOR_CATALOG_URL").unwrap();
         let path = root.join("proof");
         let path_arg = path.to_str().unwrap();
         let before: i64 = sqlx::query_scalar(
@@ -388,13 +421,22 @@ async fn credentials_and_sessions_fail_closed() {
         .await
         .unwrap();
         assert_eq!(before, after);
-        let output = operator(&issuer_url, &["remove-grant", &principal_arg]);
+        for output in [
+            operator(&issuer_url, &["remove-grant", &principal_arg]),
+            operator(&issuer_url, &["grant", &principal_arg]),
+            operator(&grantor_url, &["issue", &principal_arg, "600", path_arg]),
+        ] {
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+        }
+        assert!(!path.exists());
+        let output = operator(&grantor_url, &["remove-grant", &principal_arg]);
         assert!(output.status.success());
         assert_eq!(output.stdout, b"changed\n");
         let denied = operator(&issuer_url, &["issue", &principal_arg, "600", path_arg]);
         assert!(!denied.status.success());
         assert!(!path.exists());
-        let output = operator(&issuer_url, &["grant", &principal_arg]);
+        let output = operator(&grantor_url, &["grant", &principal_arg]);
         assert!(output.status.success());
         assert_eq!(output.stdout, b"changed\n");
         let output = operator(&issuer_url, &["issue", &principal_arg, "600", path_arg]);
@@ -433,6 +475,9 @@ async fn credentials_and_sessions_fail_closed() {
                 .await,
             Err(LifecycleAdminError::InvalidTransition)
         );
+        let wrong_role = operator(&grantor_url, &["revoke", &principal_arg, next_id]);
+        assert!(!wrong_role.status.success());
+        assert!(wrong_role.stdout.is_empty());
         let output = operator(&issuer_url, &["revoke", &principal_arg, next_id]);
         assert!(output.status.success());
         assert_eq!(output.stdout, b"changed\n");
@@ -550,16 +595,36 @@ async fn credentials_and_sessions_fail_closed() {
         assert_eq!(actor_id, &principal.to_string());
         assert_eq!(session_id, &admin_session);
     }
-    assert!(issuer.remove_grant(principal).await.unwrap());
-    assert!(!issuer.remove_grant(principal).await.unwrap());
+    assert!(grantor.remove_grant(principal).await.unwrap());
+    assert!(!grantor.remove_grant(principal).await.unwrap());
     assert_eq!(
         admin
             .change_lifecycle(&admin_token, organization, LifecycleCommand::Archive)
             .await,
         Err(LifecycleAdminError::Denied)
     );
-    assert!(issuer.grant(principal).await.unwrap());
-    assert!(!issuer.grant(principal).await.unwrap());
+    assert!(grantor.grant(principal).await.unwrap());
+    assert!(!grantor.grant(principal).await.unwrap());
+    let wrong_audit: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM identity.platform_admin_issuance_events
+         WHERE principal_id=$1::uuid
+           AND ((event IN ('grant_added','grant_removed') AND operator_role='rsuite_catalog_issuer')
+             OR (event IN ('session_issued','session_revoked') AND operator_role='rsuite_catalog_grantor'))",
+    )
+    .bind(principal.to_string())
+    .fetch_one(&owner)
+    .await
+    .unwrap();
+    assert_eq!(wrong_audit, 0);
+    let grantor_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM identity.platform_admin_issuance_events
+         WHERE principal_id=$1::uuid AND operator_role='rsuite_catalog_grantor'",
+    )
+    .bind(principal.to_string())
+    .fetch_one(&owner)
+    .await
+    .unwrap();
+    assert_eq!(grantor_events, if cfg!(unix) { 4 } else { 2 });
     // Regranting the same principal must not resurrect the former grant's token.
     assert_eq!(
         admin
