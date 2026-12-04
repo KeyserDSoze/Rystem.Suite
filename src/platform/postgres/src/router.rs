@@ -200,9 +200,8 @@ impl PoolRouter {
             let id = entry.id;
             let pool = entry.pool.clone();
             closing.spawn(async move {
-                tokio::time::timeout(timeout, pool.close())
-                    .await
-                    .map(|_| id)
+                let result = tokio::time::timeout(timeout, pool.close()).await;
+                result.map(|_| id)
             });
         }
         while let Some(result) = closing.join_next().await {
