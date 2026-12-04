@@ -383,19 +383,24 @@ async fn application_roles_isolate_schemas_and_organizations() {
         (Application::Drive.role(a), rd),
         (Application::Connect.role(a), rc),
     ];
+    let mut held = Vec::new();
     for (role, secret) in &roles {
         let options = admin
             .clone()
             .database(names.database())
             .username(role)
             .password(secret);
-        PgConnection::connect_with(&options)
-            .await
-            .unwrap()
-            .close()
-            .await
-            .unwrap();
+        held.push(PgConnection::connect_with(&options).await.unwrap());
     }
+    let mut other = PgConnection::connect_with(
+        &admin
+            .clone()
+            .database(DatabaseNames::new(b).database())
+            .username(&Application::Identity.role(b))
+            .password(other_secret),
+    )
+    .await
+    .unwrap();
     // Exercise removal of an accidental PUBLIC grant, not just direct grants.
     sqlx::query(&format!(
         "GRANT CONNECT ON DATABASE {} TO PUBLIC",
@@ -416,6 +421,25 @@ async fn application_roles_isolate_schemas_and_organizations() {
     .await
     .unwrap();
     assert!(!public_connect);
+    for session in &mut held {
+        assert!(sqlx::query("SELECT 1").execute(session).await.is_err());
+    }
+    sqlx::query("SELECT 1").execute(&mut other).await.unwrap();
+    sqlx::query("SELECT 1").execute(&mut conn).await.unwrap();
+    for (role, _) in &roles {
+        let elevated: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_auth_members m
+             JOIN pg_roles r ON r.oid=m.roleid
+             JOIN pg_roles u ON u.oid=m.member
+             WHERE r.rolname=$1 AND u.rolname='rsuite_provisioner'
+               AND (m.set_option OR m.inherit_option))",
+        )
+        .bind(role)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert!(!elevated);
+    }
     for (role, secret) in &roles {
         let options = admin
             .clone()
