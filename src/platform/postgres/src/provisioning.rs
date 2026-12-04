@@ -157,6 +157,108 @@ impl Provisioner {
         }
     }
 
+    /// Trusted control-plane command: revoke new database connections for a
+    /// suspended, provisioned organization. Existing sessions are not killed.
+    pub async fn revoke_suspended_access(
+        &self,
+        id: OrganizationId,
+    ) -> Result<(), ProvisioningError> {
+        let mut catalog_tx = self
+            .catalog
+            .begin()
+            .await
+            .map_err(|_| ProvisioningError::CatalogUnavailable)?;
+        let eligible: Option<bool> = sqlx::query_scalar(
+            "SELECT lifecycle_state='suspended' AND provisioning_state='ready'
+             FROM identity.organizations WHERE id=$1::uuid FOR UPDATE",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&mut *catalog_tx)
+        .await
+        .map_err(|_| ProvisioningError::CatalogUnavailable)?;
+        if eligible != Some(true) {
+            return Err(ProvisioningError::NotRoutable);
+        }
+
+        let names = DatabaseNames::new(id);
+        let mut conn = open(&self.cluster.clone().database(names.database())).await?;
+        let mut tx = conn
+            .begin()
+            .await
+            .map_err(|_| ProvisioningError::Infrastructure)?;
+        let trusted: bool = sqlx::query_scalar(
+            "SELECT current_user='rsuite_provisioner' AND session_user=current_user
+             AND current_database()=$1
+             AND EXISTS (SELECT 1 FROM pg_database WHERE datname=current_database()
+                         AND pg_get_userbyid(datdba)=current_user)
+             AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname=current_user
+                         AND rolcreaterole AND rolcreatedb AND NOT (rolsuper OR rolreplication OR rolbypassrls))
+             AND EXISTS (SELECT 1 FROM r_suite.organization_identity
+                         WHERE singleton AND organization_id=$2::uuid)",
+        )
+        .bind(names.database())
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| ProvisioningError::IdentityMismatch)?;
+        if !trusted {
+            return Err(ProvisioningError::IdentityMismatch);
+        }
+
+        // Database and role identifiers come only from the immutable UUID and
+        // fixed application enum. No credential material enters this command.
+        let database = names.database();
+        sqlx::query(&format!("REVOKE CONNECT ON DATABASE {database} FROM PUBLIC"))
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ProvisioningError::Infrastructure)?;
+        let mut roles = vec![names.runtime_role().to_owned()];
+        for app in [
+            crate::application_access::Application::Identity,
+            crate::application_access::Application::Mail,
+            crate::application_access::Application::Drive,
+            crate::application_access::Application::Connect,
+        ] {
+            roles.push(app.role(id));
+        }
+        for role in roles {
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=$1)")
+                    .bind(&role)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|_| ProvisioningError::Infrastructure)?;
+            if !exists {
+                continue;
+            }
+            sqlx::query(&format!("REVOKE CONNECT ON DATABASE {database} FROM {role}"))
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| ProvisioningError::Infrastructure)?;
+            let still_allowed: bool = sqlx::query_scalar(
+                "SELECT has_database_privilege($1,current_database(),'CONNECT')",
+            )
+            .bind(&role)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| ProvisioningError::Infrastructure)?;
+            if still_allowed {
+                return Err(ProvisioningError::IdentityMismatch);
+            }
+        }
+        tx.commit()
+            .await
+            .map_err(|_| ProvisioningError::Infrastructure)?;
+        conn.close()
+            .await
+            .map_err(|_| ProvisioningError::Infrastructure)?;
+        catalog_tx
+            .commit()
+            .await
+            .map_err(|_| ProvisioningError::CatalogUnavailable)?;
+        Ok(())
+    }
+
     /// Serialize attempts for one immutable ID using a catalog row lock.
     /// The caller supplies the same externally managed secret on retry.
     pub async fn provision(
