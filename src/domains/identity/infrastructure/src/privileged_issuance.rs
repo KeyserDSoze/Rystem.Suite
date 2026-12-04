@@ -179,7 +179,8 @@ impl PrivilegedIssuer {
         approval_id: i64,
         ttl_seconds: u32,
     ) -> Result<PrivilegedProof, IssuanceError> {
-        self.issue_inner(principal, approval_id, ttl_seconds, false).await
+        self.issue_inner(principal, approval_id, ttl_seconds, false)
+            .await
     }
 
     /// Revoke all unrevoked sessions for the current grant and issue a new
@@ -190,7 +191,8 @@ impl PrivilegedIssuer {
         approval_id: i64,
         ttl_seconds: u32,
     ) -> Result<PrivilegedProof, IssuanceError> {
-        self.issue_inner(principal, approval_id, ttl_seconds, true).await
+        self.issue_inner(principal, approval_id, ttl_seconds, true)
+            .await
     }
 
     async fn issue_inner(
