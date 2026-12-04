@@ -23,6 +23,12 @@ fn names_are_derived_only_from_immutable_id() {
 #[tokio::test]
 #[ignore = "isolated PostgreSQL fixture"]
 async fn two_organizations_retry_and_isolate() {
+    // Fixture-only lifecycle transitions; runtime access is tested separately.
+    let lifecycle_owner = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("R_SUITE_TEST_MIGRATION_URL").unwrap())
+        .await
+        .unwrap();
     let catalog = r_suite_postgres::CatalogPool::connect(
         &std::env::var("R_SUITE_TEST_CATALOG_URL").unwrap(),
         r_suite_postgres::PoolConfig::new(2).unwrap(),
@@ -84,7 +90,7 @@ async fn two_organizations_retry_and_isolate() {
     for org in [a, b] {
         sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
             .bind(org.to_string())
-            .execute(catalog.pool())
+            .execute(&lifecycle_owner)
             .await
             .unwrap();
     }
@@ -185,7 +191,7 @@ async fn two_organizations_retry_and_isolate() {
         .await;
     sqlx::query("UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id=$1::uuid")
         .bind(a.to_string())
-        .execute(catalog.pool())
+        .execute(&lifecycle_owner)
         .await
         .unwrap();
     assert!(TenantDatabase::resolve(catalog.pool(), a).await.is_err());
