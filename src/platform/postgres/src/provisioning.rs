@@ -158,7 +158,7 @@ impl Provisioner {
     }
 
     /// Trusted control-plane command: revoke new database connections for a
-    /// suspended, provisioned organization. Existing sessions are not killed.
+    /// suspended, provisioned organization and drain its established sessions.
     pub async fn revoke_suspended_access(
         &self,
         id: OrganizationId,
@@ -223,6 +223,7 @@ impl Provisioner {
         ] {
             roles.push(app.role(id));
         }
+        let mut existing_roles = Vec::new();
         for role in roles {
             let exists: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=$1)")
@@ -249,10 +250,17 @@ impl Provisioner {
             if still_allowed {
                 return Err(ProvisioningError::IdentityMismatch);
             }
+            existing_roles.push(role);
         }
         tx.commit()
             .await
             .map_err(|_| ProvisioningError::Infrastructure)?;
+
+        // CONNECT denial is durable before signalling any existing session.
+        // On an incomplete drain, retries retain that access barrier.
+        for role in existing_roles {
+            drain_tenant_role(&mut conn, database, &role).await?;
+        }
         conn.close()
             .await
             .map_err(|_| ProvisioningError::Infrastructure)?;
@@ -495,6 +503,94 @@ impl Provisioner {
         pool.close().await;
         Ok(())
     }
+}
+
+/// PostgreSQL 17 automatically gives a role creator ADMIN membership without
+/// SET or INHERIT. A rollback-only grant permits narrowly scoped signalling
+/// as the target login without a cluster-wide pg_signal_backend grant.
+async fn drain_tenant_role(
+    conn: &mut PgConnection,
+    database: &str,
+    role: &str,
+) -> Result<(), ProvisioningError> {
+    let mut tx = conn
+        .begin()
+        .await
+        .map_err(|_| ProvisioningError::Infrastructure)?;
+    sqlx::query("SET LOCAL statement_timeout = '5s'")
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ProvisioningError::Infrastructure)?;
+    let safe: bool = sqlx::query_scalar(
+        "SELECT rolcanlogin AND NOT (rolsuper OR rolcreatedb OR rolcreaterole
+             OR rolreplication OR rolbypassrls OR rolinherit)
+         AND NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member=pg_roles.oid)
+         AND EXISTS (SELECT 1 FROM pg_auth_members m
+                     JOIN pg_roles u ON u.oid=m.member
+                     WHERE m.roleid=pg_roles.oid AND u.rolname=current_user
+                       AND m.admin_option)
+         FROM pg_roles WHERE rolname=$1",
+    )
+    .bind(role)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|_| ProvisioningError::IdentityMismatch)?;
+    if !safe {
+        return Err(ProvisioningError::IdentityMismatch);
+    }
+    let has_sessions: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+         WHERE datname=$1 AND usename=$2 AND backend_type='client backend'
+           AND pid<>pg_backend_pid())",
+    )
+    .bind(database)
+    .bind(role)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|_| ProvisioningError::Infrastructure)?;
+    if has_sessions {
+        sqlx::query(&format!(
+            "GRANT {role} TO rsuite_provisioner WITH SET TRUE, INHERIT FALSE, ADMIN FALSE"
+        ))
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ProvisioningError::Infrastructure)?;
+        sqlx::query(&format!("SET LOCAL ROLE {role}"))
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ProvisioningError::Infrastructure)?;
+        let drained: bool = sqlx::query_scalar(
+            "SELECT COALESCE(bool_and(pg_terminate_backend(pid, 1000)), true)
+             FROM pg_stat_activity
+             WHERE datname=$1 AND usename=current_user
+               AND backend_type='client backend' AND pid<>pg_backend_pid()",
+        )
+        .bind(database)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| ProvisioningError::Infrastructure)?;
+        if !drained {
+            return Err(ProvisioningError::Infrastructure);
+        }
+    }
+    // Signalling is not transactional; the membership grant is. Never commit it.
+    tx.rollback()
+        .await
+        .map_err(|_| ProvisioningError::Infrastructure)?;
+    let remains: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+         WHERE datname=$1 AND usename=$2 AND backend_type='client backend'
+           AND pid<>pg_backend_pid())",
+    )
+    .bind(database)
+    .bind(role)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|_| ProvisioningError::Infrastructure)?;
+    if remains {
+        return Err(ProvisioningError::Infrastructure);
+    }
+    Ok(())
 }
 
 async fn open(options: &PgConnectOptions) -> Result<PgConnection, ProvisioningError> {
