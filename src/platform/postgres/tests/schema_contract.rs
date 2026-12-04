@@ -16,6 +16,12 @@ fn schema_names_are_fixed_and_versioned() {
 #[tokio::test]
 #[ignore = "isolated PostgreSQL fixture"]
 async fn one_database_per_org_schema_upgrade_and_isolation() {
+    // Fixture-only lifecycle transitions; runtime access is tested separately.
+    let lifecycle_owner = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("R_SUITE_TEST_MIGRATION_URL").unwrap())
+        .await
+        .unwrap();
     let catalog = CatalogPool::connect(
         &std::env::var("R_SUITE_TEST_CATALOG_URL").unwrap(),
         PoolConfig::new(4).unwrap(),
@@ -46,7 +52,7 @@ async fn one_database_per_org_schema_upgrade_and_isolation() {
         worker.provision(id, secret).await.unwrap();
         sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
             .bind(id.to_string())
-            .execute(catalog.pool())
+            .execute(&lifecycle_owner)
             .await
             .unwrap();
         let names = DatabaseNames::new(id);
