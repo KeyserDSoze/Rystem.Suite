@@ -718,11 +718,13 @@ async fn application_roles_isolate_schemas_and_organizations() {
     .unwrap();
     assert_eq!(current, generation + 2);
     for pool in [catalog.pool(), control.pool()] {
-        assert!(sqlx::query("UPDATE identity.organizations SET lifecycle_generation=0 WHERE id=$1::uuid")
-            .bind(a.to_string())
-            .execute(pool)
-            .await
-            .is_err());
+        assert!(sqlx::query(
+            "UPDATE identity.organizations SET lifecycle_generation=0 WHERE id=$1::uuid"
+        )
+        .bind(a.to_string())
+        .execute(pool)
+        .await
+        .is_err());
     }
     assert!(sqlx::query("INSERT INTO identity.tenant_access_intents(organization_id,action,lifecycle_generation) VALUES($1::uuid,'restored',0)")
         .bind(a.to_string())
