@@ -65,7 +65,7 @@ async fn real_repository_round_trip_conflicts_and_corrupt_state() {
             .execute(catalog.pool())
             .await;
     assert!(
-        matches!(forged, Err(sqlx::Error::Database(ref e)) if e.code().as_deref() == Some("23514"))
+        matches!(forged, Err(sqlx::Error::Database(ref e)) if e.code().as_deref() == Some("42501"))
     );
     // An isolated owner-only fixture simulates pre-migration corruption.
     // The trigger is disabled and re-enabled in the same transaction.
