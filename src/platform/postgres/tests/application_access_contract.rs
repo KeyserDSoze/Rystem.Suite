@@ -283,15 +283,33 @@ async fn application_roles_isolate_schemas_and_organizations() {
         .execute(&mut conn)
         .await
         .unwrap();
-    let role = Application::Identity.role(a);
-    for (privilege, object) in [
-        ("USAGE", "SCHEMA acl_probe"),
-        ("CREATE", "SCHEMA acl_probe"),
-        ("SELECT", "TABLE acl_probe.probe"),
-        ("SELECT (id)", "TABLE acl_probe.probe"),
+    // No application sequences or routines are in the current release allowlist.
+    // Functions default to PUBLIC EXECUTE; revoke it before testing explicit drift.
+    for ddl in [
+        "CREATE SEQUENCE identity.acl_probe_seq",
+        "CREATE SEQUENCE acl_probe.probe_seq",
+        "CREATE FUNCTION identity.acl_probe_fn() RETURNS integer LANGUAGE sql AS 'SELECT 1'",
+        "REVOKE EXECUTE ON FUNCTION identity.acl_probe_fn() FROM PUBLIC",
+        "CREATE FUNCTION acl_probe.probe_fn() RETURNS integer LANGUAGE sql AS 'SELECT 1'",
+        "REVOKE EXECUTE ON FUNCTION acl_probe.probe_fn() FROM PUBLIC",
     ] {
-        let grant = format!("GRANT {privilege} ON {object} TO {role}");
-        let revoke = format!("REVOKE {privilege} ON {object} FROM {role}");
+        sqlx::query(ddl).execute(&mut conn).await.unwrap();
+    }
+    let role = Application::Identity.role(a);
+    for (privilege, object, grantee) in [
+        ("USAGE", "SCHEMA acl_probe", role.as_str()),
+        ("CREATE", "SCHEMA acl_probe", role.as_str()),
+        ("SELECT", "TABLE acl_probe.probe", role.as_str()),
+        ("SELECT (id)", "TABLE acl_probe.probe", role.as_str()),
+        ("USAGE", "SEQUENCE identity.acl_probe_seq", role.as_str()),
+        ("SELECT", "SEQUENCE identity.acl_probe_seq", role.as_str()),
+        ("UPDATE", "SEQUENCE acl_probe.probe_seq", role.as_str()),
+        ("EXECUTE", "FUNCTION identity.acl_probe_fn()", role.as_str()),
+        ("EXECUTE", "FUNCTION identity.acl_probe_fn()", "PUBLIC"),
+        ("EXECUTE", "FUNCTION acl_probe.probe_fn()", role.as_str()),
+    ] {
+        let grant = format!("GRANT {privilege} ON {object} TO {grantee}");
+        let revoke = format!("REVOKE {privilege} ON {object} FROM {grantee}");
         sqlx::query(&grant).execute(&mut conn).await.unwrap();
         let rejected = match router.connect(a, Application::Identity, ri, 1).await {
             Err(AccessError::IdentityMismatch) => true,
@@ -314,6 +332,14 @@ async fn application_roles_isolate_schemas_and_organizations() {
             .unwrap()
             .close()
             .await;
+    }
+    for ddl in [
+        "DROP FUNCTION identity.acl_probe_fn()",
+        "DROP FUNCTION acl_probe.probe_fn()",
+        "DROP SEQUENCE identity.acl_probe_seq",
+        "DROP SEQUENCE acl_probe.probe_seq",
+    ] {
+        sqlx::query(ddl).execute(&mut conn).await.unwrap();
     }
     sqlx::query("DROP TABLE acl_probe.probe")
         .execute(&mut conn)
