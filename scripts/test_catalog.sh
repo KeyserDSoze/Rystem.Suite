@@ -97,6 +97,11 @@ for executable in r-suite-provisioning-worker r-suite-schema-upgrade; do
   test "$rc" = 1
 done
 echo "Control-plane executables reject missing worker DSN and API credentials."
+# Fixture-only maintenance; production runtime cannot write lifecycle_state.
+lifecycle_owner_sql() {
+  docker exec -e PGPASSWORD=fixture-owner-only "$cid" psql -h 127.0.0.1 \
+    -U rsuite_catalog_owner -d r_suite_shared -v ON_ERROR_STOP=1 -Atqc "$1"
+}
 catalog_sql() {
   docker exec -e PGPASSWORD=fixture-runtime-only "$cid" psql -h 127.0.0.1 \
     -U rsuite_catalog_runtime -d r_suite_shared -v ON_ERROR_STOP=1 -Atqc "$1"
@@ -179,7 +184,7 @@ cargo test --locked -p r-suite-postgres --test subscription_contract free_purcha
 # Fixture writes simulate the trusted purchase command; service contract above
 # verifies the actual request path, audit, idempotency and Free approval.
 export R_SUITE_SECRET_DIR="$secret_dir"
-catalog_sql "UPDATE identity.organizations SET lifecycle_state='active' WHERE id='$second'"
+lifecycle_owner_sql "UPDATE identity.organizations SET lifecycle_state='active' WHERE id='$second'"
 catalog_sql "INSERT INTO subscriptions.organization_subscriptions(organization_id,product,plan_key,plan_version,price_minor,currency,billing_status,state,last_result,next_attempt_at) VALUES('$second','mail','free',1,0,'EUR','approved_free','pending','requested',now())"
 start_worker
 subscription_ready=false
@@ -217,16 +222,16 @@ wait_access() {
   done
   return 1
 }
-catalog_sql "UPDATE identity.organizations SET lifecycle_state='active' WHERE id='$first'"
+lifecycle_owner_sql "UPDATE identity.organizations SET lifecycle_state='active' WHERE id='$first'"
 first_suffix="${first//-/}"
 test "$(worker_sql "SELECT has_database_privilege('rs_app_$first_suffix','rs_org_$first_suffix','CONNECT')")" = t
 # Initial activation is not a restoration; rollback must not leak a request.
 test "$(worker_sql "SELECT count(*) FROM identity.lifecycle_access_outbox WHERE organization_id='$first'")" = 0
-catalog_sql "BEGIN; UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id='$first'; ROLLBACK"
+lifecycle_owner_sql "BEGIN; UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id='$first'; ROLLBACK"
 test "$(worker_sql "SELECT count(*) FROM identity.lifecycle_access_outbox WHERE organization_id='$first'")" = 0
-catalog_sql "UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id='$first'"
+lifecycle_owner_sql "UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id='$first'"
 generation="$(worker_sql "SELECT lifecycle_generation FROM identity.organizations WHERE id='$first'")"
-catalog_sql "UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id='$first'"
+lifecycle_owner_sql "UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id='$first'"
 test "$(worker_sql "SELECT count(*) FROM identity.lifecycle_access_outbox WHERE organization_id='$first' AND action='revoked' AND lifecycle_generation=$generation")" = 1
 test "$(worker_sql "SELECT count(*) FROM identity.tenant_access_intents WHERE organization_id='$first'")" = 0
 if catalog_sql "SELECT * FROM identity.lifecycle_access_outbox"; then exit 1; fi
@@ -238,7 +243,7 @@ wait_access "$first" revoked "$generation"
 test "$(worker_sql "SELECT has_database_privilege('rs_app_$first_suffix','rs_org_$first_suffix','CONNECT')")" = f
 test "$(worker_sql "SELECT has_database_privilege('rs_app_$suffix','rs_org_$suffix','CONNECT')")" = t
 stop_worker
-catalog_sql "UPDATE identity.organizations SET lifecycle_state='active' WHERE id='$first'"
+lifecycle_owner_sql "UPDATE identity.organizations SET lifecycle_state='active' WHERE id='$first'"
 generation="$(worker_sql "SELECT lifecycle_generation FROM identity.organizations WHERE id='$first'")"
 test "$(worker_sql "SELECT count(*) FROM identity.lifecycle_access_outbox WHERE organization_id='$first' AND action='restored' AND lifecycle_generation=$generation")" = 1
 test "$(worker_sql "SELECT count(*) FROM identity.lifecycle_access_outbox WHERE organization_id='$first'")" = 2
@@ -251,8 +256,8 @@ stop_worker
 echo "Real worker access reconciliation, restart and SIGTERM verified."
 
 # Terminal archival supersedes a suspension that was never dispatched.
-catalog_sql "UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id='$first'"
-catalog_sql "UPDATE identity.organizations SET lifecycle_state='archived' WHERE id='$first'"
+lifecycle_owner_sql "UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id='$first'"
+lifecycle_owner_sql "UPDATE identity.organizations SET lifecycle_state='archived' WHERE id='$first'"
 generation="$(worker_sql "SELECT lifecycle_generation FROM identity.organizations WHERE id='$first'")"
 test "$(worker_sql "SELECT count(*) FROM identity.lifecycle_access_outbox WHERE organization_id='$first' AND action='revoked' AND lifecycle_generation=$generation")" = 1
 # A provisioned pending organization can also be archived directly.
@@ -266,10 +271,10 @@ test "$(worker_sql "SELECT has_database_privilege('rs_app_$first_suffix','rs_org
 stop_worker
 third_suffix="${third//-/}"
 test "$(worker_sql "SELECT has_database_privilege('rs_app_$third_suffix','rs_org_$third_suffix','CONNECT')")" = t
-catalog_sql "UPDATE identity.organizations SET lifecycle_state='archived' WHERE id='$third'"
+lifecycle_owner_sql "UPDATE identity.organizations SET lifecycle_state='archived' WHERE id='$third'"
 third_generation="$(worker_sql "SELECT lifecycle_generation FROM identity.organizations WHERE id='$third'")"
 catalog_sql "INSERT INTO identity.organizations(id,slug,display_name) VALUES ('$fourth','process-archive-unready','Archive unready')"
-catalog_sql "UPDATE identity.organizations SET lifecycle_state='archived' WHERE id='$fourth'"
+lifecycle_owner_sql "UPDATE identity.organizations SET lifecycle_state='archived' WHERE id='$fourth'"
 test "$(worker_sql "SELECT count(*) FROM identity.lifecycle_access_outbox WHERE organization_id='$fourth'")" = 0
 start_worker
 wait_access "$third" revoked "$third_generation"
@@ -289,7 +294,7 @@ start_worker
 wait_ready "$historical_archive"
 wait_ready "$historical_suspend"
 stop_worker
-catalog_sql "UPDATE identity.organizations SET lifecycle_state='active' WHERE id='$historical_suspend'"
+lifecycle_owner_sql "UPDATE identity.organizations SET lifecycle_state='active' WHERE id='$historical_suspend'"
 docker exec -e PGPASSWORD=fixture-owner-only "$cid" psql -h 127.0.0.1 \
   -U rsuite_catalog_owner -d r_suite_shared -v ON_ERROR_STOP=1 -Atqc "
     BEGIN;
