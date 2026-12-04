@@ -58,12 +58,37 @@ async fn real_repository_round_trip_conflicts_and_corrupt_state() {
         Err(RepositoryError::InvalidState)
     );
     assert!(repo.get(id(34)).await.unwrap().is_none());
-    // Simulate legacy/inconsistent state written outside the aggregate.
-    sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
-        .bind(id(31).to_string())
-        .execute(catalog.pool())
+    // Runtime cannot create an inconsistent aggregate anymore.
+    let forged =
+        sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
+            .bind(id(31).to_string())
+            .execute(catalog.pool())
+            .await;
+    assert!(
+        matches!(forged, Err(sqlx::Error::Database(ref e)) if e.code().as_deref() == Some("23514"))
+    );
+    // An isolated owner-only fixture simulates pre-migration corruption.
+    // The trigger is disabled and re-enabled in the same transaction.
+    use sqlx::Connection;
+    let mut owner =
+        sqlx::PgConnection::connect(&std::env::var("R_SUITE_TEST_MIGRATION_URL").unwrap())
+            .await
+            .unwrap();
+    let mut tx = owner.begin().await.unwrap();
+    sqlx::query("ALTER TABLE identity.organizations DISABLE TRIGGER guard_organization_lifecycle")
+        .execute(&mut *tx)
         .await
         .unwrap();
+    sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
+        .bind(id(31).to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE identity.organizations ENABLE TRIGGER guard_organization_lifecycle")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     assert!(matches!(
         repo.get(id(31)).await,
         Err(RepositoryError::CorruptData)
