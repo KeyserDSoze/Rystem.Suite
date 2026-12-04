@@ -29,6 +29,12 @@ async fn free_purchase_reconciles_only_enabled_products() {
     };
     use sqlx::postgres::PgConnectOptions;
     use std::{path::PathBuf, str::FromStr};
+    // Fixture-only lifecycle transitions; runtime access is tested separately.
+    let lifecycle_owner = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("R_SUITE_TEST_MIGRATION_URL").unwrap())
+        .await
+        .unwrap();
     let catalog = CatalogPool::connect(
         &std::env::var("R_SUITE_TEST_CATALOG_URL").unwrap(),
         PoolConfig::new(4).unwrap(),
@@ -98,7 +104,7 @@ async fn free_purchase_reconciles_only_enabled_products() {
         .unwrap();
     sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
         .bind(org.to_string())
-        .execute(catalog.pool())
+        .execute(&lifecycle_owner)
         .await
         .unwrap();
     let read_only = FileSecrets::new(root.clone(), false).unwrap();
