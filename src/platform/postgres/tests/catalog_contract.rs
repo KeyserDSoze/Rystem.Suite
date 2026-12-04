@@ -335,7 +335,11 @@ async fn organization_readiness_is_worker_owned() {
     let mut tx = conn.begin().await.unwrap();
     assert_eq!(
         sqlx::query("UPDATE identity.organizations SET display_name='Probe' WHERE id=$1::uuid")
-            .bind(id).execute(&mut *tx).await.unwrap().rows_affected(),
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .unwrap()
+            .rows_affected(),
         1
     );
     tx.rollback().await.unwrap();
