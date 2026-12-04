@@ -26,6 +26,7 @@ mod unix {
         RemoveGrant(PrincipalId),
         Approve(PrincipalId, u32, IssuanceOperation),
         CancelApproval(PrincipalId, i64),
+        ListApprovals(PrincipalId, i64, u32),
         Issue(PrincipalId, u32, &'a Path),
         Rotate(PrincipalId, u32, &'a Path),
         Revoke(PrincipalId, &'a str),
@@ -62,6 +63,14 @@ mod unix {
         match args {
             [command, _] if command == "grant" => Some(Operation::Grant(principal)),
             [command, _] if command == "remove-grant" => Some(Operation::RemoveGrant(principal)),
+            [command, _, after, limit] if command == "list-approvals" => {
+                let after = after.parse::<i64>().ok()?;
+                let limit = limit.parse::<u32>().ok()?;
+                if after < 0 || !(1..=100).contains(&limit) {
+                    return None;
+                }
+                Some(Operation::ListApprovals(principal, after, limit))
+            }
             [command, _, id] if command == "cancel-approval" => {
                 let id = id.parse::<i64>().ok()?;
                 if id <= 0 {
@@ -158,13 +167,35 @@ mod unix {
             return failed();
         };
         let Some(operation) = parse(&args) else {
-            eprintln!("Expected grant/remove-grant PRINCIPAL, approve-issue/approve-rotate PRINCIPAL TTL, cancel-approval PRINCIPAL APPROVAL_ID, issue/rotate PRINCIPAL TTL ABSOLUTE_FILE, or revoke PRINCIPAL SESSION.");
+            eprintln!("Expected grant/remove-grant PRINCIPAL, approve-issue/approve-rotate PRINCIPAL TTL, cancel-approval PRINCIPAL APPROVAL_ID, list-approvals PRINCIPAL AFTER_ID LIMIT, issue/rotate PRINCIPAL TTL ABSOLUTE_FILE, or revoke PRINCIPAL SESSION.");
             return ExitCode::FAILURE;
         };
         let Some(url) = read_catalog_url() else {
             return failed();
         };
         let result = match operation {
+            Operation::ListApprovals(principal, after, limit) => {
+                let Ok(grantor) = PrivilegedGrantAuthority::connect(&url).await else {
+                    return failed();
+                };
+                drop(url);
+                return match grantor.list_pending_approvals(principal, after, limit).await {
+                    Ok(rows) => {
+                        for row in rows {
+                            let operation = match row.operation {
+                                IssuanceOperation::Issue => "issue",
+                                IssuanceOperation::Rotate => "rotate",
+                            };
+                            println!(
+                                "{}\t{}\t{}\t{}",
+                                row.id, operation, row.ttl_seconds, row.expires_at_unix_seconds
+                            );
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(_) => failed(),
+                };
+            }
             Operation::CancelApproval(principal, id) => {
                 let Ok(grantor) = PrivilegedGrantAuthority::connect(&url).await else {
                     return failed();
