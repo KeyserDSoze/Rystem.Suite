@@ -249,6 +249,36 @@ test "$(worker_sql "SELECT has_database_privilege('rs_app_$first_suffix','rs_org
 test "$(worker_sql "SELECT has_database_privilege('rs_re_$suffix','rs_org_$suffix','CONNECT')")" = t
 stop_worker
 echo "Real worker access reconciliation, restart and SIGTERM verified."
+
+# Terminal archival supersedes a suspension that was never dispatched.
+catalog_sql "UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id='$first'"
+catalog_sql "UPDATE identity.organizations SET lifecycle_state='archived' WHERE id='$first'"
+generation="$(worker_sql "SELECT lifecycle_generation FROM identity.organizations WHERE id='$first'")"
+test "$(worker_sql "SELECT count(*) FROM identity.lifecycle_access_outbox WHERE organization_id='$first' AND action='revoked' AND lifecycle_generation=$generation")" = 1
+# A provisioned pending organization can also be archived directly.
+third=c1c1c1c1-c1c1-c1c1-c1c1-c1c1c1c1c1c1
+fourth=c2c2c2c2-c2c2-c2c2-c2c2-c2c2c2c2c2c2
+catalog_sql "INSERT INTO identity.organizations(id,slug,display_name) VALUES ('$third','process-archive-ready','Archive ready')"
+start_worker
+wait_ready "$third"
+wait_access "$first" revoked "$generation"
+test "$(worker_sql "SELECT has_database_privilege('rs_app_$first_suffix','rs_org_$first_suffix','CONNECT')")" = f
+stop_worker
+third_suffix="${third//-/}"
+test "$(worker_sql "SELECT has_database_privilege('rs_app_$third_suffix','rs_org_$third_suffix','CONNECT')")" = t
+catalog_sql "UPDATE identity.organizations SET lifecycle_state='archived' WHERE id='$third'"
+third_generation="$(worker_sql "SELECT lifecycle_generation FROM identity.organizations WHERE id='$third'")"
+catalog_sql "INSERT INTO identity.organizations(id,slug,display_name) VALUES ('$fourth','process-archive-unready','Archive unready')"
+catalog_sql "UPDATE identity.organizations SET lifecycle_state='archived' WHERE id='$fourth'"
+test "$(worker_sql "SELECT count(*) FROM identity.lifecycle_access_outbox WHERE organization_id='$fourth'")" = 0
+start_worker
+wait_access "$third" revoked "$third_generation"
+test "$(worker_sql "SELECT has_database_privilege('rs_app_$third_suffix','rs_org_$third_suffix','CONNECT')")" = f
+test "$(worker_sql "SELECT count(*) FROM identity.tenant_access_intents WHERE organization_id='$fourth'")" = 0
+test "$(worker_sql "SELECT count(*) FROM pg_database WHERE datname='rs_org_${fourth//-/}'")" = 0
+test "$(worker_sql "SELECT has_database_privilege('rs_re_$suffix','rs_org_$suffix','CONNECT')")" = t
+stop_worker
+echo "Real worker terminal archival access reconciliation verified."
 rm -rf "$secret_dir"
 
 cargo test --locked -p r-i-infrastructure --test principal_repository_contract principals_memberships_and_selection_are_isolated -- --ignored --exact
