@@ -216,6 +216,74 @@ async fn credentials_and_sessions_fail_closed() {
                 .is_err()
         );
     }
+    #[cfg(unix)]
+    {
+        use r_i_infrastructure::protected_delivery::DeliveryError;
+        use std::{
+            fs::{self, DirBuilder},
+            os::unix::fs::{symlink, DirBuilderExt, PermissionsExt},
+        };
+        let root = std::env::temp_dir().join(format!("rsuite-proof-{}", rotated.id()));
+        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let public = root.join("public");
+        DirBuilder::new().mode(0o755).create(&public).unwrap();
+        let linked = root.join("linked");
+        symlink(&root, &linked).unwrap();
+        let occupied = root.join("occupied");
+        fs::write(&occupied, "sentinel").unwrap();
+        let link = root.join("link");
+        symlink(&occupied, &link).unwrap();
+        for path in [
+            public.join("proof"),
+            linked.join("proof"),
+            occupied.clone(),
+            link,
+        ] {
+            assert_eq!(
+                issuer.issue_to_file(principal, 600, &path).await,
+                Err(DeliveryError::Destination)
+            );
+        }
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM identity.platform_admin_issuance_events
+             WHERE principal_id=$1::uuid",
+        )
+        .bind(principal.to_string())
+        .fetch_one(&owner)
+        .await
+        .unwrap();
+        assert_eq!(count, 5);
+        assert!(fs::read_to_string(&occupied).unwrap() == "sentinel");
+        let first_path = root.join("first");
+        let first_id = issuer.issue_to_file(principal, 600, &first_path).await.unwrap();
+        assert_eq!(fs::metadata(&first_path).unwrap().permissions().mode() & 0o777, 0o600);
+        let first_token = fs::read_to_string(&first_path).unwrap();
+        assert_eq!(first_token.len(), 43);
+        assert_eq!(
+            admin
+                .change_lifecycle(&first_token, organization, LifecycleCommand::Activate)
+                .await,
+            Err(LifecycleAdminError::InvalidTransition)
+        );
+        let next_path = root.join("next");
+        let next_id = issuer.rotate_to_file(principal, 600, &next_path).await.unwrap();
+        assert_ne!(first_id, next_id);
+        assert_eq!(
+            admin
+                .change_lifecycle(&first_token, organization, LifecycleCommand::Activate)
+                .await,
+            Err(LifecycleAdminError::Denied)
+        );
+        let next_token = fs::read_to_string(&next_path).unwrap();
+        assert_eq!(
+            admin
+                .change_lifecycle(&next_token, organization, LifecycleCommand::Activate)
+                .await,
+            Err(LifecycleAdminError::InvalidTransition)
+        );
+        assert!(issuer.revoke(principal, &next_id).await.unwrap());
+        fs::remove_dir_all(&root).unwrap();
+    }
     let (admin_session, admin_token) = issue_admin_session(&owner, principal).await;
     assert_eq!(
         admin
