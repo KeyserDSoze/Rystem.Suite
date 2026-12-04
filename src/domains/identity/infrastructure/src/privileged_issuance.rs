@@ -1,10 +1,9 @@
 //! Offline trusted issuance only. The operator must independently verify the actor.
-//! Never load the owner credential into the ordinary API or worker.
+//! Never load the issuer credential into the ordinary API or worker.
 
 use crate::authentication::new_token;
 use r_i_domain::principals::PrincipalId;
-use r_suite_postgres::OwnerCatalogPool;
-use sqlx::{Postgres, Transaction};
+use r_suite_postgres::IssuerCatalogPool;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IssuanceError {
@@ -30,51 +29,41 @@ impl PrivilegedProof {
 }
 
 pub struct PrivilegedIssuer {
-    catalog: OwnerCatalogPool,
+    catalog: IssuerCatalogPool,
 }
 
 impl PrivilegedIssuer {
     pub async fn connect(url: &str) -> Result<Self, IssuanceError> {
         Ok(Self {
-            catalog: OwnerCatalogPool::connect(url)
+            catalog: IssuerCatalogPool::connect(url)
                 .await
                 .map_err(|_| IssuanceError::Unavailable)?,
         })
     }
 
-    /// Explicit owner grant; no automatic administrator enrollment.
+    /// Explicit trusted grant; no automatic administrator enrollment.
     pub async fn grant(&self, principal: PrincipalId) -> Result<bool, IssuanceError> {
-        let mut tx = self.catalog.pool().begin().await.map_err(unavailable)?;
-        if lock_principal(&mut tx, principal).await?.as_deref() != Some("active") {
-            return Err(IssuanceError::Denied);
-        }
-        let changed = sqlx::query(
-            "INSERT INTO identity.platform_lifecycle_admins(principal_id)
-             VALUES($1::uuid) ON CONFLICT(principal_id) DO NOTHING",
-        )
-        .bind(principal.to_string())
-        .execute(&mut *tx)
-        .await
-        .map_err(unavailable)?
-        .rows_affected();
-        tx.commit().await.map_err(unavailable)?;
-        Ok(changed == 1)
+        self.manage_grant(principal, true).await
     }
 
     /// Remove the grant; existing proofs cannot revive after regrant.
     pub async fn remove_grant(&self, principal: PrincipalId) -> Result<bool, IssuanceError> {
-        let mut tx = self.catalog.pool().begin().await.map_err(unavailable)?;
-        let _ = lock_principal(&mut tx, principal).await?;
-        let changed = sqlx::query(
-            "DELETE FROM identity.platform_lifecycle_admins WHERE principal_id=$1::uuid",
-        )
-        .bind(principal.to_string())
-        .execute(&mut *tx)
-        .await
-        .map_err(unavailable)?
-        .rows_affected();
-        tx.commit().await.map_err(unavailable)?;
-        Ok(changed == 1)
+        self.manage_grant(principal, false).await
+    }
+
+    async fn manage_grant(
+        &self,
+        principal: PrincipalId,
+        add: bool,
+    ) -> Result<bool, IssuanceError> {
+        let outcome: String =
+            sqlx::query_scalar("SELECT identity.manage_platform_admin_grant($1::uuid,$2)")
+                .bind(principal.to_string())
+                .bind(add)
+                .fetch_one(self.catalog.pool())
+                .await
+                .map_err(unavailable)?;
+        changed(&outcome)
     }
 
     pub async fn issue(
@@ -86,7 +75,7 @@ impl PrivilegedIssuer {
     }
 
     /// Revoke all unrevoked sessions for the current grant and issue a new
-    /// proof in one transaction. A failed insert rolls back revocation.
+    /// proof in one database transaction. A failed insert rolls back revocation.
     pub async fn rotate(
         &self,
         principal: PrincipalId,
@@ -105,44 +94,22 @@ impl PrivilegedIssuer {
             return Err(IssuanceError::InvalidLifetime);
         }
         let (id, token, hash) = new_token().map_err(|_| IssuanceError::Unavailable)?;
+        // Wait for explicit commit before returning the bearer.
         let mut tx = self.catalog.pool().begin().await.map_err(unavailable)?;
-        if lock_principal(&mut tx, principal).await?.as_deref() != Some("active") {
-            return Err(IssuanceError::Denied);
-        }
-        let grant: Option<i64> = sqlx::query_scalar(
-            "SELECT grant_id FROM identity.platform_lifecycle_admins
-             WHERE principal_id=$1::uuid FOR UPDATE",
+        let outcome: String = sqlx::query_scalar(
+            "SELECT identity.issue_platform_admin_session($1::uuid,$2::uuid,$3,$4,$5)",
         )
         .bind(principal.to_string())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(unavailable)?;
-        let grant = grant.ok_or(IssuanceError::Denied)?;
-        if rotate {
-            sqlx::query(
-                "UPDATE identity.platform_admin_sessions SET revoked_at=clock_timestamp()
-                 WHERE principal_id=$1::uuid AND grant_id=$2 AND revoked_at IS NULL",
-            )
-            .bind(principal.to_string())
-            .bind(grant)
-            .execute(&mut *tx)
-            .await
-            .map_err(unavailable)?;
-        }
-        sqlx::query(
-            "INSERT INTO identity.platform_admin_sessions
-                (id,principal_id,grant_id,token_digest,issued_at,expires_at)
-             VALUES($1::uuid,$2::uuid,$3,$4,statement_timestamp(),
-                    statement_timestamp()+make_interval(secs=>$5))",
-        )
         .bind(&id)
-        .bind(principal.to_string())
-        .bind(grant)
         .bind(hash.as_ref())
-        .bind(f64::from(ttl_seconds))
-        .execute(&mut *tx)
+        .bind(ttl_seconds as i32)
+        .bind(rotate)
+        .fetch_one(&mut *tx)
         .await
         .map_err(unavailable)?;
+        if !changed(&outcome)? {
+            return Err(IssuanceError::Unavailable);
+        }
         tx.commit().await.map_err(unavailable)?;
         Ok(PrivilegedProof { id, token })
     }
@@ -153,32 +120,26 @@ impl PrivilegedIssuer {
         principal: PrincipalId,
         session_id: &str,
     ) -> Result<bool, IssuanceError> {
-        let mut tx = self.catalog.pool().begin().await.map_err(unavailable)?;
-        let _ = lock_principal(&mut tx, principal).await?;
-        let changed = sqlx::query(
-            "UPDATE identity.platform_admin_sessions SET revoked_at=clock_timestamp()
-             WHERE principal_id=$1::uuid AND id=$2::uuid AND revoked_at IS NULL",
+        let outcome: String = sqlx::query_scalar(
+            "SELECT identity.revoke_platform_admin_session($1::uuid,$2::uuid)",
         )
         .bind(principal.to_string())
         .bind(session_id)
-        .execute(&mut *tx)
+        .fetch_one(self.catalog.pool())
         .await
-        .map_err(unavailable)?
-        .rows_affected();
-        tx.commit().await.map_err(unavailable)?;
-        Ok(changed == 1)
+        .map_err(unavailable)?;
+        changed(&outcome)
     }
 }
 
-async fn lock_principal(
-    tx: &mut Transaction<'_, Postgres>,
-    principal: PrincipalId,
-) -> Result<Option<String>, IssuanceError> {
-    sqlx::query_scalar("SELECT status FROM identity.principals WHERE id=$1::uuid FOR UPDATE")
-        .bind(principal.to_string())
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(unavailable)
+fn changed(outcome: &str) -> Result<bool, IssuanceError> {
+    match outcome {
+        "changed" => Ok(true),
+        "unchanged" => Ok(false),
+        "denied" => Err(IssuanceError::Denied),
+        "invalid_lifetime" => Err(IssuanceError::InvalidLifetime),
+        _ => Err(IssuanceError::Unavailable),
+    }
 }
 
 fn unavailable(_: sqlx::Error) -> IssuanceError {
