@@ -271,6 +271,136 @@ impl Provisioner {
         Ok(())
     }
 
+    /// Explicit trusted repair after catalog reactivation. Restore only
+    /// CONNECT for existing legacy and currently entitled application logins.
+    pub async fn restore_active_access(
+        &self,
+        id: OrganizationId,
+    ) -> Result<(), ProvisioningError> {
+        let mut catalog_tx = self
+            .catalog
+            .begin()
+            .await
+            .map_err(|_| ProvisioningError::CatalogUnavailable)?;
+        let eligible: Option<bool> = sqlx::query_scalar(
+            "SELECT lifecycle_state='active' AND provisioning_state='ready'
+             AND schema_version=$2 AND schema_last_result='ready'
+             FROM identity.organizations WHERE id=$1::uuid FOR UPDATE",
+        )
+        .bind(id.to_string())
+        .bind(CURRENT_VERSION)
+        .fetch_optional(&mut *catalog_tx)
+        .await
+        .map_err(|_| ProvisioningError::CatalogUnavailable)?;
+        if eligible != Some(true) {
+            return Err(ProvisioningError::NotRoutable);
+        }
+        let subscriptions: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT product,state='active' AND billing_status='approved_free'
+             FROM subscriptions.organization_subscriptions
+             WHERE organization_id=$1::uuid ORDER BY product FOR UPDATE",
+        )
+        .bind(id.to_string())
+        .fetch_all(&mut *catalog_tx)
+        .await
+        .map_err(|_| ProvisioningError::CatalogUnavailable)?;
+
+        let names = DatabaseNames::new(id);
+        let mut conn = open(&self.cluster.clone().database(names.database())).await?;
+        let mut tx = conn
+            .begin()
+            .await
+            .map_err(|_| ProvisioningError::Infrastructure)?;
+        let trusted: bool = sqlx::query_scalar(
+            "SELECT current_user='rsuite_provisioner' AND session_user=current_user
+             AND current_database()=$1
+             AND EXISTS (SELECT 1 FROM pg_database WHERE datname=current_database()
+                         AND pg_get_userbyid(datdba)=current_user)
+             AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname=current_user
+                         AND rolcreaterole AND rolcreatedb AND NOT (rolsuper OR rolreplication OR rolbypassrls))
+             AND EXISTS (SELECT 1 FROM r_suite.organization_identity
+                         WHERE singleton AND organization_id=$2::uuid)",
+        )
+        .bind(names.database())
+        .bind(id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| ProvisioningError::IdentityMismatch)?;
+        if !trusted {
+            return Err(ProvisioningError::IdentityMismatch);
+        }
+
+        let database = names.database();
+        sqlx::query(&format!(
+            "REVOKE CONNECT ON DATABASE {database} FROM PUBLIC"
+        ))
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ProvisioningError::Infrastructure)?;
+        let mut roles = vec![(names.runtime_role().to_owned(), true)];
+        for app in [
+            crate::application_access::Application::Identity,
+            crate::application_access::Application::Mail,
+            crate::application_access::Application::Drive,
+            crate::application_access::Application::Connect,
+        ] {
+            let entitled = subscriptions
+                .iter()
+                .any(|(product, active)| product == app.schema() && *active);
+            roles.push((app.role(id), entitled));
+        }
+        for (role, entitled) in roles {
+            let safe: Option<bool> = sqlx::query_scalar(
+                "SELECT rolcanlogin AND NOT (rolsuper OR rolcreatedb OR rolcreaterole
+                     OR rolreplication OR rolbypassrls OR rolinherit)
+                 AND NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member=pg_roles.oid)
+                 AND EXISTS (SELECT 1 FROM pg_auth_members m
+                             JOIN pg_roles u ON u.oid=m.member
+                             WHERE m.roleid=pg_roles.oid AND u.rolname=current_user
+                               AND m.admin_option AND NOT (m.set_option OR m.inherit_option))
+                 AND NOT has_database_privilege(rolname,current_database(),
+                                               'CREATE,TEMP,CONNECT WITH GRANT OPTION')
+                 FROM pg_roles WHERE rolname=$1",
+            )
+            .bind(&role)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| ProvisioningError::Infrastructure)?;
+            match safe {
+                None if !entitled => continue,
+                Some(true) => {}
+                _ => return Err(ProvisioningError::IdentityMismatch),
+            }
+            if entitled {
+                sqlx::query(&format!("GRANT CONNECT ON DATABASE {database} TO {role}"))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|_| ProvisioningError::Infrastructure)?;
+            }
+            let allowed: bool = sqlx::query_scalar(
+                "SELECT has_database_privilege($1,current_database(),'CONNECT')",
+            )
+            .bind(&role)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| ProvisioningError::Infrastructure)?;
+            if allowed != entitled {
+                return Err(ProvisioningError::IdentityMismatch);
+            }
+        }
+        tx.commit()
+            .await
+            .map_err(|_| ProvisioningError::Infrastructure)?;
+        conn.close()
+            .await
+            .map_err(|_| ProvisioningError::Infrastructure)?;
+        catalog_tx
+            .commit()
+            .await
+            .map_err(|_| ProvisioningError::CatalogUnavailable)?;
+        Ok(())
+    }
+
     /// Serialize attempts for one immutable ID using a catalog row lock.
     /// The caller supplies the same externally managed secret on retry.
     pub async fn provision(
