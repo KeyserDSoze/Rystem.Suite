@@ -100,16 +100,17 @@ impl PoolRouter {
         }
         let tenant = match TenantDatabase::resolve(&self.catalog, id).await {
             Ok(tenant) => tenant,
-            Err(error) => {
-                // A failed catalog check cannot authorize cached acquisitions.
-                // Keep a timed-out closing entry until its borrowers drain.
+            Err(ProvisioningError::NotRoutable) => {
+                // A known lifecycle denial is scoped to this organization.
                 if let Some(index) = position(&registry, id) {
                     let _ = self.close_at(&mut registry, index).await;
                 }
-                return Err(match error {
-                    ProvisioningError::NotRoutable => RouterError::NotRoutable,
-                    _ => RouterError::Unavailable,
-                });
+                return Err(RouterError::NotRoutable);
+            }
+            Err(_) => {
+                // Without a trustworthy catalog, no cached tenant is authorized.
+                self.invalidate_all(&mut registry).await;
+                return Err(RouterError::Unavailable);
             }
         };
         if let Some(index) = position(&registry, id) {
@@ -187,6 +188,27 @@ impl PoolRouter {
             Err(RouterError::Busy)
         } else {
             Ok(())
+        }
+    }
+
+    /// Close all cached handles concurrently under the existing capacity bound.
+    /// Keep entries whose borrowers did not drain before the deadline.
+    async fn invalidate_all(&self, registry: &mut Registry) {
+        let mut closing = tokio::task::JoinSet::new();
+        let timeout = self.config.close_timeout;
+        for entry in &registry.entries {
+            let id = entry.id;
+            let pool = entry.pool.clone();
+            closing.spawn(async move {
+                tokio::time::timeout(timeout, pool.close())
+                    .await
+                    .map(|_| id)
+            });
+        }
+        while let Some(result) = closing.join_next().await {
+            if let Ok(Ok(id)) = result {
+                registry.entries.retain(|entry| entry.id != id);
+            }
         }
     }
 
