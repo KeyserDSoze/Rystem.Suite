@@ -108,13 +108,14 @@ async fn credentials_and_sessions_fail_closed() {
         .await
         .unwrap();
     use r_i_infrastructure::privileged_issuance::{IssuanceError, PrivilegedIssuer};
-    let issuer = PrivilegedIssuer::connect(&std::env::var("R_SUITE_TEST_MIGRATION_URL").unwrap())
+    let issuer = PrivilegedIssuer::connect(&std::env::var("R_SUITE_TEST_ISSUER_CATALOG_URL").unwrap())
         .await
         .unwrap();
     for var in [
         "R_SUITE_TEST_CATALOG_URL",
         "R_SUITE_TEST_ADMIN_CATALOG_URL",
         "R_SUITE_TEST_WORKER_CATALOG_URL",
+        "R_SUITE_TEST_MIGRATION_URL",
     ] {
         assert!(PrivilegedIssuer::connect(&std::env::var(var).unwrap())
             .await
@@ -132,6 +133,39 @@ async fn credentials_and_sessions_fail_closed() {
         issuer.issue(actor, 60).await,
         Err(IssuanceError::Denied)
     ));
+    let issuer_pool = sqlx::PgPool::connect(&std::env::var("R_SUITE_TEST_ISSUER_CATALOG_URL").unwrap())
+        .await
+        .unwrap();
+    for statement in [
+        "SELECT * FROM identity.platform_admin_sessions",
+        "SELECT * FROM identity.sessions",
+        "SELECT * FROM identity.password_credentials",
+        "SELECT * FROM identity.platform_lifecycle_admins",
+        "SELECT * FROM identity.platform_admin_issuance_events",
+        "UPDATE identity.platform_admin_sessions SET revoked_at=NULL",
+        "DELETE FROM identity.platform_lifecycle_admins",
+        "INSERT INTO identity.platform_lifecycle_admins(principal_id) SELECT id FROM identity.principals LIMIT 1",
+        "UPDATE identity.organizations SET lifecycle_state='active'",
+        "SELECT identity.change_privileged_organization_lifecycle(NULL::bytea,NULL::uuid,'active')",
+        "CREATE TABLE identity.issuer_probe(id int)",
+    ] {
+        assert!(sqlx::query(statement).execute(&issuer_pool).await.is_err());
+    }
+    for pool in [catalog.pool(), admin_catalog.pool()] {
+        assert!(sqlx::query("SELECT identity.manage_platform_admin_grant(NULL::uuid,true)")
+            .execute(pool).await.is_err());
+        assert!(sqlx::query("SELECT identity.issue_platform_admin_session(NULL::uuid,NULL::uuid,NULL::bytea,60,false)")
+            .execute(pool).await.is_err());
+    }
+    let invalid: String = sqlx::query_scalar(
+        "SELECT identity.issue_platform_admin_session($1::uuid,gen_random_uuid(),decode(repeat('00',32),'hex'),901,false)",
+    )
+    .bind(principal.to_string())
+    .fetch_one(&issuer_pool)
+    .await
+    .unwrap();
+    assert_eq!(invalid, "invalid_lifetime");
+    issuer_pool.close().await;
     let proof = issuer.issue(principal, 60).await.unwrap();
     // Failure after the revoke statement must roll back both state and audit.
     sqlx::query(
@@ -202,6 +236,15 @@ async fn credentials_and_sessions_fail_closed() {
             "session_revoked"
         ]
     );
+    let issuer_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM identity.platform_admin_issuance_events
+         WHERE principal_id=$1::uuid AND operator_role='rsuite_catalog_issuer'",
+    )
+    .bind(principal.to_string())
+    .fetch_one(&owner)
+    .await
+    .unwrap();
+    assert_eq!(issuer_events, 4);
     for pool in [catalog.pool(), admin_catalog.pool()] {
         assert!(
             sqlx::query("SELECT * FROM identity.platform_admin_issuance_events")
@@ -299,7 +342,7 @@ async fn credentials_and_sessions_fail_closed() {
         let root = std::env::temp_dir().join(format!("rsuite-operator-{}", rotated.id()));
         fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
         let principal_arg = principal.to_string();
-        let owner_url = std::env::var("R_SUITE_TEST_MIGRATION_URL").unwrap();
+        let issuer_url = std::env::var("R_SUITE_TEST_ISSUER_CATALOG_URL").unwrap();
         let path = root.join("proof");
         let path_arg = path.to_str().unwrap();
         let before: i64 = sqlx::query_scalar(
@@ -313,6 +356,7 @@ async fn credentials_and_sessions_fail_closed() {
             "R_SUITE_TEST_CATALOG_URL",
             "R_SUITE_TEST_ADMIN_CATALOG_URL",
             "R_SUITE_TEST_WORKER_CATALOG_URL",
+            "R_SUITE_TEST_MIGRATION_URL",
         ] {
             let url = std::env::var(var).unwrap();
             let output = operator(&url, &["issue", &principal_arg, "600", path_arg]);
@@ -326,7 +370,7 @@ async fn credentials_and_sessions_fail_closed() {
             vec!["issue", &principal_arg, "600", "relative"],
             vec!["grant", &principal_arg, "unexpected"],
         ] {
-            let output = operator(&owner_url, &args);
+            let output = operator(&issuer_url, &args);
             assert!(!output.status.success());
             assert!(output.stdout.is_empty());
         }
@@ -338,16 +382,16 @@ async fn credentials_and_sessions_fail_closed() {
         .await
         .unwrap();
         assert_eq!(before, after);
-        let output = operator(&owner_url, &["remove-grant", &principal_arg]);
+        let output = operator(&issuer_url, &["remove-grant", &principal_arg]);
         assert!(output.status.success());
         assert_eq!(output.stdout, b"changed\n");
-        let denied = operator(&owner_url, &["issue", &principal_arg, "600", path_arg]);
+        let denied = operator(&issuer_url, &["issue", &principal_arg, "600", path_arg]);
         assert!(!denied.status.success());
         assert!(!path.exists());
-        let output = operator(&owner_url, &["grant", &principal_arg]);
+        let output = operator(&issuer_url, &["grant", &principal_arg]);
         assert!(output.status.success());
         assert_eq!(output.stdout, b"changed\n");
-        let output = operator(&owner_url, &["issue", &principal_arg, "600", path_arg]);
+        let output = operator(&issuer_url, &["issue", &principal_arg, "600", path_arg]);
         assert!(output.status.success());
         let session = String::from_utf8(output.stdout).unwrap();
         let session = session.trim();
@@ -362,7 +406,7 @@ async fn credentials_and_sessions_fail_closed() {
         );
         let next_path = root.join("rotated");
         let output = operator(
-            &owner_url,
+            &issuer_url,
             &["rotate", &principal_arg, "600", next_path.to_str().unwrap()],
         );
         assert!(output.status.success());
@@ -383,10 +427,10 @@ async fn credentials_and_sessions_fail_closed() {
                 .await,
             Err(LifecycleAdminError::InvalidTransition)
         );
-        let output = operator(&owner_url, &["revoke", &principal_arg, next_id]);
+        let output = operator(&issuer_url, &["revoke", &principal_arg, next_id]);
         assert!(output.status.success());
         assert_eq!(output.stdout, b"changed\n");
-        let output = operator(&owner_url, &["revoke", &principal_arg, next_id]);
+        let output = operator(&issuer_url, &["revoke", &principal_arg, next_id]);
         assert!(output.status.success());
         assert_eq!(output.stdout, b"unchanged\n");
         assert_eq!(
