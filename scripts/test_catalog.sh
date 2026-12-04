@@ -152,7 +152,23 @@ scram_ok="$(docker exec -i -e PGPASSWORD=fixture-bootstrap-only "$cid" \
   psql -h 127.0.0.1 -U postgres -d r_suite_shared -v ON_ERROR_STOP=1 -Atq <<'SQL'
 SELECT count(*) = 7
     AND COALESCE(bool_and(rolpassword ~
-        '^SCRAM-SHA-256[$]32768:[A-Za-z0-9+/]{22}==[$][A-Za-z0-9+/]{43}=:[A-Za-z0-9+/]{43}=
+        '^SCRAM-SHA-256[$]32768:[A-Za-z0-9+/]{22}==[$][A-Za-z0-9+/]{43}=:[A-Za-z0-9+/]{43}=$'), false)
+    AND count(DISTINCT split_part(split_part(rolpassword, '$', 2), ':', 2)) = 7
+FROM pg_authid
+WHERE rolname IN (
+    'rs_app_51515151515151515151515151515151',
+    'rs_app_52525252525252525252525252525252',
+    'rs_ri_51515151515151515151515151515151',
+    'rs_re_51515151515151515151515151515151',
+    'rs_rd_51515151515151515151515151515151',
+    'rs_rc_51515151515151515151515151515151',
+    'rs_ri_52525252525252525252525252525252'
+);
+SQL
+)"
+test "$scram_ok" = t
+echo "Stored SCRAM format and distinct salts verified for seven tenant logins."
+
 secret_dir="$(mktemp -d)"
 chmod 700 "$secret_dir"
 export R_SUITE_TEST_SECRET_DIR="$secret_dir"
