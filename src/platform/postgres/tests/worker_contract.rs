@@ -35,6 +35,12 @@ fn retry_backoff_is_bounded() {
 async fn worker_reconciles_and_recovers() {
     let path = PathBuf::from(std::env::var("R_SUITE_TEST_SECRET_DIR").unwrap());
     let secrets = FileSecrets::new(path.clone(), true).unwrap();
+    // Fixture-only lifecycle transitions; runtime access is tested separately.
+    let lifecycle_owner = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("R_SUITE_TEST_MIGRATION_URL").unwrap())
+        .await
+        .unwrap();
     let catalog = CatalogPool::connect(
         &std::env::var("R_SUITE_TEST_CATALOG_URL").unwrap(),
         PoolConfig::new(4).unwrap(),
@@ -51,7 +57,7 @@ async fn worker_reconciles_and_recovers() {
         .unwrap();
     // Fixture only: earlier integration tests share this isolated database.
     sqlx::query("UPDATE identity.organizations SET lifecycle_state='archived' WHERE lifecycle_state='pending'")
-        .execute(catalog.pool()).await.unwrap();
+        .execute(&lifecycle_owner).await.unwrap();
     let a = id(41);
     let b = id(42);
     for (org, slug) in [(a, "worker-a"), (b, "worker-b")] {
@@ -108,7 +114,7 @@ async fn worker_reconciles_and_recovers() {
     assert!(TenantDatabase::resolve(catalog.pool(), a).await.is_err());
     sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
         .bind(a.to_string())
-        .execute(catalog.pool())
+        .execute(&lifecycle_owner)
         .await
         .unwrap();
     let pool = TenantDatabase::resolve(catalog.pool(), a)
