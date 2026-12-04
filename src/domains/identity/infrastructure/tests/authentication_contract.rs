@@ -107,6 +107,50 @@ async fn credentials_and_sessions_fail_closed() {
         .execute(&owner)
         .await
         .unwrap();
+    use r_i_infrastructure::privileged_issuance::{IssuanceError, PrivilegedIssuer};
+    let issuer = PrivilegedIssuer::connect(
+        &std::env::var("R_SUITE_TEST_MIGRATION_URL").unwrap(),
+    )
+    .await
+    .unwrap();
+    for var in ["R_SUITE_TEST_CATALOG_URL", "R_SUITE_TEST_ADMIN_CATALOG_URL", "R_SUITE_TEST_WORKER_CATALOG_URL"] {
+        assert!(PrivilegedIssuer::connect(&std::env::var(var).unwrap()).await.is_err());
+    }
+    assert!(matches!(issuer.issue(principal, 0).await, Err(IssuanceError::InvalidLifetime)));
+    assert!(matches!(issuer.issue(principal, 901).await, Err(IssuanceError::InvalidLifetime)));
+    assert!(matches!(issuer.issue(actor, 60).await, Err(IssuanceError::Denied)));
+    let proof = issuer.issue(principal, 60).await.unwrap();
+    let rotated = issuer.rotate(principal, 600).await.unwrap();
+    assert_ne!(proof.token(), rotated.token());
+    assert_eq!(
+        admin.change_lifecycle(proof.token(), organization, LifecycleCommand::Activate).await,
+        Err(LifecycleAdminError::Denied)
+    );
+    assert_eq!(
+        admin.change_lifecycle(rotated.token(), organization, LifecycleCommand::Activate).await,
+        Err(LifecycleAdminError::InvalidTransition)
+    );
+    assert!(issuer.revoke(principal, rotated.id()).await.unwrap());
+    assert!(!issuer.revoke(principal, rotated.id()).await.unwrap());
+    assert_eq!(
+        admin.change_lifecycle(rotated.token(), organization, LifecycleCommand::Activate).await,
+        Err(LifecycleAdminError::Denied)
+    );
+    let audited: Vec<String> = sqlx::query_scalar(
+        "SELECT event FROM identity.platform_admin_issuance_events
+         WHERE principal_id=$1::uuid ORDER BY id",
+    )
+    .bind(principal.to_string())
+    .fetch_all(&owner)
+    .await
+    .unwrap();
+    assert_eq!(audited, ["grant_added", "session_issued", "session_revoked", "session_issued", "session_revoked"]);
+    for pool in [catalog.pool(), admin_catalog.pool()] {
+        assert!(sqlx::query("SELECT * FROM identity.platform_admin_issuance_events")
+            .execute(pool).await.is_err());
+        assert!(sqlx::query("DELETE FROM identity.platform_admin_issuance_events")
+            .execute(pool).await.is_err());
+    }
     let (admin_session, admin_token) = issue_admin_session(&owner, principal).await;
     assert_eq!(
         admin
