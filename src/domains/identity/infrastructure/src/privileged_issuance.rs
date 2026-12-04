@@ -51,11 +51,7 @@ impl PrivilegedIssuer {
         self.manage_grant(principal, false).await
     }
 
-    async fn manage_grant(
-        &self,
-        principal: PrincipalId,
-        add: bool,
-    ) -> Result<bool, IssuanceError> {
+    async fn manage_grant(&self, principal: PrincipalId, add: bool) -> Result<bool, IssuanceError> {
         let outcome: String =
             sqlx::query_scalar("SELECT identity.manage_platform_admin_grant($1::uuid,$2)")
                 .bind(principal.to_string())
@@ -120,14 +116,13 @@ impl PrivilegedIssuer {
         principal: PrincipalId,
         session_id: &str,
     ) -> Result<bool, IssuanceError> {
-        let outcome: String = sqlx::query_scalar(
-            "SELECT identity.revoke_platform_admin_session($1::uuid,$2::uuid)",
-        )
-        .bind(principal.to_string())
-        .bind(session_id)
-        .fetch_one(self.catalog.pool())
-        .await
-        .map_err(unavailable)?;
+        let outcome: String =
+            sqlx::query_scalar("SELECT identity.revoke_platform_admin_session($1::uuid,$2::uuid)")
+                .bind(principal.to_string())
+                .bind(session_id)
+                .fetch_one(self.catalog.pool())
+                .await
+                .map_err(unavailable)?;
         changed(&outcome)
     }
 }
