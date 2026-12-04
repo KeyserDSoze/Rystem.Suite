@@ -179,7 +179,10 @@ mod unix {
                     return failed();
                 };
                 drop(url);
-                return match grantor.list_pending_approvals(principal, after, limit).await {
+                return match grantor
+                    .list_pending_approvals(principal, after, limit)
+                    .await
+                {
                     Ok(rows) => {
                         for row in rows {
                             let operation = match row.operation {
