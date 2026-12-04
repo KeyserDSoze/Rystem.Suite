@@ -246,10 +246,14 @@ mod unix {
                         issuer.revoke(principal, session).await
                     }
                     Operation::Issue(principal, approval, ttl, path) => {
-                        return delivered(issuer.issue_to_file(principal, approval, ttl, path).await);
+                        return delivered(
+                            issuer.issue_to_file(principal, approval, ttl, path).await,
+                        );
                     }
                     Operation::Rotate(principal, approval, ttl, path) => {
-                        return delivered(issuer.rotate_to_file(principal, approval, ttl, path).await);
+                        return delivered(
+                            issuer.rotate_to_file(principal, approval, ttl, path).await,
+                        );
                     }
                     _ => return failed(),
                 }
