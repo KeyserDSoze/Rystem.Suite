@@ -491,13 +491,12 @@ async fn application_roles_isolate_schemas_and_organizations() {
         .unwrap();
     assert!(matches!(rejected, Err(ProvisioningError::IdentityMismatch)));
     for (role, _) in &roles {
-        let allowed: bool = sqlx::query_scalar(
-            "SELECT has_database_privilege($1,current_database(),'CONNECT')",
-        )
-        .bind(role)
-        .fetch_one(&mut conn)
-        .await
-        .unwrap();
+        let allowed: bool =
+            sqlx::query_scalar("SELECT has_database_privilege($1,current_database(),'CONNECT')")
+                .bind(role)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
         assert!(!allowed);
     }
     provisioner.restore_active_access(a).await.unwrap();
