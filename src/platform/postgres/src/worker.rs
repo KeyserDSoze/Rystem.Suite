@@ -184,6 +184,49 @@ impl AccessWorker {
         }
     }
 
+    /// Materialize at most one current lifecycle request. Historical requests
+    /// stay immutable; an existing intent for the generation needs no dispatch.
+    pub async fn dispatch_lifecycle_intent(&self) -> Result<(), WorkerError> {
+        let mut tx = self
+            .catalog
+            .begin()
+            .await
+            .map_err(|_| WorkerError::CatalogUnavailable)?;
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+            .bind(ACCESS_RECONCILIATION_LOCK)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| WorkerError::CatalogUnavailable)?;
+        if locked {
+            sqlx::query(
+                "INSERT INTO identity.tenant_access_intents (organization_id,action)
+                 SELECT o.id,q.action
+                 FROM identity.lifecycle_access_outbox q
+                 JOIN identity.organizations o ON o.id=q.organization_id
+                 WHERE o.lifecycle_generation=q.lifecycle_generation
+                   AND o.provisioning_state='ready'
+                   AND ((q.action='revoked' AND o.lifecycle_state='suspended')
+                     OR (q.action='restored' AND o.lifecycle_state='active'
+                         AND o.schema_version=$1 AND o.schema_last_result='ready'))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM identity.tenant_access_intents i
+                       WHERE i.organization_id=q.organization_id
+                         AND i.lifecycle_generation=q.lifecycle_generation
+                         AND i.action=q.action)
+                 ORDER BY q.occurred_at,q.organization_id
+                 LIMIT 1 FOR SHARE OF o",
+            )
+            .bind(CURRENT_VERSION)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| WorkerError::CatalogUnavailable)?;
+        }
+        tx.commit()
+            .await
+            .map_err(|_| WorkerError::CatalogUnavailable)?;
+        Ok(())
+    }
+
     /// Process at most one current incomplete intent per tick.
     pub async fn tick(&self) -> Result<AccessTick, WorkerError> {
         let mut tx = self
