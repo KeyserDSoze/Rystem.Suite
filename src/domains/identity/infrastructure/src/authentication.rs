@@ -9,7 +9,11 @@ use base64::{
     engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},
     Engine,
 };
-use r_i_domain::principals::{LoginHandle, PrincipalId};
+use r_i_application::lifecycle::{LifecycleAdminError, LifecycleAdministration, LifecycleCommand};
+use r_i_domain::{
+    principals::{LoginHandle, PrincipalId},
+    OrganizationId,
+};
 use r_suite_postgres::CatalogPool;
 use ring::{
     digest,
@@ -343,6 +347,45 @@ impl AuthService {
         .await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(true)
+    }
+}
+
+impl LifecycleAdministration for AuthService {
+    async fn change_lifecycle(
+        &self,
+        token: &str,
+        organization: OrganizationId,
+        command: LifecycleCommand,
+    ) -> Result<bool, LifecycleAdminError> {
+        let hash = token_digest(token).map_err(|_| LifecycleAdminError::Denied)?;
+        let target = match command {
+            LifecycleCommand::Activate => "active",
+            LifecycleCommand::Suspend => "suspended",
+            LifecycleCommand::Archive => "archived",
+        };
+        let outcome: String = sqlx::query_scalar(
+            "SELECT identity.change_organization_lifecycle($1,$2::uuid,$3)",
+        )
+        .bind(hash.as_ref())
+        .bind(organization.to_string())
+        .bind(target)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|error| {
+            if error.as_database_error().and_then(|db| db.code()).as_deref() == Some("23514") {
+                LifecycleAdminError::InvalidTransition
+            } else {
+                LifecycleAdminError::Unavailable
+            }
+        })?;
+        match outcome.as_str() {
+            "applied" => Ok(true),
+            "unchanged" => Ok(false),
+            "denied" => Err(LifecycleAdminError::Denied),
+            "not_found" => Err(LifecycleAdminError::NotFound),
+            "invalid_transition" => Err(LifecycleAdminError::InvalidTransition),
+            _ => Err(LifecycleAdminError::Unavailable),
+        }
     }
 }
 
