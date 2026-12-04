@@ -124,7 +124,8 @@ async fn credentials_and_sessions_fail_closed() {
         LifecycleCommand::Archive,
     ] {
         assert_eq!(
-            svc.change_lifecycle(first.token(), organization, command).await,
+            svc.change_lifecycle(first.token(), organization, command)
+                .await,
             Ok(true)
         );
     }
