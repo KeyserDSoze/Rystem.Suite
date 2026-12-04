@@ -64,7 +64,7 @@ impl PrivilegedIssuer {
     /// Remove the grant; existing proofs cannot revive after regrant.
     pub async fn remove_grant(&self, principal: PrincipalId) -> Result<bool, IssuanceError> {
         let mut tx = self.catalog.pool().begin().await.map_err(unavailable)?;
-        lock_principal(&mut tx, principal).await?;
+        let _ = lock_principal(&mut tx, principal).await?;
         let changed = sqlx::query(
             "DELETE FROM identity.platform_lifecycle_admins WHERE principal_id=$1::uuid",
         )
@@ -154,7 +154,7 @@ impl PrivilegedIssuer {
         session_id: &str,
     ) -> Result<bool, IssuanceError> {
         let mut tx = self.catalog.pool().begin().await.map_err(unavailable)?;
-        lock_principal(&mut tx, principal).await?;
+        let _ = lock_principal(&mut tx, principal).await?;
         let changed = sqlx::query(
             "UPDATE identity.platform_admin_sessions SET revoked_at=clock_timestamp()
              WHERE principal_id=$1::uuid AND id=$2::uuid AND revoked_at IS NULL",
