@@ -350,7 +350,20 @@ impl AuthService {
     }
 }
 
-impl LifecycleAdministration for AuthService {
+/// Internal administrative adapter, intentionally separate from AuthService.
+pub struct PrivilegedLifecycleService {
+    pool: PgPool,
+}
+
+impl PrivilegedLifecycleService {
+    pub fn new(catalog: &r_suite_postgres::AdminCatalogPool) -> Self {
+        Self {
+            pool: catalog.pool().clone(),
+        }
+    }
+}
+
+impl LifecycleAdministration for PrivilegedLifecycleService {
     async fn change_lifecycle(
         &self,
         token: &str,
@@ -364,7 +377,7 @@ impl LifecycleAdministration for AuthService {
             LifecycleCommand::Archive => "archived",
         };
         let outcome: String =
-            sqlx::query_scalar("SELECT identity.change_organization_lifecycle($1,$2::uuid,$3)")
+            sqlx::query_scalar("SELECT identity.change_privileged_organization_lifecycle($1,$2::uuid,$3)")
                 .bind(hash.as_ref())
                 .bind(organization.to_string())
                 .bind(target)
