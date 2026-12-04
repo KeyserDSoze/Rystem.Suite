@@ -264,6 +264,14 @@ impl Provisioner {
         conn.close()
             .await
             .map_err(|_| ProvisioningError::Infrastructure)?;
+        sqlx::query(
+            "INSERT INTO identity.tenant_access_events (organization_id,action)
+             VALUES ($1::uuid,'revoked')",
+        )
+        .bind(id.to_string())
+        .execute(&mut *catalog_tx)
+        .await
+        .map_err(|_| ProvisioningError::CatalogUnavailable)?;
         catalog_tx
             .commit()
             .await
@@ -391,6 +399,14 @@ impl Provisioner {
         conn.close()
             .await
             .map_err(|_| ProvisioningError::Infrastructure)?;
+        sqlx::query(
+            "INSERT INTO identity.tenant_access_events (organization_id,action)
+             VALUES ($1::uuid,'restored')",
+        )
+        .bind(id.to_string())
+        .execute(&mut *catalog_tx)
+        .await
+        .map_err(|_| ProvisioningError::CatalogUnavailable)?;
         catalog_tx
             .commit()
             .await
