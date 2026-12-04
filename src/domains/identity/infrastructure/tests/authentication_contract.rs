@@ -209,8 +209,12 @@ async fn credentials_and_sessions_fail_closed() {
             .is_err()
     );
     for pool in [catalog.pool(), admin_catalog.pool()] {
-        assert!(sqlx::query("SELECT identity.cancel_platform_admin_issuance(NULL::uuid,1)")
-            .execute(pool).await.is_err());
+        assert!(
+            sqlx::query("SELECT identity.cancel_platform_admin_issuance(NULL::uuid,1)")
+                .execute(pool)
+                .await
+                .is_err()
+        );
         assert!(
             sqlx::query("SELECT identity.manage_platform_admin_grant(NULL::uuid,true)")
                 .execute(pool)
@@ -294,7 +298,10 @@ async fn credentials_and_sessions_fail_closed() {
         .approve(principal, 600, IssuanceOperation::Rotate)
         .await
         .unwrap();
-    assert!(grantor.cancel_approval(principal, cancelled_rotation).await.unwrap());
+    assert!(grantor
+        .cancel_approval(principal, cancelled_rotation)
+        .await
+        .unwrap());
     assert!(matches!(
         issuer.rotate(principal, 600).await,
         Err(IssuanceError::Denied)
@@ -562,12 +569,21 @@ async fn credentials_and_sessions_fail_closed() {
         assert!(cancelled.status.success());
         let cancellation_id = String::from_utf8(cancelled.stdout).unwrap();
         let cancellation_id = cancellation_id.trim();
-        let denied = operator(&issuer_url, &["cancel-approval", &principal_arg, cancellation_id]);
+        let denied = operator(
+            &issuer_url,
+            &["cancel-approval", &principal_arg, cancellation_id],
+        );
         assert!(!denied.status.success());
-        let cancelled = operator(&grantor_url, &["cancel-approval", &principal_arg, cancellation_id]);
+        let cancelled = operator(
+            &grantor_url,
+            &["cancel-approval", &principal_arg, cancellation_id],
+        );
         assert!(cancelled.status.success());
         assert_eq!(cancelled.stdout, b"changed\n");
-        let repeated = operator(&grantor_url, &["cancel-approval", &principal_arg, cancellation_id]);
+        let repeated = operator(
+            &grantor_url,
+            &["cancel-approval", &principal_arg, cancellation_id],
+        );
         assert!(repeated.status.success());
         assert_eq!(repeated.stdout, b"unchanged\n");
         let denied = operator(&issuer_url, &["issue", &principal_arg, "600", path_arg]);
@@ -779,20 +795,24 @@ async fn credentials_and_sessions_fail_closed() {
     .await
     .unwrap();
     assert_eq!(grantor_events, if cfg!(unix) { 4 } else { 2 });
-    assert!(!grantor.cancel_approval(principal, former_grant_approval).await.unwrap());
+    assert!(!grantor
+        .cancel_approval(principal, former_grant_approval)
+        .await
+        .unwrap());
     // Two independent logins race on one current approval. Exactly one wins.
     let racing = grantor
         .approve(principal, 64, IssuanceOperation::Issue)
         .await
         .unwrap();
-    let (cancellation, issuance) = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        async {
-            tokio::join!(grantor.cancel_approval(principal, racing), issuer.issue(principal, 64))
-        },
-    )
-    .await
-    .unwrap();
+    let (cancellation, issuance) =
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                grantor.cancel_approval(principal, racing),
+                issuer.issue(principal, 64)
+            )
+        })
+        .await
+        .unwrap();
     let cancelled = cancellation.unwrap();
     let state: (bool, bool) = sqlx::query_as(
         "SELECT cancelled_at IS NOT NULL, consumed_session_id IS NOT NULL
