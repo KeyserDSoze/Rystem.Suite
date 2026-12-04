@@ -108,9 +108,10 @@ async fn credentials_and_sessions_fail_closed() {
         .await
         .unwrap();
     use r_i_infrastructure::privileged_issuance::{IssuanceError, PrivilegedIssuer};
-    let issuer = PrivilegedIssuer::connect(&std::env::var("R_SUITE_TEST_ISSUER_CATALOG_URL").unwrap())
-        .await
-        .unwrap();
+    let issuer =
+        PrivilegedIssuer::connect(&std::env::var("R_SUITE_TEST_ISSUER_CATALOG_URL").unwrap())
+            .await
+            .unwrap();
     for var in [
         "R_SUITE_TEST_CATALOG_URL",
         "R_SUITE_TEST_ADMIN_CATALOG_URL",
@@ -133,9 +134,10 @@ async fn credentials_and_sessions_fail_closed() {
         issuer.issue(actor, 60).await,
         Err(IssuanceError::Denied)
     ));
-    let issuer_pool = sqlx::PgPool::connect(&std::env::var("R_SUITE_TEST_ISSUER_CATALOG_URL").unwrap())
-        .await
-        .unwrap();
+    let issuer_pool =
+        sqlx::PgPool::connect(&std::env::var("R_SUITE_TEST_ISSUER_CATALOG_URL").unwrap())
+            .await
+            .unwrap();
     for statement in [
         "SELECT * FROM identity.platform_admin_sessions",
         "SELECT * FROM identity.sessions",
@@ -152,8 +154,12 @@ async fn credentials_and_sessions_fail_closed() {
         assert!(sqlx::query(statement).execute(&issuer_pool).await.is_err());
     }
     for pool in [catalog.pool(), admin_catalog.pool()] {
-        assert!(sqlx::query("SELECT identity.manage_platform_admin_grant(NULL::uuid,true)")
-            .execute(pool).await.is_err());
+        assert!(
+            sqlx::query("SELECT identity.manage_platform_admin_grant(NULL::uuid,true)")
+                .execute(pool)
+                .await
+                .is_err()
+        );
         assert!(sqlx::query("SELECT identity.issue_platform_admin_session(NULL::uuid,NULL::uuid,NULL::bytea,60,false)")
             .execute(pool).await.is_err());
     }
