@@ -80,6 +80,23 @@ impl PrivilegedGrantAuthority {
         id.ok_or(IssuanceError::Denied)
     }
 
+    /// Cancel an unused, unexpired approval of the current grant.
+    /// This does not revoke a session that already consumed the approval.
+    pub async fn cancel_approval(
+        &self,
+        principal: PrincipalId,
+        approval_id: i64,
+    ) -> Result<bool, IssuanceError> {
+        let outcome: String =
+            sqlx::query_scalar("SELECT identity.cancel_platform_admin_issuance($1::uuid,$2)")
+                .bind(principal.to_string())
+                .bind(approval_id)
+                .fetch_one(self.catalog.pool())
+                .await
+                .map_err(unavailable)?;
+        changed(&outcome)
+    }
+
     async fn manage_grant(&self, principal: PrincipalId, add: bool) -> Result<bool, IssuanceError> {
         let outcome: String =
             sqlx::query_scalar("SELECT identity.manage_platform_admin_grant($1::uuid,$2)")
