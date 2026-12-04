@@ -8,6 +8,7 @@ use r_suite_postgres::{GrantorCatalogPool, IssuerCatalogPool};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IssuanceError {
     InvalidLifetime,
+    InvalidPage,
     Denied,
     Unavailable,
 }
@@ -16,6 +17,15 @@ pub enum IssuanceError {
 pub enum IssuanceOperation {
     Issue,
     Rotate,
+}
+
+/// A bounded read-model projection of a currently pending approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingApproval {
+    pub id: i64,
+    pub ttl_seconds: u32,
+    pub operation: IssuanceOperation,
+    pub expires_at_unix_seconds: i64,
 }
 
 /// A fresh bearer, returned only after commit. No Debug or Display implementation.
@@ -78,6 +88,47 @@ impl PrivilegedGrantAuthority {
                 .await
                 .map_err(unavailable)?;
         id.ok_or(IssuanceError::Denied)
+    }
+
+    /// Snapshot of pending approvals, ordered by ID; pass the last ID as cursor.
+    /// No approval is reserved or consumed by this read.
+    pub async fn list_pending_approvals(
+        &self,
+        principal: PrincipalId,
+        after: i64,
+        limit: u32,
+    ) -> Result<Vec<PendingApproval>, IssuanceError> {
+        if after < 0 || !(1..=100).contains(&limit) {
+            return Err(IssuanceError::InvalidPage);
+        }
+        let rows: Vec<(i64, i32, bool, i64)> = sqlx::query_as(
+            "SELECT approval_id,ttl_seconds,rotate,expires_at_unix_seconds
+             FROM identity.list_pending_platform_admin_approvals($1::uuid,$2,$3)
+             ORDER BY approval_id",
+        )
+        .bind(principal.to_string())
+        .bind(after)
+        .bind(limit as i32)
+        .fetch_all(self.catalog.pool())
+        .await
+        .map_err(unavailable)?;
+        rows.into_iter()
+            .map(|(id, ttl, rotate, expires_at_unix_seconds)| {
+                if id <= 0 || !(60..=900).contains(&ttl) {
+                    return Err(IssuanceError::Unavailable);
+                }
+                Ok(PendingApproval {
+                    id,
+                    ttl_seconds: ttl as u32,
+                    operation: if rotate {
+                        IssuanceOperation::Rotate
+                    } else {
+                        IssuanceOperation::Issue
+                    },
+                    expires_at_unix_seconds,
+                })
+            })
+            .collect()
     }
 
     /// Cancel an unused, unexpired approval of the current grant.
