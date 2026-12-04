@@ -160,14 +160,27 @@ pub enum AccessTick {
 pub struct AccessWorker {
     catalog: PgPool,
     provisioner: Provisioner,
+    retry: RetryConfig,
 }
 
 impl AccessWorker {
     /// Requires at least two catalog connections for the scheduler and operation.
     pub fn new(catalog: PgPool, cluster: PgConnectOptions) -> Self {
+        Self::with_retry(
+            catalog,
+            cluster,
+            RetryConfig {
+                base_seconds: 30,
+                max_seconds: 300,
+            },
+        )
+    }
+
+    pub fn with_retry(catalog: PgPool, cluster: PgConnectOptions, retry: RetryConfig) -> Self {
         Self {
             provisioner: Provisioner::new(catalog.clone(), cluster),
             catalog,
+            retry,
         }
     }
 
@@ -189,15 +202,18 @@ impl AccessWorker {
                 .map_err(|_| WorkerError::CatalogUnavailable)?;
             return Ok(AccessTick::Busy);
         }
-        let bytes: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT uuid_send(o.id)
+        let candidate: Option<(Vec<u8>, i64, i32)> = sqlx::query_as(
+            "SELECT uuid_send(o.id),o.lifecycle_generation,COALESCE(s.attempts,0)
              FROM identity.organizations o
              JOIN LATERAL (
                  SELECT id,action,lifecycle_generation
                  FROM identity.tenant_access_intents
                  WHERE organization_id=o.id ORDER BY id DESC LIMIT 1
              ) i ON true
+             LEFT JOIN identity.tenant_access_schedule s
+               ON s.organization_id=o.id AND s.lifecycle_generation=o.lifecycle_generation
              WHERE o.provisioning_state='ready'
+               AND (s.next_attempt_at IS NULL OR s.next_attempt_at<=clock_timestamp())
                AND i.lifecycle_generation=o.lifecycle_generation
                AND NOT EXISTS (SELECT 1 FROM identity.tenant_access_events e
                                WHERE e.intent_id=i.id)
@@ -210,12 +226,12 @@ impl AccessWorker {
         .fetch_optional(&mut *tx)
         .await
         .map_err(|_| WorkerError::CatalogUnavailable)?;
-        let outcome = if let Some(bytes) = bytes {
+        let outcome = if let Some((bytes, generation, attempts)) = candidate {
             let id = OrganizationId::from_bytes(
                 bytes.try_into().map_err(|_| WorkerError::CorruptCatalog)?,
             )
             .map_err(|_| WorkerError::CorruptCatalog)?;
-            match self.provisioner.reconcile_latest_access(id).await {
+            let outcome = match self.provisioner.reconcile_latest_access(id).await {
                 Ok(AccessReconcile::Idle) => AccessTick::Idle,
                 Ok(AccessReconcile::Stale) => AccessTick::Stale(id),
                 Ok(AccessReconcile::Applied) => AccessTick::Applied(id),
@@ -223,7 +239,32 @@ impl AccessWorker {
                     return Err(WorkerError::CatalogUnavailable);
                 }
                 Err(_) => AccessTick::Retry(id),
+            };
+            let attempts = match outcome {
+                AccessTick::Retry(_) => Some(attempts.saturating_add(1)),
+                AccessTick::Applied(_) => Some(0),
+                _ => None,
+            };
+            if let Some(attempts) = attempts {
+                let delay = self.retry.delay(attempts as u32).as_secs() as f64;
+                sqlx::query(
+                    "INSERT INTO identity.tenant_access_schedule
+                        (organization_id,lifecycle_generation,attempts,next_attempt_at)
+                     VALUES ($1::uuid,$2,$3,CASE WHEN $3=0 THEN NULL
+                             ELSE statement_timestamp()+make_interval(secs => $4) END)
+                     ON CONFLICT (organization_id,lifecycle_generation) DO UPDATE
+                     SET attempts=EXCLUDED.attempts,next_attempt_at=EXCLUDED.next_attempt_at,
+                         updated_at=statement_timestamp()",
+                )
+                .bind(id.to_string())
+                .bind(generation)
+                .bind(attempts)
+                .bind(delay)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| WorkerError::CatalogUnavailable)?;
             }
+            outcome
         } else {
             AccessTick::Idle
         };
