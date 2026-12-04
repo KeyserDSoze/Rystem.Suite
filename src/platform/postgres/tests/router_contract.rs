@@ -116,6 +116,7 @@ async fn bounded_router_reuses_evicts_and_fails_closed() {
         Err(RouterError::NotRoutable)
     ));
     assert!(b1.is_closed());
+    assert!(!c1.is_closed());
     router.evict(c).await.unwrap();
     assert!(c1.is_closed());
     assert_eq!(router.len().await, 0);
@@ -141,25 +142,21 @@ async fn bounded_router_reuses_evicts_and_fails_closed() {
     let borrowed = a3.acquire().await.unwrap();
     // Simulate catalog unavailability without stopping either tenant database.
     catalog.pool().close().await;
+    // Even a lookup for an uncached organization must invalidate all pools.
     assert!(matches!(
-        router.get(a, new_secret).await,
+        router.get(id(99), sa).await,
         Err(RouterError::Unavailable)
     ));
     assert!(a3.is_closed());
+    assert!(cached_c.is_closed());
     assert!(a3.acquire().await.is_err());
-    assert_eq!(router.len().await, 2);
+    assert!(cached_c.acquire().await.is_err());
+    assert_eq!(router.len().await, 1);
     drop(borrowed);
     assert!(matches!(
-        router.get(a, new_secret).await,
+        router.get(id(99), sa).await,
         Err(RouterError::Unavailable)
     ));
-    assert_eq!(router.len().await, 1);
-    assert!(matches!(
-        router.get(c, sc).await,
-        Err(RouterError::Unavailable)
-    ));
-    assert!(cached_c.is_closed());
-    assert!(cached_c.acquire().await.is_err());
     assert!(router.is_empty().await);
     router.shutdown().await.unwrap();
     assert!(a3.is_closed());
