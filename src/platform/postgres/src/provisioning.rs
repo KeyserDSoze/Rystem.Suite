@@ -538,40 +538,30 @@ async fn drain_tenant_role(
     if !safe {
         return Err(ProvisioningError::IdentityMismatch);
     }
-    let has_sessions: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
-         WHERE datname=$1 AND usename=$2 AND backend_type='client backend'
-           AND pid<>pg_backend_pid())",
-    )
-    .bind(database)
-    .bind(role)
-    .fetch_one(&mut *tx)
+    // Other users' backend_type can be NULL in pg_stat_activity. Do not
+    // use a privileged-detail filter to decide whether there is work.
+    sqlx::query(&format!(
+        "GRANT {role} TO rsuite_provisioner WITH SET TRUE, INHERIT FALSE, ADMIN FALSE"
+    ))
+    .execute(&mut *tx)
     .await
     .map_err(|_| ProvisioningError::Infrastructure)?;
-    if has_sessions {
-        sqlx::query(&format!(
-            "GRANT {role} TO rsuite_provisioner WITH SET TRUE, INHERIT FALSE, ADMIN FALSE"
-        ))
+    sqlx::query(&format!("SET LOCAL ROLE {role}"))
         .execute(&mut *tx)
         .await
         .map_err(|_| ProvisioningError::Infrastructure)?;
-        sqlx::query(&format!("SET LOCAL ROLE {role}"))
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| ProvisioningError::Infrastructure)?;
-        let drained: bool = sqlx::query_scalar(
-            "SELECT COALESCE(bool_and(pg_terminate_backend(pid, 1000)), true)
-             FROM pg_stat_activity
-             WHERE datname=$1 AND usename=current_user
-               AND backend_type='client backend' AND pid<>pg_backend_pid()",
-        )
-        .bind(database)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|_| ProvisioningError::Infrastructure)?;
-        if !drained {
-            return Err(ProvisioningError::Infrastructure);
-        }
+    let drained: bool = sqlx::query_scalar(
+        "SELECT COALESCE(bool_and(pg_terminate_backend(pid, 1000)), true)
+         FROM pg_stat_activity
+         WHERE datname=$1 AND usename=current_user
+           AND backend_type='client backend' AND pid<>pg_backend_pid()",
+    )
+    .bind(database)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|_| ProvisioningError::Infrastructure)?;
+    if !drained {
+        return Err(ProvisioningError::Infrastructure);
     }
     // Signalling is not transactional; the membership grant is. Never commit it.
     tx.rollback()
@@ -579,8 +569,7 @@ async fn drain_tenant_role(
         .map_err(|_| ProvisioningError::Infrastructure)?;
     let remains: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
-         WHERE datname=$1 AND usename=$2 AND backend_type='client backend'
-           AND pid<>pg_backend_pid())",
+         WHERE datname=$1 AND usename=$2 AND pid<>pg_backend_pid())",
     )
     .bind(database)
     .bind(role)
