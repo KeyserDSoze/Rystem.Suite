@@ -587,10 +587,17 @@ async fn application_roles_isolate_schemas_and_organizations() {
             ("restored".to_owned(), true),
         ]
     );
-    let total: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.tenant_access_intents")
-        .fetch_one(control.pool())
-        .await
-        .unwrap();
+    // Other process fixtures now generate their own lifecycle access intents.
+    // Count both tenants of this contract, not the entire shared catalog.
+    let total: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM identity.tenant_access_intents
+         WHERE organization_id IN ($1::uuid,$2::uuid)",
+    )
+    .bind(a.to_string())
+    .bind(b.to_string())
+    .fetch_one(control.pool())
+    .await
+    .unwrap();
     assert_eq!(total, 6);
     for statement in [
         "SELECT * FROM identity.tenant_access_intents",
