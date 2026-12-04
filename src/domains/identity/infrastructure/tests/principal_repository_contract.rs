@@ -56,12 +56,18 @@ async fn principals_memberships_and_selection_are_isolated() {
         .execute(control.pool())
         .await
         .unwrap();
-        sqlx::query("UPDATE identity.organizations SET lifecycle_state=$2 WHERE id=$1::uuid")
+        sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
             .bind(id.to_string())
-            .bind(state)
             .execute(catalog.pool())
             .await
             .unwrap();
+        if state == "suspended" {
+            sqlx::query("UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id=$1::uuid")
+                .bind(id.to_string())
+                .execute(catalog.pool())
+                .await
+                .unwrap();
+        }
     }
     create_principal(&repo, actor, "fixture-admin", "Admin", actor)
         .await
