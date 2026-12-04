@@ -176,9 +176,10 @@ impl PrivilegedIssuer {
     pub async fn issue(
         &self,
         principal: PrincipalId,
+        approval_id: i64,
         ttl_seconds: u32,
     ) -> Result<PrivilegedProof, IssuanceError> {
-        self.issue_inner(principal, ttl_seconds, false).await
+        self.issue_inner(principal, approval_id, ttl_seconds, false).await
     }
 
     /// Revoke all unrevoked sessions for the current grant and issue a new
@@ -186,31 +187,37 @@ impl PrivilegedIssuer {
     pub async fn rotate(
         &self,
         principal: PrincipalId,
+        approval_id: i64,
         ttl_seconds: u32,
     ) -> Result<PrivilegedProof, IssuanceError> {
-        self.issue_inner(principal, ttl_seconds, true).await
+        self.issue_inner(principal, approval_id, ttl_seconds, true).await
     }
 
     async fn issue_inner(
         &self,
         principal: PrincipalId,
+        approval_id: i64,
         ttl_seconds: u32,
         rotate: bool,
     ) -> Result<PrivilegedProof, IssuanceError> {
         if !(60..=900).contains(&ttl_seconds) {
             return Err(IssuanceError::InvalidLifetime);
         }
+        if approval_id <= 0 {
+            return Err(IssuanceError::Denied);
+        }
         let (id, token, hash) = new_token().map_err(|_| IssuanceError::Unavailable)?;
         // Wait for explicit commit before returning the bearer.
         let mut tx = self.catalog.pool().begin().await.map_err(unavailable)?;
         let outcome: String = sqlx::query_scalar(
-            "SELECT identity.issue_platform_admin_session($1::uuid,$2::uuid,$3,$4,$5)",
+            "SELECT identity.issue_platform_admin_session($1::uuid,$2::uuid,$3,$4,$5,$6)",
         )
         .bind(principal.to_string())
         .bind(&id)
         .bind(hash.as_ref())
         .bind(ttl_seconds as i32)
         .bind(rotate)
+        .bind(approval_id)
         .fetch_one(&mut *tx)
         .await
         .map_err(unavailable)?;
