@@ -177,6 +177,21 @@ async fn credentials_and_sessions_fail_closed() {
     ] {
         assert!(sqlx::query(statement).execute(&grantor_pool).await.is_err());
     }
+    for (after, limit) in [(-1_i64, 1_i32), (0, 0), (0, 101)] {
+        let result = sqlx::query("SELECT * FROM identity.list_pending_platform_admin_approvals($1::uuid,$2,$3)")
+            .bind(principal.to_string())
+            .bind(after)
+            .bind(limit)
+            .fetch_all(&grantor_pool)
+            .await;
+        assert!(
+            matches!(result, Err(sqlx::Error::Database(ref error)) if error.code().as_deref() == Some("22023"))
+        );
+    }
+    assert!(sqlx::query("SELECT * FROM identity.platform_admin_issuance_approvals")
+        .execute(&grantor_pool)
+        .await
+        .is_err());
     grantor_pool.close().await;
     let issuer_pool =
         sqlx::PgPool::connect(&std::env::var("R_SUITE_TEST_ISSUER_CATALOG_URL").unwrap())
@@ -1001,6 +1016,14 @@ async fn credentials_and_sessions_fail_closed() {
         Err(AuthError::InvalidCredentials)
     ));
     let current = svc.login("auth-alice", next, 3600).await.unwrap();
+    let pending_before_disable = grantor
+        .approve(principal, 66, IssuanceOperation::Issue)
+        .await
+        .unwrap();
+    assert_eq!(
+        grantor.list_pending_approvals(principal, 0, 100).await.unwrap()[0].id,
+        pending_before_disable
+    );
     sqlx::query("UPDATE identity.principals SET status='disabled' WHERE id=$1::uuid")
         .bind(principal.to_string())
         .execute(catalog.pool())
@@ -1030,6 +1053,7 @@ async fn credentials_and_sessions_fail_closed() {
             .await,
         Err(LifecycleAdminError::Denied)
     );
+    assert!(grantor.list_pending_approvals(principal, 0, 100).await.unwrap().is_empty());
     assert!(svc.set_password(principal, password, actor).await.is_err());
     assert!(sqlx::query("DELETE FROM identity.authentication_events")
         .execute(catalog.pool())
