@@ -84,6 +84,21 @@ impl AdminCatalogPool {
     }
 }
 
+/// Offline trusted owner tooling only. Never inject into API or workers.
+pub struct OwnerCatalogPool(PgPool);
+
+impl OwnerCatalogPool {
+    pub async fn connect(url: &str) -> Result<Self, CatalogError> {
+        Ok(Self(
+            connect_checked(url, PoolConfig::new(1)?, "rsuite_catalog_owner").await?,
+        ))
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.0
+    }
+}
+
 async fn connect_checked(
     url: &str,
     config: PoolConfig,
