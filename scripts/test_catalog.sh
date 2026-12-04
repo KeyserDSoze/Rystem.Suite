@@ -43,10 +43,11 @@ CREATE ROLE rsuite_catalog_runtime LOGIN PASSWORD 'fixture-runtime-only' NOSUPER
 CREATE ROLE rsuite_catalog_worker LOGIN PASSWORD 'fixture-worker-only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
 CREATE ROLE rsuite_catalog_admin LOGIN PASSWORD 'fixture-admin-only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT;
 CREATE ROLE rsuite_catalog_issuer LOGIN PASSWORD 'fixture-issuer-only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT;
+CREATE ROLE rsuite_catalog_grantor LOGIN PASSWORD 'fixture-grantor-only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT;
 CREATE ROLE rsuite_provisioner LOGIN PASSWORD 'fixture-provisioner-only' NOSUPERUSER CREATEDB CREATEROLE NOREPLICATION NOBYPASSRLS;
 CREATE DATABASE r_suite_shared OWNER rsuite_catalog_owner;
 REVOKE ALL ON DATABASE r_suite_shared FROM PUBLIC;
-GRANT CONNECT ON DATABASE r_suite_shared TO rsuite_catalog_runtime, rsuite_catalog_worker, rsuite_catalog_admin, rsuite_catalog_issuer;
+GRANT CONNECT ON DATABASE r_suite_shared TO rsuite_catalog_runtime, rsuite_catalog_worker, rsuite_catalog_admin, rsuite_catalog_issuer, rsuite_catalog_grantor;
 REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;
 GRANT CONNECT ON DATABASE postgres TO rsuite_provisioner;
 REVOKE CONNECT ON DATABASE template1 FROM PUBLIC;
@@ -60,6 +61,7 @@ set_connection_urls() {
   export R_SUITE_TEST_CATALOG_URL="postgres://rsuite_catalog_runtime:fixture-runtime-only@127.0.0.1:$port/r_suite_shared?sslmode=disable"
   export R_SUITE_TEST_ADMIN_CATALOG_URL="postgres://rsuite_catalog_admin:fixture-admin-only@127.0.0.1:$port/r_suite_shared?sslmode=disable"
   export R_SUITE_TEST_ISSUER_CATALOG_URL="postgres://rsuite_catalog_issuer:fixture-issuer-only@127.0.0.1:$port/r_suite_shared?sslmode=disable"
+  export R_SUITE_TEST_GRANTOR_CATALOG_URL="postgres://rsuite_catalog_grantor:fixture-grantor-only@127.0.0.1:$port/r_suite_shared?sslmode=disable"
 }
 set_connection_urls
 cargo test --locked -p r-suite-postgres --test catalog_contract shared_catalog_migration_and_runtime_permissions -- --ignored --exact
