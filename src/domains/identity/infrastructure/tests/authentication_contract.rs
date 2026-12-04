@@ -361,7 +361,10 @@ async fn credentials_and_sessions_fail_closed() {
             Err(LifecycleAdminError::InvalidTransition)
         );
         let next_path = root.join("rotated");
-        let output = operator(&owner_url, &["rotate", &principal_arg, "600", next_path.to_str().unwrap()]);
+        let output = operator(
+            &owner_url,
+            &["rotate", &principal_arg, "600", next_path.to_str().unwrap()],
+        );
         assert!(output.status.success());
         let next_id = String::from_utf8(output.stdout).unwrap();
         let next_id = next_id.trim();
@@ -730,7 +733,10 @@ async fn issue_admin_session(owner: &sqlx::PgPool, principal: PrincipalId) -> (S
 
 #[cfg(unix)]
 fn operator(url: &str, args: &[&str]) -> std::process::Output {
-    use std::{io::Write, process::{Command, Stdio}};
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
     let mut child = Command::new(env!("CARGO_BIN_EXE_r-suite-privileged-operator"))
         .args(args)
         .stdin(Stdio::piped())
