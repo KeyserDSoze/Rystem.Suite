@@ -273,10 +273,7 @@ impl Provisioner {
 
     /// Explicit trusted repair after catalog reactivation. Restore only
     /// CONNECT for existing legacy and currently entitled application logins.
-    pub async fn restore_active_access(
-        &self,
-        id: OrganizationId,
-    ) -> Result<(), ProvisioningError> {
+    pub async fn restore_active_access(&self, id: OrganizationId) -> Result<(), ProvisioningError> {
         let mut catalog_tx = self
             .catalog
             .begin()
