@@ -925,4 +925,62 @@ async fn application_roles_isolate_schemas_and_organizations() {
             .is_err());
     }
     sqlx::query("SELECT 1").execute(&mut other).await.unwrap();
+    // Archival must supersede an incomplete suspension revocation.
+    sqlx::query("UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id=$1::uuid")
+        .bind(b.to_string())
+        .execute(catalog.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        unavailable.revoke_suspended_access(b).await,
+        Err(ProvisioningError::Infrastructure)
+    ));
+    sqlx::query("UPDATE identity.organizations SET lifecycle_state='archived' WHERE id=$1::uuid")
+        .bind(b.to_string())
+        .execute(catalog.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        provisioner.reconcile_latest_access(b).await.unwrap(),
+        AccessReconcile::Stale
+    );
+    assert!(matches!(
+        provisioner.revoke_suspended_access(b).await,
+        Err(ProvisioningError::NotRoutable)
+    ));
+    assert!(matches!(
+        provisioner.restore_active_access(b).await,
+        Err(ProvisioningError::NotRoutable)
+    ));
+    assert!(matches!(
+        provisioner.revoke_archived_access(unknown).await,
+        Err(ProvisioningError::NotRoutable)
+    ));
+    assert!(matches!(
+        provisioner.revoke_archived_access(a).await,
+        Err(ProvisioningError::NotRoutable)
+    ));
+    sqlx::query("SELECT 1").execute(&mut other).await.unwrap();
+    provisioner.revoke_archived_access(b).await.unwrap();
+    assert!(sqlx::query("SELECT 1").execute(&mut other).await.is_err());
+    let archived_login = admin
+        .clone()
+        .database(DatabaseNames::new(b).database())
+        .username(&Application::Identity.role(b))
+        .password(other_secret);
+    assert!(PgConnection::connect_with(&archived_login).await.is_err());
+    provisioner.revoke_archived_access(b).await.unwrap();
+    let terminal_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM identity.tenant_access_events e
+         JOIN identity.tenant_access_intents i ON i.id=e.intent_id
+         JOIN identity.organizations o ON o.id=e.organization_id
+         WHERE o.id=$1::uuid AND o.lifecycle_state='archived'
+           AND i.lifecycle_generation=o.lifecycle_generation AND e.action='revoked'",
+    )
+    .bind(b.to_string())
+    .fetch_one(control.pool())
+    .await
+    .unwrap();
+    assert_eq!(terminal_events, 2);
+    assert_eq!(restarted.tick().await.unwrap(), AccessTick::Idle);
 }
