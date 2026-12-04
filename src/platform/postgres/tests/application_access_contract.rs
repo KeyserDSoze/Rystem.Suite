@@ -611,4 +611,66 @@ async fn application_roles_isolate_schemas_and_organizations() {
     ] {
         assert!(sqlx::query(statement).execute(control.pool()).await.is_err());
     }
+    // Reconcile only the newest uncertain operation; preserve its history.
+    use r_suite_postgres::provisioning::AccessReconcile;
+    assert_eq!(
+        provisioner.reconcile_latest_access(b).await.unwrap(),
+        AccessReconcile::Idle
+    );
+    assert_eq!(
+        provisioner.reconcile_latest_access(a).await.unwrap(),
+        AccessReconcile::Idle
+    );
+    assert!(matches!(
+        unavailable.restore_active_access(a).await,
+        Err(ProvisioningError::Infrastructure)
+    ));
+    assert_eq!(
+        provisioner.reconcile_latest_access(a).await.unwrap(),
+        AccessReconcile::Applied
+    );
+    assert_eq!(
+        provisioner.reconcile_latest_access(a).await.unwrap(),
+        AccessReconcile::Idle
+    );
+    let recent: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT i.action,e.id IS NOT NULL FROM identity.tenant_access_intents i
+         LEFT JOIN identity.tenant_access_events e ON e.intent_id=i.id
+         WHERE i.organization_id=$1::uuid ORDER BY i.id DESC LIMIT 2",
+    )
+    .bind(a.to_string())
+    .fetch_all(control.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        recent,
+        [("restored".to_owned(), true), ("restored".to_owned(), false)]
+    );
+
+    // A previous restoration cannot authorize access after suspension.
+    assert!(matches!(
+        unavailable.restore_active_access(a).await,
+        Err(ProvisioningError::Infrastructure)
+    ));
+    sqlx::query("UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id=$1::uuid")
+        .bind(a.to_string())
+        .execute(catalog.pool())
+        .await
+        .unwrap();
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.tenant_access_intents")
+        .fetch_one(control.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        provisioner.reconcile_latest_access(a).await.unwrap(),
+        AccessReconcile::Stale
+    );
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.tenant_access_intents")
+        .fetch_one(control.pool())
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+    assert!(router.connect(a, Application::Identity, ri, 1).await.is_err());
+    sqlx::query("SELECT 1").execute(&mut other).await.unwrap();
+    provisioner.revoke_suspended_access(a).await.unwrap();
 }
