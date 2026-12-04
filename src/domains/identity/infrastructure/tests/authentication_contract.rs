@@ -362,6 +362,18 @@ async fn credentials_and_sessions_fail_closed() {
         issuer.issue(principal, selected, 62).await,
         Err(IssuanceError::Denied)
     ));
+    let cancelled_same_scope = grantor
+        .approve(principal, 60, IssuanceOperation::Issue)
+        .await
+        .unwrap();
+    assert!(grantor
+        .cancel_approval(principal, cancelled_same_scope)
+        .await
+        .unwrap());
+    assert!(matches!(
+        issuer.issue(principal, cancelled_same_scope, 60).await,
+        Err(IssuanceError::Denied)
+    ));
     let proof = issuer.issue(principal, selected, 60).await.unwrap();
     assert!(matches!(
         issuer.issue(principal, selected, 60).await,
