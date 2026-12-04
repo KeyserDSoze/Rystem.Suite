@@ -279,6 +279,50 @@ test "$(worker_sql "SELECT count(*) FROM pg_database WHERE datname='rs_org_${fou
 test "$(worker_sql "SELECT has_database_privilege('rs_re_$suffix','rs_org_$suffix','CONNECT')")" = t
 stop_worker
 echo "Real worker terminal archival access reconciliation verified."
+
+# Simulate historical ready denied organizations in this disposable fixture.
+# Only the outbox trigger is disabled, transactionally, by its trusted owner.
+historical_archive=d1d1d1d1-d1d1-d1d1-d1d1-d1d1d1d1d1d1
+historical_suspend=d2d2d2d2-d2d2-d2d2-d2d2-d2d2d2d2d2d2
+catalog_sql "INSERT INTO identity.organizations(id,slug,display_name) VALUES ('$historical_archive','legacy-archive','Legacy archive'),('$historical_suspend','legacy-suspend','Legacy suspend')"
+start_worker
+wait_ready "$historical_archive"
+wait_ready "$historical_suspend"
+stop_worker
+catalog_sql "UPDATE identity.organizations SET lifecycle_state='active' WHERE id='$historical_suspend'"
+docker exec -e PGPASSWORD=fixture-owner-only "$cid" psql -h 127.0.0.1 \
+  -U rsuite_catalog_owner -d r_suite_shared -v ON_ERROR_STOP=1 -Atqc "
+    BEGIN;
+    ALTER TABLE identity.organizations DISABLE TRIGGER enqueue_lifecycle_access;
+    UPDATE identity.organizations SET lifecycle_state='archived' WHERE id='$historical_archive';
+    UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id='$historical_suspend';
+    ALTER TABLE identity.organizations ENABLE TRIGGER enqueue_lifecycle_access;
+    COMMIT;"
+for historical in "$historical_archive" "$historical_suspend"; do
+  test "$(worker_sql "SELECT count(*) FROM identity.lifecycle_access_outbox WHERE organization_id='$historical'")" = 0
+  test "$(worker_sql "SELECT count(*) FROM identity.tenant_access_intents WHERE organization_id='$historical'")" = 0
+  historical_suffix="${historical//-/}"
+  test "$(worker_sql "SELECT has_database_privilege('rs_app_$historical_suffix','rs_org_$historical_suffix','CONNECT')")" = t
+done
+start_worker
+for historical in "$historical_archive" "$historical_suspend"; do
+  historical_generation="$(worker_sql "SELECT lifecycle_generation FROM identity.organizations WHERE id='$historical'")"
+  wait_access "$historical" revoked "$historical_generation"
+  historical_suffix="${historical//-/}"
+  test "$(worker_sql "SELECT has_database_privilege('rs_app_$historical_suffix','rs_org_$historical_suffix','CONNECT')")" = f
+  test "$(worker_sql "SELECT count(*) FROM identity.lifecycle_access_outbox WHERE organization_id='$historical'")" = 0
+done
+stop_worker
+start_worker
+# Wait for two further periodic ticks, then verify history remains unchanged.
+sleep 5
+stop_worker
+for historical in "$historical_archive" "$historical_suspend"; do
+  test "$(worker_sql "SELECT count(*) FROM identity.tenant_access_events WHERE organization_id='$historical' AND action='revoked'")" = 1
+done
+test "$(worker_sql "SELECT has_database_privilege('rs_re_$suffix','rs_org_$suffix','CONNECT')")" = t
+test "$(worker_sql "SELECT count(*) FROM identity.tenant_access_intents WHERE organization_id='$fourth'")" = 0
+echo "Real worker historical denied-tenant recovery and restart verified."
 rm -rf "$secret_dir"
 
 cargo test --locked -p r-i-infrastructure --test principal_repository_contract principals_memberships_and_selection_are_isolated -- --ignored --exact
