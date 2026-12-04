@@ -1,7 +1,7 @@
 use r_suite_postgres::{
     secrets::FileSecrets,
     subscriptions::{SubscriptionTick, SubscriptionWorker},
-    worker::{ProvisioningWorker, RetryConfig, Tick},
+    worker::{AccessTick, AccessWorker, ProvisioningWorker, RetryConfig, Tick},
     PoolConfig, WorkerCatalogPool,
 };
 use sqlx::postgres::PgConnectOptions;
@@ -37,6 +37,7 @@ async fn run() -> Result<(), ()> {
         secrets.clone(),
         RetryConfig::new(5, 300).map_err(|_| ())?,
     );
+    let access = AccessWorker::new(catalog.pool().clone(), cluster.clone());
     let subscriptions = SubscriptionWorker::new(
         catalog.pool().clone(),
         cluster,
@@ -59,8 +60,23 @@ async fn run() -> Result<(), ()> {
     let mut delay = Duration::ZERO;
     loop {
         tokio::select! {
+            biased;
             _ = &mut shutdown => break,
             _ = tokio::time::sleep(delay) => {},
+        }
+        // Revocation and restoration are prioritized. Never cancel an active
+        // tick on shutdown: tenant and catalog effects are not atomic.
+        match access.tick().await {
+            Ok(AccessTick::Applied(id)) => println!("tenant access reconciled: {id}"),
+            Ok(AccessTick::Retry(id)) => println!("tenant access retry scheduled: {id}"),
+            Ok(AccessTick::Stale(id)) => println!("tenant access intent stale: {id}"),
+            Ok(AccessTick::Idle | AccessTick::Busy) => {}
+            Err(_) => eprintln!("tenant access reconciliation unavailable"),
+        }
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            _ = std::future::ready(()) => {},
         }
         delay = match worker.tick().await {
             Ok(Tick::Ready(id)) => {
@@ -77,6 +93,11 @@ async fn run() -> Result<(), ()> {
                 Duration::from_secs(5)
             }
         };
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            _ = std::future::ready(()) => {},
+        }
         match subscriptions.tick().await {
             Ok(SubscriptionTick::Activated(id, app)) => {
                 println!("subscription ready: {id} {}", app.schema());
