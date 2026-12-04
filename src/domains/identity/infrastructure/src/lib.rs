@@ -91,3 +91,5 @@ pub mod authentication;
 pub mod recovery;
 
 pub mod admission;
+
+pub mod privileged_issuance;
