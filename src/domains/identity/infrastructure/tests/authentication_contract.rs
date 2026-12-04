@@ -120,6 +120,34 @@ async fn credentials_and_sessions_fail_closed() {
     assert!(matches!(issuer.issue(principal, 901).await, Err(IssuanceError::InvalidLifetime)));
     assert!(matches!(issuer.issue(actor, 60).await, Err(IssuanceError::Denied)));
     let proof = issuer.issue(principal, 60).await.unwrap();
+    // Failure after the revoke statement must roll back both state and audit.
+    sqlx::query(
+        "CREATE FUNCTION identity.fixture_reject_new_proof() RETURNS trigger
+         LANGUAGE plpgsql AS $ BEGIN RAISE EXCEPTION 'fixture insertion denied'; END; $",
+    )
+    .execute(&owner)
+    .await
+    .unwrap();
+    sqlx::query("CREATE TRIGGER fixture_reject_new_proof BEFORE INSERT ON identity.platform_admin_sessions FOR EACH ROW EXECUTE FUNCTION identity.fixture_reject_new_proof()")
+        .execute(&owner).await.unwrap();
+    assert!(matches!(
+        issuer.rotate(principal, 600).await,
+        Err(IssuanceError::Unavailable)
+    ));
+    sqlx::query("DROP TRIGGER fixture_reject_new_proof ON identity.platform_admin_sessions")
+        .execute(&owner)
+        .await
+        .unwrap();
+    sqlx::query("DROP FUNCTION identity.fixture_reject_new_proof()")
+        .execute(&owner)
+        .await
+        .unwrap();
+    assert_eq!(
+        admin
+            .change_lifecycle(proof.token(), organization, LifecycleCommand::Activate)
+            .await,
+        Err(LifecycleAdminError::InvalidTransition)
+    );
     let rotated = issuer.rotate(principal, 600).await.unwrap();
     assert_ne!(proof.token(), rotated.token());
     assert_eq!(
@@ -130,6 +158,7 @@ async fn credentials_and_sessions_fail_closed() {
         admin.change_lifecycle(rotated.token(), organization, LifecycleCommand::Activate).await,
         Err(LifecycleAdminError::InvalidTransition)
     );
+    assert!(!issuer.revoke(actor, rotated.id()).await.unwrap());
     assert!(issuer.revoke(principal, rotated.id()).await.unwrap());
     assert!(!issuer.revoke(principal, rotated.id()).await.unwrap());
     assert_eq!(
@@ -254,22 +283,16 @@ async fn credentials_and_sessions_fail_closed() {
         assert_eq!(actor_id, &principal.to_string());
         assert_eq!(session_id, &admin_session);
     }
-    sqlx::query("DELETE FROM identity.platform_lifecycle_admins WHERE principal_id=$1::uuid")
-        .bind(principal.to_string())
-        .execute(&owner)
-        .await
-        .unwrap();
+    assert!(issuer.remove_grant(principal).await.unwrap());
+    assert!(!issuer.remove_grant(principal).await.unwrap());
     assert_eq!(
         admin
             .change_lifecycle(&admin_token, organization, LifecycleCommand::Archive)
             .await,
         Err(LifecycleAdminError::Denied)
     );
-    sqlx::query("INSERT INTO identity.platform_lifecycle_admins(principal_id) VALUES($1::uuid)")
-        .bind(principal.to_string())
-        .execute(&owner)
-        .await
-        .unwrap();
+    assert!(issuer.grant(principal).await.unwrap());
+    assert!(!issuer.grant(principal).await.unwrap());
     // Regranting the same principal must not resurrect the former grant's token.
     assert_eq!(
         admin
