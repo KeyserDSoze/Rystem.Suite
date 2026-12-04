@@ -208,10 +208,12 @@ impl Provisioner {
         // Database and role identifiers come only from the immutable UUID and
         // fixed application enum. No credential material enters this command.
         let database = names.database();
-        sqlx::query(&format!("REVOKE CONNECT ON DATABASE {database} FROM PUBLIC"))
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| ProvisioningError::Infrastructure)?;
+        sqlx::query(&format!(
+            "REVOKE CONNECT ON DATABASE {database} FROM PUBLIC"
+        ))
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ProvisioningError::Infrastructure)?;
         let mut roles = vec![names.runtime_role().to_owned()];
         for app in [
             crate::application_access::Application::Identity,
@@ -231,10 +233,12 @@ impl Provisioner {
             if !exists {
                 continue;
             }
-            sqlx::query(&format!("REVOKE CONNECT ON DATABASE {database} FROM {role}"))
-                .execute(&mut *tx)
-                .await
-                .map_err(|_| ProvisioningError::Infrastructure)?;
+            sqlx::query(&format!(
+                "REVOKE CONNECT ON DATABASE {database} FROM {role}"
+            ))
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ProvisioningError::Infrastructure)?;
             let still_allowed: bool = sqlx::query_scalar(
                 "SELECT has_database_privilege($1,current_database(),'CONNECT')",
             )
