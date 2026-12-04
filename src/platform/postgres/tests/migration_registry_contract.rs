@@ -21,6 +21,12 @@ fn registry_has_independent_versions_and_release_target() {
 #[tokio::test]
 #[ignore = "isolated PostgreSQL fixture"]
 async fn upgrade_v1_preserves_data_and_rejects_drift() {
+    // Fixture-only lifecycle transitions; runtime access is tested separately.
+    let lifecycle_owner = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("R_SUITE_TEST_MIGRATION_URL").unwrap())
+        .await
+        .unwrap();
     let catalog = CatalogPool::connect(
         &std::env::var("R_SUITE_TEST_CATALOG_URL").unwrap(),
         PoolConfig::new(4).unwrap(),
@@ -45,7 +51,7 @@ async fn upgrade_v1_preserves_data_and_rejects_drift() {
         .unwrap();
     sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
         .bind(id.to_string())
-        .execute(catalog.pool())
+        .execute(&lifecycle_owner)
         .await
         .unwrap();
     let mut conn =
