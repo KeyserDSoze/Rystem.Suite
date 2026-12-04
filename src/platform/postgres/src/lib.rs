@@ -69,6 +69,21 @@ impl WorkerCatalogPool {
     }
 }
 
+/// Separate trusted control-plane login; no ordinary runtime credentials.
+pub struct AdminCatalogPool(PgPool);
+
+impl AdminCatalogPool {
+    pub async fn connect(url: &str, config: PoolConfig) -> Result<Self, CatalogError> {
+        Ok(Self(
+            connect_checked(url, config, "rsuite_catalog_admin").await?,
+        ))
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.0
+    }
+}
+
 async fn connect_checked(
     url: &str,
     config: PoolConfig,
