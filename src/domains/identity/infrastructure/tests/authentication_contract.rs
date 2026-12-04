@@ -178,20 +178,24 @@ async fn credentials_and_sessions_fail_closed() {
         assert!(sqlx::query(statement).execute(&grantor_pool).await.is_err());
     }
     for (after, limit) in [(-1_i64, 1_i32), (0, 0), (0, 101)] {
-        let result = sqlx::query("SELECT * FROM identity.list_pending_platform_admin_approvals($1::uuid,$2,$3)")
-            .bind(principal.to_string())
-            .bind(after)
-            .bind(limit)
-            .fetch_all(&grantor_pool)
-            .await;
+        let result = sqlx::query(
+            "SELECT * FROM identity.list_pending_platform_admin_approvals($1::uuid,$2,$3)",
+        )
+        .bind(principal.to_string())
+        .bind(after)
+        .bind(limit)
+        .fetch_all(&grantor_pool)
+        .await;
         assert!(
             matches!(result, Err(sqlx::Error::Database(ref error)) if error.code().as_deref() == Some("22023"))
         );
     }
-    assert!(sqlx::query("SELECT * FROM identity.platform_admin_issuance_approvals")
-        .execute(&grantor_pool)
-        .await
-        .is_err());
+    assert!(
+        sqlx::query("SELECT * FROM identity.platform_admin_issuance_approvals")
+            .execute(&grantor_pool)
+            .await
+            .is_err()
+    );
     grantor_pool.close().await;
     let issuer_pool =
         sqlx::PgPool::connect(&std::env::var("R_SUITE_TEST_ISSUER_CATALOG_URL").unwrap())
@@ -225,8 +229,12 @@ async fn credentials_and_sessions_fail_closed() {
             .is_err()
     );
     for pool in [catalog.pool(), admin_catalog.pool()] {
-        assert!(sqlx::query("SELECT * FROM identity.list_pending_platform_admin_approvals(NULL::uuid,0,10)")
-            .execute(pool).await.is_err());
+        assert!(sqlx::query(
+            "SELECT * FROM identity.list_pending_platform_admin_approvals(NULL::uuid,0,10)"
+        )
+        .execute(pool)
+        .await
+        .is_err());
         assert!(
             sqlx::query("SELECT identity.cancel_platform_admin_issuance(NULL::uuid,1)")
                 .execute(pool)
@@ -294,22 +302,38 @@ async fn credentials_and_sessions_fail_closed() {
         .approve(principal, 65, IssuanceOperation::Rotate)
         .await
         .unwrap();
-    let first_page = grantor.list_pending_approvals(principal, 0, 1).await.unwrap();
+    let first_page = grantor
+        .list_pending_approvals(principal, 0, 1)
+        .await
+        .unwrap();
     assert_eq!(first_page.len(), 1);
     assert_eq!(first_page[0].id, approval);
     assert_eq!(first_page[0].ttl_seconds, 60);
     assert_eq!(first_page[0].operation, IssuanceOperation::Issue);
     assert!(first_page[0].expires_at_unix_seconds > 0);
-    let next_page = grantor.list_pending_approvals(principal, approval, 1).await.unwrap();
+    let next_page = grantor
+        .list_pending_approvals(principal, approval, 1)
+        .await
+        .unwrap();
     assert_eq!(next_page.len(), 1);
     assert_eq!(next_page[0].id, other);
     assert_eq!(next_page[0].ttl_seconds, 65);
     assert_eq!(next_page[0].operation, IssuanceOperation::Rotate);
-    assert!(grantor.list_pending_approvals(principal, other, 100).await.unwrap().is_empty());
-    assert!(grantor.list_pending_approvals(actor, 0, 100).await.unwrap().is_empty());
+    assert!(grantor
+        .list_pending_approvals(principal, other, 100)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(grantor
+        .list_pending_approvals(actor, 0, 100)
+        .await
+        .unwrap()
+        .is_empty());
     for (after, limit) in [(-1, 1), (0, 0), (0, 101)] {
         assert!(matches!(
-            grantor.list_pending_approvals(principal, after, limit).await,
+            grantor
+                .list_pending_approvals(principal, after, limit)
+                .await,
             Err(IssuanceError::InvalidPage)
         ));
     }
@@ -335,7 +359,11 @@ async fn credentials_and_sessions_fail_closed() {
     .await
     .unwrap();
     assert_eq!(consumed, proof.id());
-    assert!(grantor.list_pending_approvals(principal, 0, 100).await.unwrap().is_empty());
+    assert!(grantor
+        .list_pending_approvals(principal, 0, 100)
+        .await
+        .unwrap()
+        .is_empty());
     assert!(!grantor.cancel_approval(principal, approval).await.unwrap());
     let cancelled_rotation = grantor
         .approve(principal, 600, IssuanceOperation::Rotate)
@@ -826,7 +854,11 @@ async fn credentials_and_sessions_fail_closed() {
     );
     assert!(grantor.grant(principal).await.unwrap());
     assert!(!grantor.grant(principal).await.unwrap());
-    assert!(grantor.list_pending_approvals(principal, 0, 100).await.unwrap().is_empty());
+    assert!(grantor
+        .list_pending_approvals(principal, 0, 100)
+        .await
+        .unwrap()
+        .is_empty());
     assert!(matches!(
         issuer.issue(principal, 63).await,
         Err(IssuanceError::Denied)
@@ -1021,7 +1053,11 @@ async fn credentials_and_sessions_fail_closed() {
         .await
         .unwrap();
     assert_eq!(
-        grantor.list_pending_approvals(principal, 0, 100).await.unwrap()[0].id,
+        grantor
+            .list_pending_approvals(principal, 0, 100)
+            .await
+            .unwrap()[0]
+            .id,
         pending_before_disable
     );
     sqlx::query("UPDATE identity.principals SET status='disabled' WHERE id=$1::uuid")
@@ -1053,7 +1089,11 @@ async fn credentials_and_sessions_fail_closed() {
             .await,
         Err(LifecycleAdminError::Denied)
     );
-    assert!(grantor.list_pending_approvals(principal, 0, 100).await.unwrap().is_empty());
+    assert!(grantor
+        .list_pending_approvals(principal, 0, 100)
+        .await
+        .unwrap()
+        .is_empty());
     assert!(svc.set_password(principal, password, actor).await.is_err());
     assert!(sqlx::query("DELETE FROM identity.authentication_events")
         .execute(catalog.pool())
