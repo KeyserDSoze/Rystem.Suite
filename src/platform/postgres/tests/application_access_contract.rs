@@ -1,7 +1,7 @@
 use r_i_domain::OrganizationId;
 use r_suite_postgres::{
     application_access::{AccessError, Application, ApplicationAccess, ApplicationRouter},
-    provisioning::{DatabaseNames, Provisioner},
+    provisioning::{DatabaseNames, Provisioner, ProvisioningError},
     CatalogPool, PoolConfig,
 };
 use sqlx::{postgres::PgConnectOptions, Connection, PgConnection};
@@ -355,6 +355,15 @@ async fn application_roles_isolate_schemas_and_organizations() {
         .unwrap()
         .close()
         .await;
+    assert!(matches!(
+        provisioner.revoke_suspended_access(a).await,
+        Err(ProvisioningError::NotRoutable)
+    ));
+    let unknown = OrganizationId::from_bytes([254; 16]).unwrap();
+    assert!(matches!(
+        provisioner.revoke_suspended_access(unknown).await,
+        Err(ProvisioningError::NotRoutable)
+    ));
     sqlx::query("UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id=$1::uuid")
         .bind(a.to_string())
         .execute(catalog.pool())
@@ -365,4 +374,48 @@ async fn application_roles_isolate_schemas_and_organizations() {
         .await
         .is_err());
     assert!(access.enroll(a, Application::Identity, ri).await.is_err());
+    // Catalog denial alone is not a database-level access barrier.
+    let names = DatabaseNames::new(a);
+    let roles = [
+        (names.runtime_role().to_owned(), base),
+        (Application::Identity.role(a), ri),
+        (Application::Mail.role(a), re),
+        (Application::Drive.role(a), rd),
+        (Application::Connect.role(a), rc),
+    ];
+    for (role, secret) in &roles {
+        let options = admin
+            .clone()
+            .database(names.database())
+            .username(role)
+            .password(secret);
+        PgConnection::connect_with(&options)
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+    provisioner.revoke_suspended_access(a).await.unwrap();
+    provisioner.revoke_suspended_access(a).await.unwrap();
+    for (role, secret) in &roles {
+        let options = admin
+            .clone()
+            .database(names.database())
+            .username(role)
+            .password(secret);
+        assert!(PgConnection::connect_with(&options).await.is_err());
+    }
+    PgConnection::connect_with(&admin.clone().database(names.database()))
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    router
+        .connect(b, Application::Identity, other_secret, 1)
+        .await
+        .unwrap()
+        .close()
+        .await;
 }
