@@ -289,6 +289,8 @@ async fn organization_readiness_is_worker_owned() {
         "UPDATE identity.organizations SET provisioning_state='ready' WHERE id=$1::uuid",
         "UPDATE identity.organizations SET schema_version=2 WHERE id=$1::uuid",
         "UPDATE identity.organizations SET schema_last_result='ready' WHERE id=$1::uuid",
+        "UPDATE identity.organizations SET lifecycle_state='archived' WHERE id=$1::uuid",
+        "INSERT INTO identity.organizations(id,slug,display_name,lifecycle_state) SELECT id,'readiness-probe','Probe','pending' FROM identity.organizations WHERE id=$1::uuid AND false",
         "UPDATE identity.organizations SET lifecycle_state='active',provisioning_state='ready',schema_version=2,schema_last_result='ready' WHERE id=$1::uuid",
         "INSERT INTO identity.organizations(id,slug,display_name,provisioning_state) SELECT id,'readiness-probe','Probe','ready' FROM identity.organizations WHERE id=$1::uuid AND false",
         "INSERT INTO identity.organizations(id,slug,display_name,schema_version) SELECT id,'readiness-probe','Probe',2 FROM identity.organizations WHERE id=$1::uuid AND false",
@@ -311,9 +313,13 @@ async fn organization_readiness_is_worker_owned() {
     .await
     .unwrap();
     assert_eq!(after, before);
-    // The catalog must enforce the same transition graph as the aggregate.
+    // The catalog must enforce the graph even for trusted owner maintenance.
+    let mut lifecycle_owner =
+        PgConnection::connect(&env::var("R_SUITE_TEST_MIGRATION_URL").unwrap())
+            .await
+            .unwrap();
     for state in ["active", "suspended"] {
-        let mut tx = conn.begin().await.unwrap();
+        let mut tx = lifecycle_owner.begin().await.unwrap();
         let result =
             sqlx::query("UPDATE identity.organizations SET lifecycle_state=$2 WHERE id=$1::uuid")
                 .bind(id)
@@ -328,7 +334,7 @@ async fn organization_readiness_is_worker_owned() {
     }
     let mut tx = conn.begin().await.unwrap();
     assert_eq!(
-        sqlx::query("UPDATE identity.organizations SET display_name='Probe',lifecycle_state='pending' WHERE id=$1::uuid")
+        sqlx::query("UPDATE identity.organizations SET display_name='Probe' WHERE id=$1::uuid")
             .bind(id).execute(&mut *tx).await.unwrap().rows_affected(),
         1
     );
@@ -355,9 +361,9 @@ async fn organization_readiness_is_worker_owned() {
     assert_eq!(ready, ("ready".into(), CURRENT_VERSION, "ready".into()));
     tx.commit().await.unwrap();
 
-    // Fixture readiness was seeded by the control plane; runtime can now
-    // exercise domain-valid transitions and must reject forbidden edges.
-    let mut tx = runtime.pool().begin().await.unwrap();
+    // Fixture readiness was seeded by the control plane. Owner-only setup
+    // exercises the graph; authenticated runtime commands are tested separately.
+    let mut tx = lifecycle_owner.begin().await.unwrap();
     for (from, to, allowed) in [
         ("pending", "active", true),
         ("active", "pending", false),
