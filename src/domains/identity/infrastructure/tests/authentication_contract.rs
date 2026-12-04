@@ -255,8 +255,14 @@ async fn credentials_and_sessions_fail_closed() {
         assert_eq!(count, 5);
         assert!(fs::read_to_string(&occupied).unwrap() == "sentinel");
         let first_path = root.join("first");
-        let first_id = issuer.issue_to_file(principal, 600, &first_path).await.unwrap();
-        assert_eq!(fs::metadata(&first_path).unwrap().permissions().mode() & 0o777, 0o600);
+        let first_id = issuer
+            .issue_to_file(principal, 600, &first_path)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::metadata(&first_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let first_token = fs::read_to_string(&first_path).unwrap();
         assert_eq!(first_token.len(), 43);
         assert_eq!(
@@ -266,7 +272,10 @@ async fn credentials_and_sessions_fail_closed() {
             Err(LifecycleAdminError::InvalidTransition)
         );
         let next_path = root.join("next");
-        let next_id = issuer.rotate_to_file(principal, 600, &next_path).await.unwrap();
+        let next_id = issuer
+            .rotate_to_file(principal, 600, &next_path)
+            .await
+            .unwrap();
         assert_ne!(first_id, next_id);
         assert_eq!(
             admin
