@@ -79,7 +79,7 @@ mod unix {
         }
     }
 
-    fn read_owner_url() -> Option<String> {
+    fn read_issuer_url() -> Option<String> {
         let stdin = io::stdin();
         if stdin.is_terminal() {
             return None;
@@ -139,7 +139,7 @@ mod unix {
             eprintln!("Expected grant/remove-grant PRINCIPAL, issue/rotate PRINCIPAL TTL ABSOLUTE_FILE, or revoke PRINCIPAL SESSION.");
             return ExitCode::FAILURE;
         };
-        let Some(url) = read_owner_url() else {
+        let Some(url) = read_issuer_url() else {
             return failed();
         };
         let Ok(issuer) = PrivilegedIssuer::connect(&url).await else {
