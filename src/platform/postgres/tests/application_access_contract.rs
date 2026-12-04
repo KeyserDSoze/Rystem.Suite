@@ -401,6 +401,11 @@ async fn application_roles_isolate_schemas_and_organizations() {
     )
     .await
     .unwrap();
+    let unavailable = Provisioner::new(control.pool().clone(), admin.clone().port(1));
+    assert!(matches!(
+        unavailable.revoke_suspended_access(a).await,
+        Err(ProvisioningError::Infrastructure)
+    ));
     // Exercise removal of an accidental PUBLIC grant, not just direct grants.
     sqlx::query(&format!(
         "GRANT CONNECT ON DATABASE {} TO PUBLIC",
@@ -558,6 +563,51 @@ async fn application_roles_isolate_schemas_and_organizations() {
         "INSERT INTO identity.tenant_access_events(organization_id,action,occurred_at) SELECT id,'restored',now() FROM identity.organizations LIMIT 1",
         "INSERT INTO identity.tenant_access_events(id,organization_id,action) OVERRIDING SYSTEM VALUE SELECT 999999,id,'restored' FROM identity.organizations LIMIT 1",
         "INSERT INTO identity.tenant_access_events(organization_id,action) SELECT id,'invalid' FROM identity.organizations LIMIT 1",
+    ] {
+        assert!(sqlx::query(statement).execute(control.pool()).await.is_err());
+    }
+    // An intent without a completion is durable evidence of uncertain outcome.
+    let intents: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT i.action,e.id IS NOT NULL FROM identity.tenant_access_intents i
+         LEFT JOIN identity.tenant_access_events e ON e.intent_id=i.id
+         WHERE i.organization_id=$1::uuid ORDER BY i.id",
+    )
+    .bind(a.to_string())
+    .fetch_all(control.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        intents,
+        [
+            ("revoked".to_owned(), false),
+            ("revoked".to_owned(), true),
+            ("revoked".to_owned(), true),
+            ("restored".to_owned(), false),
+            ("restored".to_owned(), true),
+            ("restored".to_owned(), true),
+        ]
+    );
+    let total: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.tenant_access_intents")
+        .fetch_one(control.pool())
+        .await
+        .unwrap();
+    assert_eq!(total, 6);
+    for statement in [
+        "SELECT * FROM identity.tenant_access_intents",
+        "INSERT INTO identity.tenant_access_intents(organization_id,action) SELECT id,'restored' FROM identity.organizations LIMIT 1",
+    ] {
+        assert!(sqlx::query(statement).execute(catalog.pool()).await.is_err());
+    }
+    for statement in [
+        "UPDATE identity.tenant_access_intents SET action='restored'",
+        "DELETE FROM identity.tenant_access_intents",
+        "TRUNCATE identity.tenant_access_intents",
+        "INSERT INTO identity.tenant_access_intents(organization_id,action,occurred_at) SELECT id,'restored',now() FROM identity.organizations LIMIT 1",
+        "INSERT INTO identity.tenant_access_intents(id,organization_id,action) OVERRIDING SYSTEM VALUE SELECT 999999,id,'restored' FROM identity.organizations LIMIT 1",
+        "INSERT INTO identity.tenant_access_intents(organization_id,action) SELECT id,'invalid' FROM identity.organizations LIMIT 1",
+        "INSERT INTO identity.tenant_access_events(organization_id,action,intent_id) SELECT organization_id,action,intent_id FROM identity.tenant_access_events WHERE intent_id IS NOT NULL LIMIT 1",
+        "INSERT INTO identity.tenant_access_events(organization_id,action,intent_id) SELECT organization_id,'restored',id FROM identity.tenant_access_intents WHERE action='revoked' LIMIT 1",
+        "INSERT INTO identity.tenant_access_events(organization_id,action,intent_id) SELECT o.id,i.action,i.id FROM identity.organizations o CROSS JOIN identity.tenant_access_intents i WHERE o.id<>i.organization_id LIMIT 1",
     ] {
         assert!(sqlx::query(statement).execute(control.pool()).await.is_err());
     }
