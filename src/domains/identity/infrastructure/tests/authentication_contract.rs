@@ -243,6 +243,31 @@ async fn credentials_and_sessions_fail_closed() {
         .execute(catalog.pool())
         .await
         .is_err());
+    let worker = r_suite_postgres::WorkerCatalogPool::connect(
+        &std::env::var("R_SUITE_TEST_WORKER_CATALOG_URL").unwrap(),
+        PoolConfig::new(1).unwrap(),
+    )
+    .await
+    .unwrap();
+    for statement in [
+        "SELECT * FROM identity.platform_lifecycle_admins",
+        "INSERT INTO identity.platform_lifecycle_admins(principal_id) SELECT id FROM identity.principals LIMIT 1",
+        "DELETE FROM identity.platform_lifecycle_admins",
+        "SELECT identity.change_organization_lifecycle(NULL::bytea,NULL::uuid,'active')",
+        "UPDATE identity.organization_lifecycle_admin_events SET to_state='archived'",
+        "DELETE FROM identity.organization_lifecycle_admin_events",
+    ] {
+        assert!(sqlx::query(statement).execute(worker.pool()).await.is_err());
+    }
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM identity.organization_lifecycle_admin_events WHERE organization_id=$1::uuid",
+    )
+    .bind(organization.to_string())
+    .fetch_one(&owner)
+    .await
+    .unwrap();
+    assert_eq!(count, 5);
+    worker.pool().close().await;
     owner.close().await;
     catalog.pool().close().await;
     assert_eq!(
