@@ -441,3 +441,46 @@ pub(crate) fn scram_verifier(secret: &str) -> Result<String, ProvisioningError> 
         STANDARD.encode(server.as_ref())
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scram_generator_rejects_invalid_secrets() {
+        for secret in [
+            String::new(),
+            "a".repeat(31),
+            "a".repeat(129),
+            "é".repeat(16),
+            format!("{} ", "a".repeat(31)),
+            format!("{}'", "a".repeat(31)),
+            format!("{}\n", "a".repeat(31)),
+        ] {
+            assert!(matches!(
+                scram_verifier(&secret),
+                Err(ProvisioningError::InvalidConfiguration)
+            ));
+        }
+    }
+
+    #[test]
+    fn scram_generator_accepts_boundaries_and_uses_independent_salts() {
+        for secret in ["a".repeat(32), "-_".repeat(64)] {
+            let first = scram_verifier(&secret).unwrap();
+            let second = scram_verifier(&secret).unwrap();
+            for verifier in [&first, &second] {
+                let parts: Vec<_> = verifier.split('$').collect();
+                assert_eq!(parts.len(), 3);
+                assert!(parts[0] == "SCRAM-SHA-256");
+                let (iterations, salt) = parts[1].split_once(':').unwrap();
+                assert!(iterations == "32768");
+                assert!(STANDARD.decode(salt).is_ok_and(|bytes| bytes.len() == 16));
+                let (stored, server) = parts[2].split_once(':').unwrap();
+                assert!(STANDARD.decode(stored).is_ok_and(|bytes| bytes.len() == 32));
+                assert!(STANDARD.decode(server).is_ok_and(|bytes| bytes.len() == 32));
+            }
+            assert!(first.split('$').nth(1) != second.split('$').nth(1));
+        }
+    }
+}
