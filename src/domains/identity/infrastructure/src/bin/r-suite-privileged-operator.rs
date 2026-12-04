@@ -11,7 +11,7 @@ fn main() -> std::process::ExitCode {
 mod unix {
     use r_i_domain::principals::PrincipalId;
     use r_i_infrastructure::{
-        privileged_issuance::{PrivilegedGrantAuthority, PrivilegedIssuer},
+        privileged_issuance::{IssuanceOperation, PrivilegedGrantAuthority, PrivilegedIssuer},
         protected_delivery::DeliveryError,
     };
     use std::{
@@ -24,6 +24,7 @@ mod unix {
     enum Operation<'a> {
         Grant(PrincipalId),
         RemoveGrant(PrincipalId),
+        Approve(PrincipalId, u32, IssuanceOperation),
         Issue(PrincipalId, u32, &'a Path),
         Rotate(PrincipalId, u32, &'a Path),
         Revoke(PrincipalId, &'a str),
@@ -60,6 +61,18 @@ mod unix {
         match args {
             [command, _] if command == "grant" => Some(Operation::Grant(principal)),
             [command, _] if command == "remove-grant" => Some(Operation::RemoveGrant(principal)),
+            [command, _, ttl] if matches!(command.as_str(), "approve-issue" | "approve-rotate") => {
+                let ttl = ttl.parse::<u32>().ok()?;
+                if !(60..=900).contains(&ttl) {
+                    return None;
+                }
+                let kind = if command == "approve-issue" {
+                    IssuanceOperation::Issue
+                } else {
+                    IssuanceOperation::Rotate
+                };
+                Some(Operation::Approve(principal, ttl, kind))
+            }
             [command, _, ttl, destination] if matches!(command.as_str(), "issue" | "rotate") => {
                 let ttl = ttl.parse::<u32>().ok()?;
                 let destination = Path::new(destination);
@@ -137,13 +150,26 @@ mod unix {
             return failed();
         };
         let Some(operation) = parse(&args) else {
-            eprintln!("Expected grant/remove-grant PRINCIPAL, issue/rotate PRINCIPAL TTL ABSOLUTE_FILE, or revoke PRINCIPAL SESSION.");
+            eprintln!("Expected grant/remove-grant PRINCIPAL, approve-issue/approve-rotate PRINCIPAL TTL, issue/rotate PRINCIPAL TTL ABSOLUTE_FILE, or revoke PRINCIPAL SESSION.");
             return ExitCode::FAILURE;
         };
         let Some(url) = read_catalog_url() else {
             return failed();
         };
         let result = match operation {
+            Operation::Approve(principal, ttl, kind) => {
+                let Ok(grantor) = PrivilegedGrantAuthority::connect(&url).await else {
+                    return failed();
+                };
+                drop(url);
+                return match grantor.approve(principal, ttl, kind).await {
+                    Ok(id) => {
+                        println!("{id}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(_) => failed(),
+                };
+            }
             Operation::Grant(principal) | Operation::RemoveGrant(principal) => {
                 let Ok(grantor) = PrivilegedGrantAuthority::connect(&url).await else {
                     return failed();
