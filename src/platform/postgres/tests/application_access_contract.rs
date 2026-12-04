@@ -679,4 +679,92 @@ async fn application_roles_isolate_schemas_and_organizations() {
         .is_err());
     sqlx::query("SELECT 1").execute(&mut other).await.unwrap();
     provisioner.revoke_suspended_access(a).await.unwrap();
+    // An old restore must not survive an active -> suspended -> active cycle.
+    sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
+        .bind(a.to_string())
+        .execute(catalog.pool())
+        .await
+        .unwrap();
+    let generation: i64 = sqlx::query_scalar(
+        "SELECT lifecycle_generation FROM identity.organizations WHERE id=$1::uuid",
+    )
+    .bind(a.to_string())
+    .fetch_one(catalog.pool())
+    .await
+    .unwrap();
+    assert!(matches!(
+        unavailable.restore_active_access(a).await,
+        Err(ProvisioningError::Infrastructure)
+    ));
+    for state in ["suspended", "active"] {
+        sqlx::query("UPDATE identity.organizations SET lifecycle_state=$2 WHERE id=$1::uuid")
+            .bind(a.to_string())
+            .bind(state)
+            .execute(catalog.pool())
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE identity.organizations SET display_name=display_name WHERE id=$1::uuid")
+        .bind(a.to_string())
+        .execute(catalog.pool())
+        .await
+        .unwrap();
+    let current: i64 = sqlx::query_scalar(
+        "SELECT lifecycle_generation FROM identity.organizations WHERE id=$1::uuid",
+    )
+    .bind(a.to_string())
+    .fetch_one(catalog.pool())
+    .await
+    .unwrap();
+    assert_eq!(current, generation + 2);
+    for pool in [catalog.pool(), control.pool()] {
+        assert!(sqlx::query("UPDATE identity.organizations SET lifecycle_generation=0 WHERE id=$1::uuid")
+            .bind(a.to_string())
+            .execute(pool)
+            .await
+            .is_err());
+    }
+    assert!(sqlx::query("INSERT INTO identity.tenant_access_intents(organization_id,action,lifecycle_generation) VALUES($1::uuid,'restored',0)")
+        .bind(a.to_string())
+        .execute(control.pool())
+        .await
+        .is_err());
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.tenant_access_intents")
+        .fetch_one(control.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        provisioner.reconcile_latest_access(a).await.unwrap(),
+        AccessReconcile::Stale
+    );
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.tenant_access_intents")
+        .fetch_one(control.pool())
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+    for (role, _) in &roles {
+        let allowed: bool =
+            sqlx::query_scalar("SELECT has_database_privilege($1,current_database(),'CONNECT')")
+                .bind(role)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert!(!allowed);
+    }
+    provisioner.restore_active_access(a).await.unwrap();
+    let stamped: i64 = sqlx::query_scalar(
+        "SELECT lifecycle_generation FROM identity.tenant_access_intents
+         WHERE organization_id=$1::uuid ORDER BY id DESC LIMIT 1",
+    )
+    .bind(a.to_string())
+    .fetch_one(control.pool())
+    .await
+    .unwrap();
+    assert_eq!(stamped, current);
+    router
+        .connect(a, Application::Identity, ri, 1)
+        .await
+        .unwrap()
+        .close()
+        .await;
 }
