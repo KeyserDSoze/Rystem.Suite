@@ -200,6 +200,43 @@ test "$(catalog_sql "SELECT count(*) FROM subscriptions.organization_subscriptio
 test "$(catalog_sql "SELECT count(*) FROM subscriptions.activation_events WHERE organization_id='$second' AND product='mail' AND event='activated'")" = 1
 test "$(catalog_sql "SELECT count(*) FROM pg_roles WHERE rolname='rs_rd_$suffix'")" = 0
 echo "Real worker automatically provisioned only the approved Free mail product."
+
+# Real process must reconcile access intents with its existing worker identity.
+worker_sql() {
+  docker exec -e PGPASSWORD=fixture-worker-only "$cid" psql -h 127.0.0.1 \
+    -U rsuite_catalog_worker -d r_suite_shared -v ON_ERROR_STOP=1 -Atqc "$1"
+}
+wait_access() {
+  local org="$1" action="$2" generation="$3"
+  for i in {1..45}; do
+    kill -0 "$worker_pid" || return 1
+    if [ "$(worker_sql "SELECT count(*) FROM identity.tenant_access_events e JOIN identity.tenant_access_intents i ON i.id=e.intent_id WHERE e.organization_id='$org' AND e.action='$action' AND i.lifecycle_generation=$generation")" = 1 ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+catalog_sql "UPDATE identity.organizations SET lifecycle_state='active' WHERE id='$first'"
+first_suffix="${first//-/}"
+test "$(worker_sql "SELECT has_database_privilege('rs_app_$first_suffix','rs_org_$first_suffix','CONNECT')")" = t
+catalog_sql "UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id='$first'"
+generation="$(worker_sql "SELECT lifecycle_generation FROM identity.organizations WHERE id='$first'")"
+worker_sql "INSERT INTO identity.tenant_access_intents(organization_id,action) VALUES('$first','revoked')"
+start_worker
+wait_access "$first" revoked "$generation"
+test "$(worker_sql "SELECT has_database_privilege('rs_app_$first_suffix','rs_org_$first_suffix','CONNECT')")" = f
+test "$(worker_sql "SELECT has_database_privilege('rs_app_$suffix','rs_org_$suffix','CONNECT')")" = t
+stop_worker
+catalog_sql "UPDATE identity.organizations SET lifecycle_state='active' WHERE id='$first'"
+generation="$(worker_sql "SELECT lifecycle_generation FROM identity.organizations WHERE id='$first'")"
+worker_sql "INSERT INTO identity.tenant_access_intents(organization_id,action) VALUES('$first','restored')"
+start_worker
+wait_access "$first" restored "$generation"
+test "$(worker_sql "SELECT has_database_privilege('rs_app_$first_suffix','rs_org_$first_suffix','CONNECT')")" = t
+test "$(worker_sql "SELECT has_database_privilege('rs_re_$suffix','rs_org_$suffix','CONNECT')")" = t
+stop_worker
+echo "Real worker access reconciliation, restart and SIGTERM verified."
 rm -rf "$secret_dir"
 
 cargo test --locked -p r-i-infrastructure --test principal_repository_contract principals_memberships_and_selection_are_isolated -- --ignored --exact
