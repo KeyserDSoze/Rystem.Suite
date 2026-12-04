@@ -769,9 +769,10 @@ async fn application_roles_isolate_schemas_and_organizations() {
         .unwrap()
         .close()
         .await;
-    use r_suite_postgres::worker::{AccessTick, AccessWorker};
-    let worker = AccessWorker::new(control.pool().clone(), admin.clone());
-    let broken = AccessWorker::new(control.pool().clone(), admin.clone().port(1));
+    use r_suite_postgres::worker::{AccessTick, AccessWorker, RetryConfig};
+    let retry = RetryConfig::new(300, 450).unwrap();
+    let worker = AccessWorker::with_retry(control.pool().clone(), admin.clone(), retry);
+    let broken = AccessWorker::with_retry(control.pool().clone(), admin.clone().port(1), retry);
     assert_eq!(worker.tick().await.unwrap(), AccessTick::Idle);
 
     // An obsolete latest intent cannot be selected, even after an ABA cycle.
@@ -821,7 +822,97 @@ async fn application_roles_isolate_schemas_and_organizations() {
         .password(ri);
     assert!(PgConnection::connect_with(&blocked).await.is_err());
     sqlx::query("SELECT 1").execute(&mut other).await.unwrap();
-    assert_eq!(worker.tick().await.unwrap(), AccessTick::Applied(b));
-    assert_eq!(worker.tick().await.unwrap(), AccessTick::Idle);
+    // Cooldown is persistent, even when the worker process is recreated.
+    let restarted = AccessWorker::with_retry(control.pool().clone(), admin.clone(), retry);
+    assert_eq!(restarted.tick().await.unwrap(), AccessTick::Idle);
+    let schedule: (i32, bool, f64) = sqlx::query_as(
+        "SELECT attempts,next_attempt_at>clock_timestamp(),
+                extract(epoch FROM next_attempt_at-updated_at)::float8
+         FROM identity.tenant_access_schedule WHERE organization_id=$1::uuid",
+    )
+    .bind(b.to_string())
+    .fetch_one(control.pool())
+    .await
+    .unwrap();
+    assert_eq!(schedule, (1, true, 300.0));
+    sqlx::query("UPDATE identity.tenant_access_schedule SET next_attempt_at=clock_timestamp()-interval '1 second' WHERE organization_id=$1::uuid")
+        .bind(b.to_string())
+        .execute(control.pool())
+        .await
+        .unwrap();
+    assert_eq!(broken.tick().await.unwrap(), AccessTick::Retry(b));
+    let capped: (i32, f64) = sqlx::query_as(
+        "SELECT attempts,extract(epoch FROM next_attempt_at-updated_at)::float8
+         FROM identity.tenant_access_schedule WHERE organization_id=$1::uuid",
+    )
+    .bind(b.to_string())
+    .fetch_one(control.pool())
+    .await
+    .unwrap();
+    assert_eq!(capped, (2, 450.0));
+    assert_eq!(restarted.tick().await.unwrap(), AccessTick::Idle);
+    sqlx::query("UPDATE identity.tenant_access_schedule SET next_attempt_at=clock_timestamp()-interval '1 second' WHERE organization_id=$1::uuid")
+        .bind(b.to_string())
+        .execute(control.pool())
+        .await
+        .unwrap();
+    assert_eq!(restarted.tick().await.unwrap(), AccessTick::Applied(b));
+    let cleared: (i32, bool) = sqlx::query_as(
+        "SELECT attempts,next_attempt_at IS NULL FROM identity.tenant_access_schedule
+         WHERE organization_id=$1::uuid",
+    )
+    .bind(b.to_string())
+    .fetch_one(control.pool())
+    .await
+    .unwrap();
+    assert_eq!(cleared, (0, true));
+    assert_eq!(restarted.tick().await.unwrap(), AccessTick::Idle);
+
+    // Old-generation cooldown cannot suppress a current-generation attempt.
+    assert!(matches!(
+        unavailable.restore_active_access(b).await,
+        Err(ProvisioningError::Infrastructure)
+    ));
+    assert_eq!(broken.tick().await.unwrap(), AccessTick::Retry(b));
+    for state in ["suspended", "active"] {
+        sqlx::query("UPDATE identity.organizations SET lifecycle_state=$2 WHERE id=$1::uuid")
+            .bind(b.to_string())
+            .bind(state)
+            .execute(catalog.pool())
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        unavailable.restore_active_access(b).await,
+        Err(ProvisioningError::Infrastructure)
+    ));
+    assert_eq!(restarted.tick().await.unwrap(), AccessTick::Applied(b));
+    assert_eq!(restarted.tick().await.unwrap(), AccessTick::Idle);
+    let old_cooldown: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM identity.tenant_access_schedule s
+         JOIN identity.organizations o ON o.id=s.organization_id
+         WHERE s.organization_id=$1::uuid AND s.lifecycle_generation<o.lifecycle_generation
+           AND s.attempts=1 AND s.next_attempt_at>clock_timestamp())",
+    )
+    .bind(b.to_string())
+    .fetch_one(control.pool())
+    .await
+    .unwrap();
+    assert!(old_cooldown);
+    for statement in [
+        "SELECT * FROM identity.tenant_access_schedule",
+        "UPDATE identity.tenant_access_schedule SET attempts=0",
+        "INSERT INTO identity.tenant_access_schedule(organization_id,lifecycle_generation,attempts) SELECT id,lifecycle_generation,0 FROM identity.organizations LIMIT 1",
+    ] {
+        assert!(sqlx::query(statement).execute(catalog.pool()).await.is_err());
+    }
+    for statement in [
+        "UPDATE identity.tenant_access_schedule SET lifecycle_generation=0",
+        "UPDATE identity.tenant_access_schedule SET organization_id=organization_id",
+        "DELETE FROM identity.tenant_access_schedule",
+        "TRUNCATE identity.tenant_access_schedule",
+    ] {
+        assert!(sqlx::query(statement).execute(control.pool()).await.is_err());
+    }
     sqlx::query("SELECT 1").execute(&mut other).await.unwrap();
 }
