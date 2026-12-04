@@ -25,6 +25,7 @@ mod unix {
         Grant(PrincipalId),
         RemoveGrant(PrincipalId),
         Approve(PrincipalId, u32, IssuanceOperation),
+        CancelApproval(PrincipalId, i64),
         Issue(PrincipalId, u32, &'a Path),
         Rotate(PrincipalId, u32, &'a Path),
         Revoke(PrincipalId, &'a str),
@@ -61,6 +62,13 @@ mod unix {
         match args {
             [command, _] if command == "grant" => Some(Operation::Grant(principal)),
             [command, _] if command == "remove-grant" => Some(Operation::RemoveGrant(principal)),
+            [command, _, id] if command == "cancel-approval" => {
+                let id = id.parse::<i64>().ok()?;
+                if id <= 0 {
+                    return None;
+                }
+                Some(Operation::CancelApproval(principal, id))
+            }
             [command, _, ttl] if matches!(command.as_str(), "approve-issue" | "approve-rotate") => {
                 let ttl = ttl.parse::<u32>().ok()?;
                 if !(60..=900).contains(&ttl) {
@@ -150,13 +158,20 @@ mod unix {
             return failed();
         };
         let Some(operation) = parse(&args) else {
-            eprintln!("Expected grant/remove-grant PRINCIPAL, approve-issue/approve-rotate PRINCIPAL TTL, issue/rotate PRINCIPAL TTL ABSOLUTE_FILE, or revoke PRINCIPAL SESSION.");
+            eprintln!("Expected grant/remove-grant PRINCIPAL, approve-issue/approve-rotate PRINCIPAL TTL, cancel-approval PRINCIPAL APPROVAL_ID, issue/rotate PRINCIPAL TTL ABSOLUTE_FILE, or revoke PRINCIPAL SESSION.");
             return ExitCode::FAILURE;
         };
         let Some(url) = read_catalog_url() else {
             return failed();
         };
         let result = match operation {
+            Operation::CancelApproval(principal, id) => {
+                let Ok(grantor) = PrivilegedGrantAuthority::connect(&url).await else {
+                    return failed();
+                };
+                drop(url);
+                grantor.cancel_approval(principal, id).await
+            }
             Operation::Approve(principal, ttl, kind) => {
                 let Ok(grantor) = PrivilegedGrantAuthority::connect(&url).await else {
                     return failed();
