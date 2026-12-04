@@ -293,6 +293,107 @@ async fn credentials_and_sessions_fail_closed() {
         assert!(issuer.revoke(principal, &next_id).await.unwrap());
         fs::remove_dir_all(&root).unwrap();
     }
+    #[cfg(unix)]
+    {
+        use std::{fs, os::unix::fs::DirBuilderExt};
+        let root = std::env::temp_dir().join(format!("rsuite-operator-{}", rotated.id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let principal_arg = principal.to_string();
+        let owner_url = std::env::var("R_SUITE_TEST_MIGRATION_URL").unwrap();
+        let path = root.join("proof");
+        let path_arg = path.to_str().unwrap();
+        let before: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM identity.platform_admin_issuance_events WHERE principal_id=$1::uuid",
+        )
+        .bind(&principal_arg)
+        .fetch_one(&owner)
+        .await
+        .unwrap();
+        for var in [
+            "R_SUITE_TEST_CATALOG_URL",
+            "R_SUITE_TEST_ADMIN_CATALOG_URL",
+            "R_SUITE_TEST_WORKER_CATALOG_URL",
+        ] {
+            let url = std::env::var(var).unwrap();
+            let output = operator(&url, &["issue", &principal_arg, "600", path_arg]);
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            assert!(!path.exists());
+        }
+        for args in [
+            vec!["grant", "not-a-uuid"],
+            vec!["issue", &principal_arg, "901", path_arg],
+            vec!["issue", &principal_arg, "600", "relative"],
+            vec!["grant", &principal_arg, "unexpected"],
+        ] {
+            let output = operator(&owner_url, &args);
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+        }
+        let after: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM identity.platform_admin_issuance_events WHERE principal_id=$1::uuid",
+        )
+        .bind(&principal_arg)
+        .fetch_one(&owner)
+        .await
+        .unwrap();
+        assert_eq!(before, after);
+        let output = operator(&owner_url, &["remove-grant", &principal_arg]);
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"changed\n");
+        let denied = operator(&owner_url, &["issue", &principal_arg, "600", path_arg]);
+        assert!(!denied.status.success());
+        assert!(!path.exists());
+        let output = operator(&owner_url, &["grant", &principal_arg]);
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"changed\n");
+        let output = operator(&owner_url, &["issue", &principal_arg, "600", path_arg]);
+        assert!(output.status.success());
+        let session = String::from_utf8(output.stdout).unwrap();
+        let session = session.trim();
+        assert_eq!(session.len(), 36);
+        let token = fs::read_to_string(&path).unwrap();
+        assert!(!session.contains(&token));
+        assert_eq!(
+            admin
+                .change_lifecycle(&token, organization, LifecycleCommand::Activate)
+                .await,
+            Err(LifecycleAdminError::InvalidTransition)
+        );
+        let next_path = root.join("rotated");
+        let output = operator(&owner_url, &["rotate", &principal_arg, "600", next_path.to_str().unwrap()]);
+        assert!(output.status.success());
+        let next_id = String::from_utf8(output.stdout).unwrap();
+        let next_id = next_id.trim();
+        let next_token = fs::read_to_string(&next_path).unwrap();
+        assert!(!next_id.contains(&next_token));
+        assert_ne!(session, next_id);
+        assert_eq!(
+            admin
+                .change_lifecycle(&token, organization, LifecycleCommand::Activate)
+                .await,
+            Err(LifecycleAdminError::Denied)
+        );
+        assert_eq!(
+            admin
+                .change_lifecycle(&next_token, organization, LifecycleCommand::Activate)
+                .await,
+            Err(LifecycleAdminError::InvalidTransition)
+        );
+        let output = operator(&owner_url, &["revoke", &principal_arg, next_id]);
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"changed\n");
+        let output = operator(&owner_url, &["revoke", &principal_arg, next_id]);
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"unchanged\n");
+        assert_eq!(
+            admin
+                .change_lifecycle(&next_token, organization, LifecycleCommand::Activate)
+                .await,
+            Err(LifecycleAdminError::Denied)
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
     let (admin_session, admin_token) = issue_admin_session(&owner, principal).await;
     assert_eq!(
         admin
@@ -625,4 +726,22 @@ async fn issue_admin_session(owner: &sqlx::PgPool, principal: PrincipalId) -> (S
     .await
     .unwrap();
     (id, URL_SAFE_NO_PAD.encode(secret))
+}
+
+#[cfg(unix)]
+fn operator(url: &str, args: &[&str]) -> std::process::Output {
+    use std::{io::Write, process::{Command, Stdio}};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_r-suite-privileged-operator"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // An invalid command may exit before reading stdin.
+    let _ = child.stdin.take().unwrap().write_all(url.as_bytes());
+    let output = child.wait_with_output().unwrap();
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(url));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(url));
+    output
 }
