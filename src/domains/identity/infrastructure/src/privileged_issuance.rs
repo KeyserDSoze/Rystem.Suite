@@ -3,7 +3,7 @@
 
 use crate::authentication::new_token;
 use r_i_domain::principals::PrincipalId;
-use r_suite_postgres::IssuerCatalogPool;
+use r_suite_postgres::{GrantorCatalogPool, IssuerCatalogPool};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IssuanceError {
@@ -28,14 +28,15 @@ impl PrivilegedProof {
     }
 }
 
-pub struct PrivilegedIssuer {
-    catalog: IssuerCatalogPool,
+/// Trusted grant management is separate from bearer issuance.
+pub struct PrivilegedGrantAuthority {
+    catalog: GrantorCatalogPool,
 }
 
-impl PrivilegedIssuer {
+impl PrivilegedGrantAuthority {
     pub async fn connect(url: &str) -> Result<Self, IssuanceError> {
         Ok(Self {
-            catalog: IssuerCatalogPool::connect(url)
+            catalog: GrantorCatalogPool::connect(url)
                 .await
                 .map_err(|_| IssuanceError::Unavailable)?,
         })
@@ -60,6 +61,20 @@ impl PrivilegedIssuer {
                 .await
                 .map_err(unavailable)?;
         changed(&outcome)
+    }
+}
+
+pub struct PrivilegedIssuer {
+    catalog: IssuerCatalogPool,
+}
+
+impl PrivilegedIssuer {
+    pub async fn connect(url: &str) -> Result<Self, IssuanceError> {
+        Ok(Self {
+            catalog: IssuerCatalogPool::connect(url)
+                .await
+                .map_err(|_| IssuanceError::Unavailable)?,
+        })
     }
 
     pub async fn issue(
