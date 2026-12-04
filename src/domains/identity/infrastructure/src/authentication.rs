@@ -363,21 +363,25 @@ impl LifecycleAdministration for AuthService {
             LifecycleCommand::Suspend => "suspended",
             LifecycleCommand::Archive => "archived",
         };
-        let outcome: String = sqlx::query_scalar(
-            "SELECT identity.change_organization_lifecycle($1,$2::uuid,$3)",
-        )
-        .bind(hash.as_ref())
-        .bind(organization.to_string())
-        .bind(target)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|error| {
-            if error.as_database_error().and_then(|db| db.code()).as_deref() == Some("23514") {
-                LifecycleAdminError::InvalidTransition
-            } else {
-                LifecycleAdminError::Unavailable
-            }
-        })?;
+        let outcome: String =
+            sqlx::query_scalar("SELECT identity.change_organization_lifecycle($1,$2::uuid,$3)")
+                .bind(hash.as_ref())
+                .bind(organization.to_string())
+                .bind(target)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|error| {
+                    if error
+                        .as_database_error()
+                        .and_then(|db| db.code())
+                        .as_deref()
+                        == Some("23514")
+                    {
+                        LifecycleAdminError::InvalidTransition
+                    } else {
+                        LifecycleAdminError::Unavailable
+                    }
+                })?;
         match outcome.as_str() {
             "applied" => Ok(true),
             "unchanged" => Ok(false),
