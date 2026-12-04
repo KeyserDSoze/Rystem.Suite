@@ -17,6 +17,12 @@ fn seat_limit_supports_free_unlimited_and_bounded_quotas() {
 #[tokio::test]
 #[ignore = "isolated PostgreSQL fixture"]
 async fn licenses_enforce_membership_subscription_and_concurrent_seats() {
+    // Fixture-only lifecycle transitions; runtime access is tested separately.
+    let lifecycle_owner = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("R_SUITE_TEST_MIGRATION_URL").unwrap())
+        .await
+        .unwrap();
     let catalog = CatalogPool::connect(
         &std::env::var("R_SUITE_TEST_CATALOG_URL").unwrap(),
         PoolConfig::new(4).unwrap(),
@@ -51,7 +57,7 @@ async fn licenses_enforce_membership_subscription_and_concurrent_seats() {
             .bind(id.to_string()).bind(CURRENT_VERSION).execute(control.pool()).await.unwrap();
         sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
             .bind(id.to_string())
-            .execute(catalog.pool())
+            .execute(&lifecycle_owner)
             .await
             .unwrap();
     }
@@ -148,13 +154,13 @@ async fn licenses_enforce_membership_subscription_and_concurrent_seats() {
     assert!(service.grant(a, app, loser, actor).await.unwrap());
     sqlx::query("UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id=$1::uuid")
         .bind(a.to_string())
-        .execute(catalog.pool())
+        .execute(&lifecycle_owner)
         .await
         .unwrap();
     assert!(!service.can_use(a, app, loser).await.unwrap());
     sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
         .bind(a.to_string())
-        .execute(catalog.pool())
+        .execute(&lifecycle_owner)
         .await
         .unwrap();
     sqlx::query("UPDATE subscriptions.organization_subscriptions SET state='disabled',last_result='disabled' WHERE organization_id=$1::uuid AND product='mail'")
