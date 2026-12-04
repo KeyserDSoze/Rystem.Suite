@@ -197,6 +197,8 @@ async fn credentials_and_sessions_fail_closed() {
         "SELECT * FROM identity.platform_admin_issuance_approvals",
         "UPDATE identity.platform_admin_issuance_approvals SET consumed_session_id=NULL",
         "SELECT identity.approve_platform_admin_issuance(NULL::uuid,60,false)",
+        "SELECT identity.cancel_platform_admin_issuance(NULL::uuid,1)",
+        "UPDATE identity.platform_admin_issuance_approvals SET cancelled_at=NULL",
     ] {
         assert!(sqlx::query(statement).execute(&issuer_pool).await.is_err());
     }
@@ -207,6 +209,8 @@ async fn credentials_and_sessions_fail_closed() {
             .is_err()
     );
     for pool in [catalog.pool(), admin_catalog.pool()] {
+        assert!(sqlx::query("SELECT identity.cancel_platform_admin_issuance(NULL::uuid,1)")
+            .execute(pool).await.is_err());
         assert!(
             sqlx::query("SELECT identity.manage_platform_admin_grant(NULL::uuid,true)")
                 .execute(pool)
@@ -243,6 +247,23 @@ async fn credentials_and_sessions_fail_closed() {
         issuer.issue(principal, 61).await,
         Err(IssuanceError::Denied)
     ));
+    assert!(!grantor.cancel_approval(principal, expired).await.unwrap());
+    let cancelled = grantor
+        .approve(principal, 62, IssuanceOperation::Issue)
+        .await
+        .unwrap();
+    assert!(!grantor.cancel_approval(actor, cancelled).await.unwrap());
+    assert!(grantor.cancel_approval(principal, cancelled).await.unwrap());
+    assert!(!grantor.cancel_approval(principal, cancelled).await.unwrap());
+    let cancellation: (String, bool) = sqlx::query_as(
+        "SELECT cancelled_by_role, cancelled_at IS NOT NULL AND consumed_session_id IS NULL
+         FROM identity.platform_admin_issuance_approvals WHERE id=$1",
+    )
+    .bind(cancelled)
+    .fetch_one(&owner)
+    .await
+    .unwrap();
+    assert_eq!(cancellation, ("rsuite_catalog_grantor".to_owned(), true));
     let approval = grantor
         .approve(principal, 60, IssuanceOperation::Issue)
         .await
@@ -268,6 +289,16 @@ async fn credentials_and_sessions_fail_closed() {
     .await
     .unwrap();
     assert_eq!(consumed, proof.id());
+    assert!(!grantor.cancel_approval(principal, approval).await.unwrap());
+    let cancelled_rotation = grantor
+        .approve(principal, 600, IssuanceOperation::Rotate)
+        .await
+        .unwrap();
+    assert!(grantor.cancel_approval(principal, cancelled_rotation).await.unwrap());
+    assert!(matches!(
+        issuer.rotate(principal, 600).await,
+        Err(IssuanceError::Denied)
+    ));
     let rotation_approval = grantor
         .approve(principal, 600, IssuanceOperation::Rotate)
         .await
@@ -527,6 +558,21 @@ async fn credentials_and_sessions_fail_closed() {
         assert!(!path.exists());
         let denied = operator(&issuer_url, &["approve-issue", &principal_arg, "600"]);
         assert!(!denied.status.success());
+        let cancelled = operator(&grantor_url, &["approve-issue", &principal_arg, "600"]);
+        assert!(cancelled.status.success());
+        let cancellation_id = String::from_utf8(cancelled.stdout).unwrap();
+        let cancellation_id = cancellation_id.trim();
+        let denied = operator(&issuer_url, &["cancel-approval", &principal_arg, cancellation_id]);
+        assert!(!denied.status.success());
+        let cancelled = operator(&grantor_url, &["cancel-approval", &principal_arg, cancellation_id]);
+        assert!(cancelled.status.success());
+        assert_eq!(cancelled.stdout, b"changed\n");
+        let repeated = operator(&grantor_url, &["cancel-approval", &principal_arg, cancellation_id]);
+        assert!(repeated.status.success());
+        assert_eq!(repeated.stdout, b"unchanged\n");
+        let denied = operator(&issuer_url, &["issue", &principal_arg, "600", path_arg]);
+        assert!(!denied.status.success());
+        assert!(!path.exists());
         let approved = operator(&grantor_url, &["approve-issue", &principal_arg, "600"]);
         assert!(approved.status.success());
         assert!(
@@ -695,7 +741,7 @@ async fn credentials_and_sessions_fail_closed() {
         assert_eq!(actor_id, &principal.to_string());
         assert_eq!(session_id, &admin_session);
     }
-    grantor
+    let former_grant_approval = grantor
         .approve(principal, 63, IssuanceOperation::Issue)
         .await
         .unwrap();
@@ -733,6 +779,37 @@ async fn credentials_and_sessions_fail_closed() {
     .await
     .unwrap();
     assert_eq!(grantor_events, if cfg!(unix) { 4 } else { 2 });
+    assert!(!grantor.cancel_approval(principal, former_grant_approval).await.unwrap());
+    // Two independent logins race on one current approval. Exactly one wins.
+    let racing = grantor
+        .approve(principal, 64, IssuanceOperation::Issue)
+        .await
+        .unwrap();
+    let (cancellation, issuance) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        async {
+            tokio::join!(grantor.cancel_approval(principal, racing), issuer.issue(principal, 64))
+        },
+    )
+    .await
+    .unwrap();
+    let cancelled = cancellation.unwrap();
+    let state: (bool, bool) = sqlx::query_as(
+        "SELECT cancelled_at IS NOT NULL, consumed_session_id IS NOT NULL
+         FROM identity.platform_admin_issuance_approvals WHERE id=$1",
+    )
+    .bind(racing)
+    .fetch_one(&owner)
+    .await
+    .unwrap();
+    if cancelled {
+        assert!(matches!(issuance, Err(IssuanceError::Denied)));
+        assert_eq!(state, (true, false));
+    } else {
+        let issued = issuance.unwrap();
+        assert_eq!(state, (false, true));
+        assert!(issuer.revoke(principal, issued.id()).await.unwrap());
+    }
     // Regranting the same principal must not resurrect the former grant's token.
     assert_eq!(
         admin
