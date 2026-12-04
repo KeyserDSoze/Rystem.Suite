@@ -396,8 +396,26 @@ async fn application_roles_isolate_schemas_and_organizations() {
             .await
             .unwrap();
     }
+    // Exercise removal of an accidental PUBLIC grant, not just direct grants.
+    sqlx::query(&format!(
+        "GRANT CONNECT ON DATABASE {} TO PUBLIC",
+        names.database()
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
     provisioner.revoke_suspended_access(a).await.unwrap();
     provisioner.revoke_suspended_access(a).await.unwrap();
+    let public_connect: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_database d,
+         aclexplode(COALESCE(d.datacl,acldefault('d',d.datdba))) acl
+         WHERE d.datname=current_database() AND acl.grantee=0
+           AND acl.privilege_type='CONNECT')",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert!(!public_connect);
     for (role, secret) in &roles {
         let options = admin
             .clone()
