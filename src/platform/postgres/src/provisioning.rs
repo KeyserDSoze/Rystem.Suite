@@ -163,6 +163,7 @@ impl Provisioner {
         &self,
         id: OrganizationId,
     ) -> Result<(), ProvisioningError> {
+        let intent_id = self.record_access_intent(id, "revoked").await?;
         let mut catalog_tx = self
             .catalog
             .begin()
@@ -265,10 +266,11 @@ impl Provisioner {
             .await
             .map_err(|_| ProvisioningError::Infrastructure)?;
         sqlx::query(
-            "INSERT INTO identity.tenant_access_events (organization_id,action)
-             VALUES ($1::uuid,'revoked')",
+            "INSERT INTO identity.tenant_access_events (organization_id,action,intent_id)
+             VALUES ($1::uuid,'revoked',$2)",
         )
         .bind(id.to_string())
+        .bind(intent_id)
         .execute(&mut *catalog_tx)
         .await
         .map_err(|_| ProvisioningError::CatalogUnavailable)?;
@@ -282,6 +284,7 @@ impl Provisioner {
     /// Explicit trusted repair after catalog reactivation. Restore only
     /// CONNECT for existing legacy and currently entitled application logins.
     pub async fn restore_active_access(&self, id: OrganizationId) -> Result<(), ProvisioningError> {
+        let intent_id = self.record_access_intent(id, "restored").await?;
         let mut catalog_tx = self
             .catalog
             .begin()
@@ -400,10 +403,11 @@ impl Provisioner {
             .await
             .map_err(|_| ProvisioningError::Infrastructure)?;
         sqlx::query(
-            "INSERT INTO identity.tenant_access_events (organization_id,action)
-             VALUES ($1::uuid,'restored')",
+            "INSERT INTO identity.tenant_access_events (organization_id,action,intent_id)
+             VALUES ($1::uuid,'restored',$2)",
         )
         .bind(id.to_string())
+        .bind(intent_id)
         .execute(&mut *catalog_tx)
         .await
         .map_err(|_| ProvisioningError::CatalogUnavailable)?;
@@ -412,6 +416,31 @@ impl Provisioner {
             .await
             .map_err(|_| ProvisioningError::CatalogUnavailable)?;
         Ok(())
+    }
+
+    // The intent is committed before the operation acquires its row lock.
+    // The operation must recheck eligibility under that lock before tenant DDL.
+    async fn record_access_intent(
+        &self,
+        id: OrganizationId,
+        action: &str,
+    ) -> Result<i64, ProvisioningError> {
+        sqlx::query_scalar(
+            "INSERT INTO identity.tenant_access_intents (organization_id,action)
+             SELECT id,$2 FROM identity.organizations
+             WHERE id=$1::uuid AND provisioning_state='ready'
+             AND (($2='revoked' AND lifecycle_state='suspended')
+               OR ($2='restored' AND lifecycle_state='active'
+                   AND schema_version=$3 AND schema_last_result='ready'))
+             RETURNING id",
+        )
+        .bind(id.to_string())
+        .bind(action)
+        .bind(CURRENT_VERSION)
+        .fetch_optional(&self.catalog)
+        .await
+        .map_err(|_| ProvisioningError::CatalogUnavailable)?
+        .ok_or(ProvisioningError::NotRoutable)
     }
 
     /// Serialize attempts for one immutable ID using a catalog row lock.
