@@ -237,7 +237,7 @@ async fn credentials_and_sessions_fail_closed() {
         .approve(principal, 61, IssuanceOperation::Issue)
         .await
         .unwrap();
-    sqlx::query("UPDATE identity.platform_admin_issuance_approvals SET approved_at=clock_timestamp()-interval '10 minutes',expires_at=clock_timestamp()-interval '5 minutes' WHERE id=$1")
+    sqlx::query("UPDATE identity.platform_admin_issuance_approvals SET approved_at=statement_timestamp()-interval '10 minutes',expires_at=statement_timestamp()-interval '5 minutes' WHERE id=$1")
         .bind(expired).execute(&owner).await.unwrap();
     assert!(matches!(
         issuer.issue(principal, 61).await,
