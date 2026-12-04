@@ -80,10 +80,11 @@ impl PrivilegedIssuer {
     pub async fn issue_to_file(
         &self,
         principal: PrincipalId,
+        approval_id: i64,
         ttl_seconds: u32,
         destination: &Path,
     ) -> Result<String, DeliveryError> {
-        self.deliver_to_file(principal, ttl_seconds, destination, false)
+        self.deliver_to_file(principal, approval_id, ttl_seconds, destination, false)
             .await
     }
 
@@ -92,25 +93,27 @@ impl PrivilegedIssuer {
     pub async fn rotate_to_file(
         &self,
         principal: PrincipalId,
+        approval_id: i64,
         ttl_seconds: u32,
         destination: &Path,
     ) -> Result<String, DeliveryError> {
-        self.deliver_to_file(principal, ttl_seconds, destination, true)
+        self.deliver_to_file(principal, approval_id, ttl_seconds, destination, true)
             .await
     }
 
     async fn deliver_to_file(
         &self,
         principal: PrincipalId,
+        approval_id: i64,
         ttl_seconds: u32,
         destination: &Path,
         rotate: bool,
     ) -> Result<String, DeliveryError> {
         let mut output = ReservedFile::reserve(destination)?;
         let proof = if rotate {
-            self.rotate(principal, ttl_seconds).await
+            self.rotate(principal, approval_id, ttl_seconds).await
         } else {
-            self.issue(principal, ttl_seconds).await
+            self.issue(principal, approval_id, ttl_seconds).await
         }
         .map_err(DeliveryError::Issuance)?;
         let result = output.write_proof(proof.token());
