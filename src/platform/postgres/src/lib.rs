@@ -114,6 +114,21 @@ impl IssuerCatalogPool {
     }
 }
 
+/// Separate authority for administrative grants, without session issuance.
+pub struct GrantorCatalogPool(PgPool);
+
+impl GrantorCatalogPool {
+    pub async fn connect(url: &str) -> Result<Self, CatalogError> {
+        Ok(Self(
+            connect_checked(url, PoolConfig::new(1)?, "rsuite_catalog_grantor").await?,
+        ))
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.0
+    }
+}
+
 async fn connect_checked(
     url: &str,
     config: PoolConfig,
