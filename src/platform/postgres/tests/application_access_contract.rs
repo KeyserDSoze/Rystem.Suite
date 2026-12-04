@@ -414,6 +414,14 @@ async fn application_roles_isolate_schemas_and_organizations() {
         assert!(sqlx::query("SELECT 1").execute(session).await.is_err());
     }
     provisioner.revoke_suspended_access(a).await.unwrap();
+    assert!(matches!(
+        provisioner.restore_active_access(a).await,
+        Err(ProvisioningError::NotRoutable)
+    ));
+    assert!(matches!(
+        provisioner.restore_active_access(unknown).await,
+        Err(ProvisioningError::NotRoutable)
+    ));
     let public_connect: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM pg_database d,
          aclexplode(COALESCE(d.datacl,acldefault('d',d.datdba))) acl
@@ -460,4 +468,63 @@ async fn application_roles_isolate_schemas_and_organizations() {
         .unwrap()
         .close()
         .await;
+    // A disabled subscription must not regain direct database access.
+    sqlx::query("UPDATE subscriptions.organization_subscriptions SET state='disabled',last_result='disabled',next_attempt_at=NULL WHERE organization_id=$1::uuid AND product='drive'")
+        .bind(a.to_string())
+        .execute(catalog.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
+        .bind(a.to_string())
+        .execute(catalog.pool())
+        .await
+        .unwrap();
+    let mail_role = Application::Mail.role(a);
+    sqlx::query(&format!("ALTER ROLE {mail_role} INHERIT"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let rejected = provisioner.restore_active_access(a).await;
+    sqlx::query(&format!("ALTER ROLE {mail_role} NOINHERIT"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert!(matches!(rejected, Err(ProvisioningError::IdentityMismatch)));
+    for (role, _) in &roles {
+        let allowed: bool = sqlx::query_scalar(
+            "SELECT has_database_privilege($1,current_database(),'CONNECT')",
+        )
+        .bind(role)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert!(!allowed);
+    }
+    provisioner.restore_active_access(a).await.unwrap();
+    provisioner.restore_active_access(a).await.unwrap();
+    for (role, secret) in &roles {
+        let options = admin
+            .clone()
+            .database(names.database())
+            .username(role)
+            .password(secret);
+        if role == &Application::Drive.role(a) {
+            assert!(PgConnection::connect_with(&options).await.is_err());
+        } else {
+            PgConnection::connect_with(&options)
+                .await
+                .unwrap()
+                .close()
+                .await
+                .unwrap();
+        }
+    }
+    assert!(router.connect(a, Application::Drive, rd, 1).await.is_err());
+    router
+        .connect(a, Application::Identity, ri, 1)
+        .await
+        .unwrap()
+        .close()
+        .await;
+    sqlx::query("SELECT 1").execute(&mut other).await.unwrap();
 }
