@@ -100,13 +100,17 @@ impl PoolRouter {
         }
         let tenant = match TenantDatabase::resolve(&self.catalog, id).await {
             Ok(tenant) => tenant,
-            Err(ProvisioningError::NotRoutable) => {
+            Err(error) => {
+                // A failed catalog check cannot authorize cached acquisitions.
+                // Keep a timed-out closing entry until its borrowers drain.
                 if let Some(index) = position(&registry, id) {
                     let _ = self.close_at(&mut registry, index).await;
                 }
-                return Err(RouterError::NotRoutable);
+                return Err(match error {
+                    ProvisioningError::NotRoutable => RouterError::NotRoutable,
+                    _ => RouterError::Unavailable,
+                });
             }
-            Err(_) => return Err(RouterError::Unavailable),
         };
         if let Some(index) = position(&registry, id) {
             let entry = &registry.entries[index];
