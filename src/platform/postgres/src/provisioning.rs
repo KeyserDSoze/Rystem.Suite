@@ -19,6 +19,14 @@ pub enum ProvisioningError {
     IdentityMismatch,
 }
 
+/// Result of an explicit reconciliation attempt, not a lifecycle transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessReconcile {
+    Idle,
+    Stale,
+    Applied,
+}
+
 #[derive(Debug, Clone)]
 pub struct DatabaseNames {
     database: String,
@@ -154,6 +162,37 @@ impl Provisioner {
         Self {
             catalog,
             cluster: cluster.disable_statement_logging(),
+        }
+    }
+
+    /// Reconcile the newest recorded intent, without rewriting historical
+    /// attempts. Existing commands recheck lifecycle before tenant effects.
+    pub async fn reconcile_latest_access(
+        &self,
+        id: OrganizationId,
+    ) -> Result<AccessReconcile, ProvisioningError> {
+        let latest: Option<(String, bool)> = sqlx::query_as(
+            "SELECT i.action, EXISTS(SELECT 1 FROM identity.tenant_access_events e
+                                    WHERE e.intent_id=i.id)
+             FROM identity.tenant_access_intents i
+             WHERE i.organization_id=$1::uuid ORDER BY i.id DESC LIMIT 1",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&self.catalog)
+        .await
+        .map_err(|_| ProvisioningError::CatalogUnavailable)?;
+        let Some((action, false)) = latest else {
+            return Ok(AccessReconcile::Idle);
+        };
+        let result = match action.as_str() {
+            "revoked" => self.revoke_suspended_access(id).await,
+            "restored" => self.restore_active_access(id).await,
+            _ => return Err(ProvisioningError::IdentityMismatch),
+        };
+        match result {
+            Ok(()) => Ok(AccessReconcile::Applied),
+            Err(ProvisioningError::NotRoutable) => Ok(AccessReconcile::Stale),
+            Err(error) => Err(error),
         }
     }
 
