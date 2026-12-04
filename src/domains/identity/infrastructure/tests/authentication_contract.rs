@@ -88,7 +88,8 @@ async fn credentials_and_sessions_fail_closed() {
     sqlx::query("INSERT INTO identity.organizations(id,slug,display_name) VALUES($1::uuid,'auth-lifecycle','Lifecycle')")
         .bind(organization.to_string()).execute(catalog.pool()).await.unwrap();
     assert_eq!(
-        admin.change_lifecycle(first.token(), organization, LifecycleCommand::Activate)
+        admin
+            .change_lifecycle(first.token(), organization, LifecycleCommand::Activate)
             .await,
         Err(LifecycleAdminError::Denied)
     );
@@ -108,12 +109,14 @@ async fn credentials_and_sessions_fail_closed() {
         .unwrap();
     let (admin_session, admin_token) = issue_admin_session(&owner, principal).await;
     assert_eq!(
-        admin.change_lifecycle(first.token(), organization, LifecycleCommand::Activate)
+        admin
+            .change_lifecycle(first.token(), organization, LifecycleCommand::Activate)
             .await,
         Err(LifecycleAdminError::Denied)
     );
     assert_eq!(
-        admin.change_lifecycle(&admin_token, organization, LifecycleCommand::Activate)
+        admin
+            .change_lifecycle(&admin_token, organization, LifecycleCommand::Activate)
             .await,
         Err(LifecycleAdminError::InvalidTransition)
     );
@@ -149,12 +152,14 @@ async fn credentials_and_sessions_fail_closed() {
         .await
         .unwrap();
     assert_eq!(
-        admin.change_lifecycle(native.token(), organization, LifecycleCommand::Activate)
+        admin
+            .change_lifecycle(native.token(), organization, LifecycleCommand::Activate)
             .await,
         Err(LifecycleAdminError::Denied)
     );
     assert_eq!(
-        admin.change_lifecycle(&admin_token, unknown, LifecycleCommand::Activate)
+        admin
+            .change_lifecycle(&admin_token, unknown, LifecycleCommand::Activate)
             .await,
         Err(LifecycleAdminError::NotFound)
     );
@@ -166,18 +171,21 @@ async fn credentials_and_sessions_fail_closed() {
         LifecycleCommand::Archive,
     ] {
         assert_eq!(
-            admin.change_lifecycle(&admin_token, organization, command)
+            admin
+                .change_lifecycle(&admin_token, organization, command)
                 .await,
             Ok(true)
         );
     }
     assert_eq!(
-        admin.change_lifecycle(&admin_token, organization, LifecycleCommand::Archive)
+        admin
+            .change_lifecycle(&admin_token, organization, LifecycleCommand::Archive)
             .await,
         Ok(false)
     );
     assert_eq!(
-        admin.change_lifecycle(&admin_token, organization, LifecycleCommand::Activate)
+        admin
+            .change_lifecycle(&admin_token, organization, LifecycleCommand::Activate)
             .await,
         Err(LifecycleAdminError::InvalidTransition)
     );
@@ -208,7 +216,8 @@ async fn credentials_and_sessions_fail_closed() {
         .await
         .unwrap();
     assert_eq!(
-        admin.change_lifecycle(&admin_token, organization, LifecycleCommand::Archive)
+        admin
+            .change_lifecycle(&admin_token, organization, LifecycleCommand::Archive)
             .await,
         Err(LifecycleAdminError::Denied)
     );
@@ -219,7 +228,8 @@ async fn credentials_and_sessions_fail_closed() {
         .unwrap();
     // Regranting the same principal must not resurrect the former grant's token.
     assert_eq!(
-        admin.change_lifecycle(&admin_token, organization, LifecycleCommand::Archive)
+        admin
+            .change_lifecycle(&admin_token, organization, LifecycleCommand::Archive)
             .await,
         Err(LifecycleAdminError::Denied)
     );
@@ -230,7 +240,8 @@ async fn credentials_and_sessions_fail_closed() {
         .await
         .unwrap();
     assert_eq!(
-        admin.change_lifecycle(&revoked_token, organization, LifecycleCommand::Archive)
+        admin
+            .change_lifecycle(&revoked_token, organization, LifecycleCommand::Archive)
             .await,
         Err(LifecycleAdminError::Denied)
     );
@@ -241,7 +252,8 @@ async fn credentials_and_sessions_fail_closed() {
         .await
         .unwrap();
     assert_eq!(
-        admin.change_lifecycle(&expired_token, organization, LifecycleCommand::Archive)
+        admin
+            .change_lifecycle(&expired_token, organization, LifecycleCommand::Archive)
             .await,
         Err(LifecycleAdminError::Denied)
     );
@@ -299,7 +311,8 @@ async fn credentials_and_sessions_fail_closed() {
         Err(AuthError::InvalidSession)
     );
     assert_eq!(
-        admin.change_lifecycle(first.token(), organization, LifecycleCommand::Archive)
+        admin
+            .change_lifecycle(first.token(), organization, LifecycleCommand::Archive)
             .await,
         Err(LifecycleAdminError::Denied)
     );
@@ -311,14 +324,20 @@ async fn credentials_and_sessions_fail_closed() {
         Err(AuthError::InvalidSession)
     );
     assert_eq!(
-        admin.change_lifecycle(expired.token(), organization, LifecycleCommand::Archive)
+        admin
+            .change_lifecycle(expired.token(), organization, LifecycleCommand::Archive)
             .await,
         Err(LifecycleAdminError::Denied)
     );
     svc.set_password(principal, next, actor).await.unwrap();
     // Ordinary password rotation cannot mint, alter or rotate privileged proofs.
     assert_eq!(
-        admin.change_lifecycle(&current_admin_token, organization, LifecycleCommand::Archive)
+        admin
+            .change_lifecycle(
+                &current_admin_token,
+                organization,
+                LifecycleCommand::Archive
+            )
             .await,
         Ok(false)
     );
@@ -327,7 +346,8 @@ async fn credentials_and_sessions_fail_closed() {
         Err(AuthError::InvalidSession)
     );
     assert_eq!(
-        admin.change_lifecycle(second.token(), organization, LifecycleCommand::Archive)
+        admin
+            .change_lifecycle(second.token(), organization, LifecycleCommand::Archive)
             .await,
         Err(LifecycleAdminError::Denied)
     );
@@ -350,12 +370,18 @@ async fn credentials_and_sessions_fail_closed() {
         Err(AuthError::InvalidCredentials)
     ));
     assert_eq!(
-        admin.change_lifecycle(current.token(), organization, LifecycleCommand::Archive)
+        admin
+            .change_lifecycle(current.token(), organization, LifecycleCommand::Archive)
             .await,
         Err(LifecycleAdminError::Denied)
     );
     assert_eq!(
-        admin.change_lifecycle(&current_admin_token, organization, LifecycleCommand::Archive)
+        admin
+            .change_lifecycle(
+                &current_admin_token,
+                organization,
+                LifecycleCommand::Archive
+            )
             .await,
         Err(LifecycleAdminError::Denied)
     );
