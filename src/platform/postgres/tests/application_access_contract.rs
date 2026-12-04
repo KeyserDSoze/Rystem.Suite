@@ -644,7 +644,10 @@ async fn application_roles_isolate_schemas_and_organizations() {
     .unwrap();
     assert_eq!(
         recent,
-        [("restored".to_owned(), true), ("restored".to_owned(), false)]
+        [
+            ("restored".to_owned(), true),
+            ("restored".to_owned(), false)
+        ]
     );
 
     // A previous restoration cannot authorize access after suspension.
@@ -670,7 +673,10 @@ async fn application_roles_isolate_schemas_and_organizations() {
         .await
         .unwrap();
     assert_eq!(before, after);
-    assert!(router.connect(a, Application::Identity, ri, 1).await.is_err());
+    assert!(router
+        .connect(a, Application::Identity, ri, 1)
+        .await
+        .is_err());
     sqlx::query("SELECT 1").execute(&mut other).await.unwrap();
     provisioner.revoke_suspended_access(a).await.unwrap();
 }
