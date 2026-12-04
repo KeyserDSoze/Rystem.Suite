@@ -66,6 +66,14 @@ async fn run() -> Result<(), ()> {
         }
         // Revocation and restoration are prioritized. Never cancel an active
         // tick on shutdown: tenant and catalog effects are not atomic.
+        if access.dispatch_lifecycle_intent().await.is_err() {
+            eprintln!("tenant lifecycle dispatch unavailable");
+        }
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            _ = std::future::ready(()) => {},
+        }
         match access.tick().await {
             Ok(AccessTick::Applied(id)) => println!("tenant access reconciled: {id}"),
             Ok(AccessTick::Retry(id)) => println!("tenant access retry scheduled: {id}"),
