@@ -912,7 +912,10 @@ async fn application_roles_isolate_schemas_and_organizations() {
         "DELETE FROM identity.tenant_access_schedule",
         "TRUNCATE identity.tenant_access_schedule",
     ] {
-        assert!(sqlx::query(statement).execute(control.pool()).await.is_err());
+        assert!(sqlx::query(statement)
+            .execute(control.pool())
+            .await
+            .is_err());
     }
     sqlx::query("SELECT 1").execute(&mut other).await.unwrap();
 }
