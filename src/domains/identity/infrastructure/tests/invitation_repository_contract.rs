@@ -17,6 +17,12 @@ fn org(n: u8) -> OrganizationId {
 #[tokio::test]
 #[ignore = "isolated PostgreSQL fixture"]
 async fn invitation_expiry_recipient_race_and_atomic_membership() {
+    // Fixture-only lifecycle transitions; runtime access is tested separately.
+    let lifecycle_owner = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("R_SUITE_TEST_MIGRATION_URL").unwrap())
+        .await
+        .unwrap();
     let catalog = CatalogPool::connect(
         &std::env::var("R_SUITE_TEST_CATALOG_URL").unwrap(),
         PoolConfig::new(4).unwrap(),
@@ -61,7 +67,7 @@ async fn invitation_expiry_recipient_race_and_atomic_membership() {
         .unwrap();
         sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
             .bind(id.to_string())
-            .execute(catalog.pool())
+            .execute(&lifecycle_owner)
             .await
             .unwrap();
     }
@@ -141,7 +147,7 @@ async fn invitation_expiry_recipient_race_and_atomic_membership() {
     let suspended = svc.issue(b, &email, ttl, actor).await.unwrap();
     sqlx::query("UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id=$1::uuid")
         .bind(b.to_string())
-        .execute(catalog.pool())
+        .execute(&lifecycle_owner)
         .await
         .unwrap();
     assert_eq!(
@@ -151,7 +157,7 @@ async fn invitation_expiry_recipient_race_and_atomic_membership() {
     assert!(svc.issue(b, &email, ttl, actor).await.is_err());
     sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
         .bind(b.to_string())
-        .execute(catalog.pool())
+        .execute(&lifecycle_owner)
         .await
         .unwrap();
     assert_eq!(svc.accept(suspended.token(), alice).await.unwrap(), b);
