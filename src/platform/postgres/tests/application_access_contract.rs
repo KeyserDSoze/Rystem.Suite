@@ -526,4 +526,39 @@ async fn application_roles_isolate_schemas_and_organizations() {
         .close()
         .await;
     sqlx::query("SELECT 1").execute(&mut other).await.unwrap();
+    // Successful invocations are recorded, including idempotent retries.
+    // Rejected requests and unrelated tenants must not create success events.
+    let events: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM identity.tenant_access_events
+         WHERE organization_id=$1::uuid ORDER BY id",
+    )
+    .bind(a.to_string())
+    .fetch_all(control.pool())
+    .await
+    .unwrap();
+    assert_eq!(events, ["revoked", "revoked", "restored", "restored"]);
+    let other_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM identity.tenant_access_events WHERE organization_id=$1::uuid",
+    )
+    .bind(b.to_string())
+    .fetch_one(control.pool())
+    .await
+    .unwrap();
+    assert_eq!(other_events, 0);
+    for statement in [
+        "SELECT * FROM identity.tenant_access_events",
+        "INSERT INTO identity.tenant_access_events(organization_id,action) SELECT id,'restored' FROM identity.organizations LIMIT 1",
+    ] {
+        assert!(sqlx::query(statement).execute(catalog.pool()).await.is_err());
+    }
+    for statement in [
+        "UPDATE identity.tenant_access_events SET action='restored'",
+        "DELETE FROM identity.tenant_access_events",
+        "TRUNCATE identity.tenant_access_events",
+        "INSERT INTO identity.tenant_access_events(organization_id,action,occurred_at) SELECT id,'restored',now() FROM identity.organizations LIMIT 1",
+        "INSERT INTO identity.tenant_access_events(id,organization_id,action) OVERRIDING SYSTEM VALUE SELECT 999999,id,'restored' FROM identity.organizations LIMIT 1",
+        "INSERT INTO identity.tenant_access_events(organization_id,action) SELECT id,'invalid' FROM identity.organizations LIMIT 1",
+    ] {
+        assert!(sqlx::query(statement).execute(control.pool()).await.is_err());
+    }
 }
