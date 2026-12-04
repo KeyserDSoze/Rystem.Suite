@@ -136,7 +136,7 @@ async fn credentials_and_sessions_fail_closed() {
     // Failure after the revoke statement must roll back both state and audit.
     sqlx::query(
         "CREATE FUNCTION identity.fixture_reject_new_proof() RETURNS trigger
-         LANGUAGE plpgsql AS $ BEGIN RAISE EXCEPTION 'fixture insertion denied'; END; $",
+         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture insertion denied'; END; $$",
     )
     .execute(&owner)
     .await
