@@ -108,7 +108,7 @@ async fn credentials_and_sessions_fail_closed() {
         .await
         .unwrap();
     use r_i_infrastructure::privileged_issuance::{
-        IssuanceError, PrivilegedGrantAuthority, PrivilegedIssuer,
+        IssuanceError, IssuanceOperation, PrivilegedGrantAuthority, PrivilegedIssuer,
     };
     let issuer =
         PrivilegedIssuer::connect(&std::env::var("R_SUITE_TEST_ISSUER_CATALOG_URL").unwrap())
@@ -194,6 +194,9 @@ async fn credentials_and_sessions_fail_closed() {
         "UPDATE identity.organizations SET lifecycle_state='active'",
         "SELECT identity.change_privileged_organization_lifecycle(NULL::bytea,NULL::uuid,'active')",
         "CREATE TABLE identity.issuer_probe(id int)",
+        "SELECT * FROM identity.platform_admin_issuance_approvals",
+        "UPDATE identity.platform_admin_issuance_approvals SET consumed_session_id=NULL",
+        "SELECT identity.approve_platform_admin_issuance(NULL::uuid,60,false)",
     ] {
         assert!(sqlx::query(statement).execute(&issuer_pool).await.is_err());
     }
@@ -222,7 +225,53 @@ async fn credentials_and_sessions_fail_closed() {
     .unwrap();
     assert_eq!(invalid, "invalid_lifetime");
     issuer_pool.close().await;
+    assert!(matches!(
+        issuer.issue(principal, 60).await,
+        Err(IssuanceError::Denied)
+    ));
+    assert!(matches!(
+        grantor.approve(actor, 60, IssuanceOperation::Issue).await,
+        Err(IssuanceError::Denied)
+    ));
+    let expired = grantor
+        .approve(principal, 61, IssuanceOperation::Issue)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE identity.platform_admin_issuance_approvals SET approved_at=clock_timestamp()-interval '10 minutes',expires_at=clock_timestamp()-interval '5 minutes' WHERE id=$1")
+        .bind(expired).execute(&owner).await.unwrap();
+    assert!(matches!(
+        issuer.issue(principal, 61).await,
+        Err(IssuanceError::Denied)
+    ));
+    let approval = grantor
+        .approve(principal, 60, IssuanceOperation::Issue)
+        .await
+        .unwrap();
+    assert!(matches!(
+        issuer.issue(principal, 62).await,
+        Err(IssuanceError::Denied)
+    ));
+    assert!(matches!(
+        issuer.rotate(principal, 60).await,
+        Err(IssuanceError::Denied)
+    ));
     let proof = issuer.issue(principal, 60).await.unwrap();
+    assert!(matches!(
+        issuer.issue(principal, 60).await,
+        Err(IssuanceError::Denied)
+    ));
+    let consumed: String = sqlx::query_scalar(
+        "SELECT consumed_session_id::text FROM identity.platform_admin_issuance_approvals WHERE id=$1",
+    )
+    .bind(approval)
+    .fetch_one(&owner)
+    .await
+    .unwrap();
+    assert_eq!(consumed, proof.id());
+    let rotation_approval = grantor
+        .approve(principal, 600, IssuanceOperation::Rotate)
+        .await
+        .unwrap();
     // Failure after the revoke statement must roll back both state and audit.
     sqlx::query(
         "CREATE FUNCTION identity.fixture_reject_new_proof() RETURNS trigger
@@ -251,6 +300,14 @@ async fn credentials_and_sessions_fail_closed() {
             .await,
         Err(LifecycleAdminError::InvalidTransition)
     );
+    let unconsumed: bool = sqlx::query_scalar(
+        "SELECT consumed_session_id IS NULL FROM identity.platform_admin_issuance_approvals WHERE id=$1",
+    )
+    .bind(rotation_approval)
+    .fetch_one(&owner)
+    .await
+    .unwrap();
+    assert!(unconsumed);
     let rotated = issuer.rotate(principal, 600).await.unwrap();
     assert_ne!(proof.token(), rotated.token());
     assert_eq!(
@@ -353,6 +410,7 @@ async fn credentials_and_sessions_fail_closed() {
         .unwrap();
         assert_eq!(count, 5);
         assert!(fs::read_to_string(&occupied).unwrap() == "sentinel");
+        grantor.approve(principal, 600, IssuanceOperation::Issue).await.unwrap();
         let first_path = root.join("first");
         let first_id = issuer
             .issue_to_file(principal, 600, &first_path)
@@ -370,6 +428,7 @@ async fn credentials_and_sessions_fail_closed() {
                 .await,
             Err(LifecycleAdminError::InvalidTransition)
         );
+        grantor.approve(principal, 600, IssuanceOperation::Rotate).await.unwrap();
         let next_path = root.join("next");
         let next_id = issuer
             .rotate_to_file(principal, 600, &next_path)
@@ -457,6 +516,14 @@ async fn credentials_and_sessions_fail_closed() {
         let output = operator(&grantor_url, &["grant", &principal_arg]);
         assert!(output.status.success());
         assert_eq!(output.stdout, b"changed\n");
+        let denied = operator(&issuer_url, &["issue", &principal_arg, "600", path_arg]);
+        assert!(!denied.status.success());
+        assert!(!path.exists());
+        let denied = operator(&issuer_url, &["approve-issue", &principal_arg, "600"]);
+        assert!(!denied.status.success());
+        let approved = operator(&grantor_url, &["approve-issue", &principal_arg, "600"]);
+        assert!(approved.status.success());
+        assert!(String::from_utf8(approved.stdout).unwrap().trim().parse::<i64>().unwrap() > 0);
         let output = operator(&issuer_url, &["issue", &principal_arg, "600", path_arg]);
         assert!(output.status.success());
         let session = String::from_utf8(output.stdout).unwrap();
@@ -470,6 +537,8 @@ async fn credentials_and_sessions_fail_closed() {
                 .await,
             Err(LifecycleAdminError::InvalidTransition)
         );
+        let approved = operator(&grantor_url, &["approve-rotate", &principal_arg, "600"]);
+        assert!(approved.status.success());
         let next_path = root.join("rotated");
         let output = operator(
             &issuer_url,
@@ -613,6 +682,7 @@ async fn credentials_and_sessions_fail_closed() {
         assert_eq!(actor_id, &principal.to_string());
         assert_eq!(session_id, &admin_session);
     }
+    grantor.approve(principal, 63, IssuanceOperation::Issue).await.unwrap();
     assert!(grantor.remove_grant(principal).await.unwrap());
     assert!(!grantor.remove_grant(principal).await.unwrap());
     assert_eq!(
@@ -623,6 +693,10 @@ async fn credentials_and_sessions_fail_closed() {
     );
     assert!(grantor.grant(principal).await.unwrap());
     assert!(!grantor.grant(principal).await.unwrap());
+    assert!(matches!(
+        issuer.issue(principal, 63).await,
+        Err(IssuanceError::Denied)
+    ));
     let wrong_audit: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM identity.platform_admin_issuance_events
          WHERE principal_id=$1::uuid
