@@ -11,7 +11,8 @@ fn main() -> std::process::ExitCode {
 mod unix {
     use r_i_domain::principals::PrincipalId;
     use r_i_infrastructure::{
-        privileged_issuance::PrivilegedIssuer, protected_delivery::DeliveryError,
+        privileged_issuance::{PrivilegedGrantAuthority, PrivilegedIssuer},
+        protected_delivery::DeliveryError,
     };
     use std::{
         env,
@@ -79,7 +80,7 @@ mod unix {
         }
     }
 
-    fn read_issuer_url() -> Option<String> {
+    fn read_catalog_url() -> Option<String> {
         let stdin = io::stdin();
         if stdin.is_terminal() {
             return None;
@@ -139,22 +140,36 @@ mod unix {
             eprintln!("Expected grant/remove-grant PRINCIPAL, issue/rotate PRINCIPAL TTL ABSOLUTE_FILE, or revoke PRINCIPAL SESSION.");
             return ExitCode::FAILURE;
         };
-        let Some(url) = read_issuer_url() else {
+        let Some(url) = read_catalog_url() else {
             return failed();
         };
-        let Ok(issuer) = PrivilegedIssuer::connect(&url).await else {
-            return failed();
-        };
-        drop(url);
         let result = match operation {
-            Operation::Grant(principal) => issuer.grant(principal).await,
-            Operation::RemoveGrant(principal) => issuer.remove_grant(principal).await,
-            Operation::Revoke(principal, session) => issuer.revoke(principal, session).await,
-            Operation::Issue(principal, ttl, path) => {
-                return delivered(issuer.issue_to_file(principal, ttl, path).await);
+            Operation::Grant(principal) | Operation::RemoveGrant(principal) => {
+                let Ok(grantor) = PrivilegedGrantAuthority::connect(&url).await else {
+                    return failed();
+                };
+                drop(url);
+                if matches!(operation, Operation::Grant(_)) {
+                    grantor.grant(principal).await
+                } else {
+                    grantor.remove_grant(principal).await
+                }
             }
-            Operation::Rotate(principal, ttl, path) => {
-                return delivered(issuer.rotate_to_file(principal, ttl, path).await);
+            operation => {
+                let Ok(issuer) = PrivilegedIssuer::connect(&url).await else {
+                    return failed();
+                };
+                drop(url);
+                match operation {
+                    Operation::Revoke(principal, session) => issuer.revoke(principal, session).await,
+                    Operation::Issue(principal, ttl, path) => {
+                        return delivered(issuer.issue_to_file(principal, ttl, path).await);
+                    }
+                    Operation::Rotate(principal, ttl, path) => {
+                        return delivered(issuer.rotate_to_file(principal, ttl, path).await);
+                    }
+                    _ => return failed(),
+                }
             }
         };
         match result {
