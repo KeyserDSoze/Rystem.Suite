@@ -93,3 +93,6 @@ pub mod recovery;
 pub mod admission;
 
 pub mod privileged_issuance;
+
+#[cfg(unix)]
+pub mod protected_delivery;
