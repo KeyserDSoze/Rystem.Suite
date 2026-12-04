@@ -68,13 +68,27 @@ async fn credentials_and_sessions_fail_closed() {
     assert_eq!(first.token().len(), 43);
     assert_eq!(svc.authenticate(first.token()).await.unwrap(), principal);
 
+    let admin_catalog = r_suite_postgres::AdminCatalogPool::connect(
+        &std::env::var("R_SUITE_TEST_ADMIN_CATALOG_URL").unwrap(),
+        PoolConfig::new(2).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(r_suite_postgres::AdminCatalogPool::connect(
+        &std::env::var("R_SUITE_TEST_CATALOG_URL").unwrap(),
+        PoolConfig::new(1).unwrap()
+    )
+    .await
+    .is_err());
+    let admin = r_i_infrastructure::authentication::PrivilegedLifecycleService::new(&admin_catalog);
+
     // Authentication alone does not grant platform lifecycle authority.
     let organization = OrganizationId::from_bytes([143; 16]).unwrap();
     let unknown = OrganizationId::from_bytes([144; 16]).unwrap();
     sqlx::query("INSERT INTO identity.organizations(id,slug,display_name) VALUES($1::uuid,'auth-lifecycle','Lifecycle')")
         .bind(organization.to_string()).execute(catalog.pool()).await.unwrap();
     assert_eq!(
-        svc.change_lifecycle(first.token(), organization, LifecycleCommand::Activate)
+        admin.change_lifecycle(first.token(), organization, LifecycleCommand::Activate)
             .await,
         Err(LifecycleAdminError::Denied)
     );
@@ -92,8 +106,14 @@ async fn credentials_and_sessions_fail_closed() {
         .execute(&owner)
         .await
         .unwrap();
+    let (admin_session, admin_token) = issue_admin_session(&owner, principal).await;
     assert_eq!(
-        svc.change_lifecycle(first.token(), organization, LifecycleCommand::Activate)
+        admin.change_lifecycle(first.token(), organization, LifecycleCommand::Activate)
+            .await,
+        Err(LifecycleAdminError::Denied)
+    );
+    assert_eq!(
+        admin.change_lifecycle(&admin_token, organization, LifecycleCommand::Activate)
             .await,
         Err(LifecycleAdminError::InvalidTransition)
     );
@@ -129,12 +149,12 @@ async fn credentials_and_sessions_fail_closed() {
         .await
         .unwrap();
     assert_eq!(
-        svc.change_lifecycle(native.token(), organization, LifecycleCommand::Activate)
+        admin.change_lifecycle(native.token(), organization, LifecycleCommand::Activate)
             .await,
         Err(LifecycleAdminError::Denied)
     );
     assert_eq!(
-        svc.change_lifecycle(first.token(), unknown, LifecycleCommand::Activate)
+        admin.change_lifecycle(&admin_token, unknown, LifecycleCommand::Activate)
             .await,
         Err(LifecycleAdminError::NotFound)
     );
@@ -146,23 +166,23 @@ async fn credentials_and_sessions_fail_closed() {
         LifecycleCommand::Archive,
     ] {
         assert_eq!(
-            svc.change_lifecycle(first.token(), organization, command)
+            admin.change_lifecycle(&admin_token, organization, command)
                 .await,
             Ok(true)
         );
     }
     assert_eq!(
-        svc.change_lifecycle(first.token(), organization, LifecycleCommand::Archive)
+        admin.change_lifecycle(&admin_token, organization, LifecycleCommand::Archive)
             .await,
         Ok(false)
     );
     assert_eq!(
-        svc.change_lifecycle(first.token(), organization, LifecycleCommand::Activate)
+        admin.change_lifecycle(&admin_token, organization, LifecycleCommand::Activate)
             .await,
         Err(LifecycleAdminError::InvalidTransition)
     );
     let events: Vec<(String, String, String, String)> = sqlx::query_as(
-        "SELECT from_state,to_state,actor_id::text,session_id::text
+        "SELECT from_state,to_state,actor_id::text,privileged_session_id::text
          FROM identity.organization_lifecycle_admin_events
          WHERE organization_id=$1::uuid ORDER BY id",
     )
@@ -180,7 +200,7 @@ async fn credentials_and_sessions_fail_closed() {
     ]) {
         assert_eq!((from.as_str(), to.as_str()), (expected_from, expected_to));
         assert_eq!(actor_id, &principal.to_string());
-        assert_eq!(session_id, first.id());
+        assert_eq!(session_id, &admin_session);
     }
     sqlx::query("DELETE FROM identity.platform_lifecycle_admins WHERE principal_id=$1::uuid")
         .bind(principal.to_string())
@@ -188,7 +208,7 @@ async fn credentials_and_sessions_fail_closed() {
         .await
         .unwrap();
     assert_eq!(
-        svc.change_lifecycle(second.token(), organization, LifecycleCommand::Archive)
+        admin.change_lifecycle(&admin_token, organization, LifecycleCommand::Archive)
             .await,
         Err(LifecycleAdminError::Denied)
     );
@@ -197,6 +217,55 @@ async fn credentials_and_sessions_fail_closed() {
         .execute(&owner)
         .await
         .unwrap();
+    // Regranting the same principal must not resurrect the former grant's token.
+    assert_eq!(
+        admin.change_lifecycle(&admin_token, organization, LifecycleCommand::Archive)
+            .await,
+        Err(LifecycleAdminError::Denied)
+    );
+    let (revoked_id, revoked_token) = issue_admin_session(&owner, principal).await;
+    sqlx::query("UPDATE identity.platform_admin_sessions SET revoked_at=clock_timestamp() WHERE id=$1::uuid")
+        .bind(revoked_id)
+        .execute(&owner)
+        .await
+        .unwrap();
+    assert_eq!(
+        admin.change_lifecycle(&revoked_token, organization, LifecycleCommand::Archive)
+            .await,
+        Err(LifecycleAdminError::Denied)
+    );
+    let (expired_id, expired_token) = issue_admin_session(&owner, principal).await;
+    sqlx::query("UPDATE identity.platform_admin_sessions SET issued_at=clock_timestamp()-interval '2 minutes',expires_at=clock_timestamp()-interval '1 minute' WHERE id=$1::uuid")
+        .bind(expired_id)
+        .execute(&owner)
+        .await
+        .unwrap();
+    assert_eq!(
+        admin.change_lifecycle(&expired_token, organization, LifecycleCommand::Archive)
+            .await,
+        Err(LifecycleAdminError::Denied)
+    );
+    let (_, current_admin_token) = issue_admin_session(&owner, principal).await;
+    for statement in [
+        "SELECT * FROM identity.platform_admin_sessions",
+        "INSERT INTO identity.platform_admin_sessions(id,principal_id,grant_id,token_digest,expires_at) SELECT id,principal_id,grant_id,token_digest,expires_at FROM identity.platform_admin_sessions WHERE false",
+        "UPDATE identity.platform_admin_sessions SET revoked_at=NULL",
+        "SELECT identity.change_privileged_organization_lifecycle(NULL::bytea,NULL::uuid,'active')",
+    ] {
+        assert!(sqlx::query(statement).execute(catalog.pool()).await.is_err());
+    }
+    for statement in [
+        "SELECT * FROM identity.platform_admin_sessions",
+        "SELECT * FROM identity.sessions",
+        "SELECT * FROM identity.password_credentials",
+        "UPDATE identity.organizations SET lifecycle_state='active'",
+        "INSERT INTO identity.platform_lifecycle_admins(principal_id) SELECT id FROM identity.principals LIMIT 1",
+    ] {
+        assert!(sqlx::query(statement)
+            .execute(admin_catalog.pool())
+            .await
+            .is_err());
+    }
     let digest: Vec<u8> =
         sqlx::query_scalar("SELECT token_digest FROM identity.sessions WHERE id=$1::uuid")
             .bind(first.id())
@@ -212,7 +281,7 @@ async fn credentials_and_sessions_fail_closed() {
         Err(AuthError::InvalidSession)
     );
     assert_eq!(
-        svc.change_lifecycle(first.token(), organization, LifecycleCommand::Archive)
+        admin.change_lifecycle(first.token(), organization, LifecycleCommand::Archive)
             .await,
         Err(LifecycleAdminError::Denied)
     );
@@ -224,17 +293,23 @@ async fn credentials_and_sessions_fail_closed() {
         Err(AuthError::InvalidSession)
     );
     assert_eq!(
-        svc.change_lifecycle(expired.token(), organization, LifecycleCommand::Archive)
+        admin.change_lifecycle(expired.token(), organization, LifecycleCommand::Archive)
             .await,
         Err(LifecycleAdminError::Denied)
     );
     svc.set_password(principal, next, actor).await.unwrap();
+    // Ordinary password rotation cannot mint, alter or rotate privileged proofs.
+    assert_eq!(
+        admin.change_lifecycle(&current_admin_token, organization, LifecycleCommand::Archive)
+            .await,
+        Ok(false)
+    );
     assert_eq!(
         svc.authenticate(second.token()).await,
         Err(AuthError::InvalidSession)
     );
     assert_eq!(
-        svc.change_lifecycle(second.token(), organization, LifecycleCommand::Archive)
+        admin.change_lifecycle(second.token(), organization, LifecycleCommand::Archive)
             .await,
         Err(LifecycleAdminError::Denied)
     );
@@ -257,7 +332,12 @@ async fn credentials_and_sessions_fail_closed() {
         Err(AuthError::InvalidCredentials)
     ));
     assert_eq!(
-        svc.change_lifecycle(current.token(), organization, LifecycleCommand::Archive)
+        admin.change_lifecycle(current.token(), organization, LifecycleCommand::Archive)
+            .await,
+        Err(LifecycleAdminError::Denied)
+    );
+    assert_eq!(
+        admin.change_lifecycle(&current_admin_token, organization, LifecycleCommand::Archive)
             .await,
         Err(LifecycleAdminError::Denied)
     );
@@ -276,7 +356,8 @@ async fn credentials_and_sessions_fail_closed() {
         "SELECT * FROM identity.platform_lifecycle_admins",
         "INSERT INTO identity.platform_lifecycle_admins(principal_id) SELECT id FROM identity.principals LIMIT 1",
         "DELETE FROM identity.platform_lifecycle_admins",
-        "SELECT identity.change_organization_lifecycle(NULL::bytea,NULL::uuid,'active')",
+        "SELECT identity.change_privileged_organization_lifecycle(NULL::bytea,NULL::uuid,'active')",
+        "SELECT * FROM identity.platform_admin_sessions",
         "UPDATE identity.organization_lifecycle_admin_events SET to_state='archived'",
         "DELETE FROM identity.organization_lifecycle_admin_events",
     ] {
@@ -291,10 +372,33 @@ async fn credentials_and_sessions_fail_closed() {
     .unwrap();
     assert_eq!(count, 5);
     worker.pool().close().await;
+    admin_catalog.pool().close().await;
     owner.close().await;
     catalog.pool().close().await;
     assert_eq!(
         svc.authenticate(current.token()).await,
         Err(AuthError::Unavailable)
     );
+}
+
+async fn issue_admin_session(owner: &sqlx::PgPool, principal: PrincipalId) -> (String, String) {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use ring::{
+        digest,
+        rand::{SecureRandom, SystemRandom},
+    };
+    let mut secret = [0u8; 32];
+    SystemRandom::new().fill(&mut secret).unwrap();
+    let hash = digest::digest(&digest::SHA256, &secret);
+    let id: String = sqlx::query_scalar(
+        "INSERT INTO identity.platform_admin_sessions(id,principal_id,grant_id,token_digest,expires_at)
+         SELECT gen_random_uuid(),principal_id,grant_id,$2,clock_timestamp()+interval '10 minutes'
+         FROM identity.platform_lifecycle_admins WHERE principal_id=$1::uuid RETURNING id::text",
+    )
+    .bind(principal.to_string())
+    .bind(hash.as_ref())
+    .fetch_one(owner)
+    .await
+    .unwrap();
+    (id, URL_SAFE_NO_PAD.encode(secret))
 }
