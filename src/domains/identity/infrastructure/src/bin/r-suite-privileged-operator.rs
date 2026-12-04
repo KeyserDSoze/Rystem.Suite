@@ -161,7 +161,9 @@ mod unix {
                 };
                 drop(url);
                 match operation {
-                    Operation::Revoke(principal, session) => issuer.revoke(principal, session).await,
+                    Operation::Revoke(principal, session) => {
+                        issuer.revoke(principal, session).await
+                    }
                     Operation::Issue(principal, ttl, path) => {
                         return delivered(issuer.issue_to_file(principal, ttl, path).await);
                     }
