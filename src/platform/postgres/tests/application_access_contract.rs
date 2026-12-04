@@ -410,6 +410,9 @@ async fn application_roles_isolate_schemas_and_organizations() {
     .await
     .unwrap();
     provisioner.revoke_suspended_access(a).await.unwrap();
+    for session in &mut held {
+        assert!(sqlx::query("SELECT 1").execute(session).await.is_err());
+    }
     provisioner.revoke_suspended_access(a).await.unwrap();
     let public_connect: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM pg_database d,
@@ -421,9 +424,6 @@ async fn application_roles_isolate_schemas_and_organizations() {
     .await
     .unwrap();
     assert!(!public_connect);
-    for session in &mut held {
-        assert!(sqlx::query("SELECT 1").execute(session).await.is_err());
-    }
     sqlx::query("SELECT 1").execute(&mut other).await.unwrap();
     sqlx::query("SELECT 1").execute(&mut conn).await.unwrap();
     for (role, _) in &roles {
