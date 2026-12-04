@@ -11,8 +11,7 @@ fn main() -> std::process::ExitCode {
 mod unix {
     use r_i_domain::principals::PrincipalId;
     use r_i_infrastructure::{
-        privileged_issuance::PrivilegedIssuer,
-        protected_delivery::DeliveryError,
+        privileged_issuance::PrivilegedIssuer, protected_delivery::DeliveryError,
     };
     use std::{
         env,
@@ -129,7 +128,10 @@ mod unix {
     }
 
     pub async fn run() -> ExitCode {
-        let args: Result<Vec<_>, _> = env::args_os().skip(1).map(|arg| arg.into_string()).collect();
+        let args: Result<Vec<_>, _> = env::args_os()
+            .skip(1)
+            .map(|arg| arg.into_string())
+            .collect();
         let Ok(args) = args else {
             return failed();
         };
