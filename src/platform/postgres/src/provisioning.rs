@@ -188,7 +188,7 @@ impl Provisioner {
             return Ok(AccessReconcile::Stale);
         };
         let result = match action.as_str() {
-            "revoked" => self.revoke_access(id, Some(generation)).await,
+            "revoked" => self.revoke_access(id, Some(generation), None).await,
             "restored" => self.restore_access(id, Some(generation)).await,
             _ => return Err(ProvisioningError::IdentityMismatch),
         };
@@ -205,16 +205,22 @@ impl Provisioner {
         &self,
         id: OrganizationId,
     ) -> Result<(), ProvisioningError> {
-        self.revoke_access(id, None).await
+        self.revoke_access(id, None, Some("suspended")).await
+    }
+
+    /// Terminal revocation for a ready archived organization; never restores access.
+    pub async fn revoke_archived_access(&self, id: OrganizationId) -> Result<(), ProvisioningError> {
+        self.revoke_access(id, None, Some("archived")).await
     }
 
     async fn revoke_access(
         &self,
         id: OrganizationId,
         expected_generation: Option<i64>,
+        expected_lifecycle: Option<&str>,
     ) -> Result<(), ProvisioningError> {
         let (intent_id, generation) = self
-            .record_access_intent(id, "revoked", expected_generation)
+            .record_access_intent(id, "revoked", expected_generation, expected_lifecycle)
             .await?;
         let mut catalog_tx = self
             .catalog
@@ -222,12 +228,13 @@ impl Provisioner {
             .await
             .map_err(|_| ProvisioningError::CatalogUnavailable)?;
         let eligible: Option<bool> = sqlx::query_scalar(
-            "SELECT lifecycle_state='suspended' AND provisioning_state='ready'
-             AND lifecycle_generation=$2
+            "SELECT lifecycle_state IN ('suspended','archived') AND provisioning_state='ready'
+             AND lifecycle_generation=$2 AND ($3::text IS NULL OR lifecycle_state=$3)
              FROM identity.organizations WHERE id=$1::uuid FOR UPDATE",
         )
         .bind(id.to_string())
         .bind(generation)
+        .bind(expected_lifecycle)
         .fetch_optional(&mut *catalog_tx)
         .await
         .map_err(|_| ProvisioningError::CatalogUnavailable)?;
@@ -347,7 +354,7 @@ impl Provisioner {
         expected_generation: Option<i64>,
     ) -> Result<(), ProvisioningError> {
         let (intent_id, generation) = self
-            .record_access_intent(id, "restored", expected_generation)
+            .record_access_intent(id, "restored", expected_generation, Some("active"))
             .await?;
         let mut catalog_tx = self
             .catalog
@@ -491,13 +498,15 @@ impl Provisioner {
         id: OrganizationId,
         action: &str,
         expected_generation: Option<i64>,
+        expected_lifecycle: Option<&str>,
     ) -> Result<(i64, i64), ProvisioningError> {
         sqlx::query_as(
             "INSERT INTO identity.tenant_access_intents (organization_id,action)
              SELECT id,$2 FROM identity.organizations
              WHERE id=$1::uuid AND provisioning_state='ready'
              AND ($4::bigint IS NULL OR lifecycle_generation=$4)
-             AND (($2='revoked' AND lifecycle_state='suspended')
+             AND ($5::text IS NULL OR lifecycle_state=$5)
+             AND (($2='revoked' AND lifecycle_state IN ('suspended','archived'))
                OR ($2='restored' AND lifecycle_state='active'
                    AND schema_version=$3 AND schema_last_result='ready'))
              FOR SHARE
@@ -507,6 +516,7 @@ impl Provisioner {
         .bind(action)
         .bind(CURRENT_VERSION)
         .bind(expected_generation)
+        .bind(expected_lifecycle)
         .fetch_optional(&self.catalog)
         .await
         .map_err(|_| ProvisioningError::CatalogUnavailable)?
