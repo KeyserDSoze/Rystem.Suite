@@ -251,6 +251,7 @@ async fn credentials_and_sessions_fail_closed() {
         "INSERT INTO identity.platform_admin_sessions(id,principal_id,grant_id,token_digest,expires_at) SELECT id,principal_id,grant_id,token_digest,expires_at FROM identity.platform_admin_sessions WHERE false",
         "UPDATE identity.platform_admin_sessions SET revoked_at=NULL",
         "SELECT identity.change_privileged_organization_lifecycle(NULL::bytea,NULL::uuid,'active')",
+        "SELECT identity.change_organization_lifecycle(NULL::bytea,NULL::uuid,'active')",
     ] {
         assert!(sqlx::query(statement).execute(catalog.pool()).await.is_err());
     }
@@ -274,6 +275,23 @@ async fn credentials_and_sessions_fail_closed() {
             .unwrap();
     assert_eq!(digest.len(), 32);
     assert_ne!(digest, first.token().as_bytes());
+    let ordinary_proof: String = sqlx::query_scalar(
+        "SELECT identity.change_privileged_organization_lifecycle($1,$2::uuid,'archived')",
+    )
+    .bind(&digest)
+    .bind(organization.to_string())
+    .fetch_one(admin_catalog.pool())
+    .await
+    .unwrap();
+    assert_eq!(ordinary_proof, "denied");
+    assert!(sqlx::query_scalar::<_, String>(
+        "SELECT identity.change_privileged_organization_lifecycle($1,$2::uuid,'archived')",
+    )
+    .bind(&digest)
+    .bind(organization.to_string())
+    .fetch_one(catalog.pool())
+    .await
+    .is_err());
     assert!(svc.logout(first.token()).await.unwrap());
     assert!(!svc.logout(first.token()).await.unwrap());
     assert_eq!(
