@@ -410,7 +410,10 @@ async fn credentials_and_sessions_fail_closed() {
         .unwrap();
         assert_eq!(count, 5);
         assert!(fs::read_to_string(&occupied).unwrap() == "sentinel");
-        grantor.approve(principal, 600, IssuanceOperation::Issue).await.unwrap();
+        grantor
+            .approve(principal, 600, IssuanceOperation::Issue)
+            .await
+            .unwrap();
         let first_path = root.join("first");
         let first_id = issuer
             .issue_to_file(principal, 600, &first_path)
@@ -428,7 +431,10 @@ async fn credentials_and_sessions_fail_closed() {
                 .await,
             Err(LifecycleAdminError::InvalidTransition)
         );
-        grantor.approve(principal, 600, IssuanceOperation::Rotate).await.unwrap();
+        grantor
+            .approve(principal, 600, IssuanceOperation::Rotate)
+            .await
+            .unwrap();
         let next_path = root.join("next");
         let next_id = issuer
             .rotate_to_file(principal, 600, &next_path)
@@ -523,7 +529,14 @@ async fn credentials_and_sessions_fail_closed() {
         assert!(!denied.status.success());
         let approved = operator(&grantor_url, &["approve-issue", &principal_arg, "600"]);
         assert!(approved.status.success());
-        assert!(String::from_utf8(approved.stdout).unwrap().trim().parse::<i64>().unwrap() > 0);
+        assert!(
+            String::from_utf8(approved.stdout)
+                .unwrap()
+                .trim()
+                .parse::<i64>()
+                .unwrap()
+                > 0
+        );
         let output = operator(&issuer_url, &["issue", &principal_arg, "600", path_arg]);
         assert!(output.status.success());
         let session = String::from_utf8(output.stdout).unwrap();
@@ -682,7 +695,10 @@ async fn credentials_and_sessions_fail_closed() {
         assert_eq!(actor_id, &principal.to_string());
         assert_eq!(session_id, &admin_session);
     }
-    grantor.approve(principal, 63, IssuanceOperation::Issue).await.unwrap();
+    grantor
+        .approve(principal, 63, IssuanceOperation::Issue)
+        .await
+        .unwrap();
     assert!(grantor.remove_grant(principal).await.unwrap());
     assert!(!grantor.remove_grant(principal).await.unwrap());
     assert_eq!(
