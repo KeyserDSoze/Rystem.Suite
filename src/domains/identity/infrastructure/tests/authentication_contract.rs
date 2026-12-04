@@ -986,6 +986,8 @@ async fn credentials_and_sessions_fail_closed() {
         "DELETE FROM identity.platform_lifecycle_admins",
         "SELECT identity.change_privileged_organization_lifecycle(NULL::bytea,NULL::uuid,'active')",
         "SELECT * FROM identity.platform_admin_sessions",
+        "SELECT identity.cancel_platform_admin_issuance(NULL::uuid,1)",
+        "UPDATE identity.platform_admin_issuance_approvals SET cancelled_at=NULL",
         "UPDATE identity.organization_lifecycle_admin_events SET to_state='archived'",
         "DELETE FROM identity.organization_lifecycle_admin_events",
     ] {
