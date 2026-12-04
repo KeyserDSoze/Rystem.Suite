@@ -314,8 +314,12 @@ async fn organization_readiness_is_worker_owned() {
     // The catalog must enforce the same transition graph as the aggregate.
     for state in ["active", "suspended"] {
         let mut tx = conn.begin().await.unwrap();
-        let result = sqlx::query("UPDATE identity.organizations SET lifecycle_state=$2 WHERE id=$1::uuid")
-            .bind(id).bind(state).execute(&mut *tx).await;
+        let result =
+            sqlx::query("UPDATE identity.organizations SET lifecycle_state=$2 WHERE id=$1::uuid")
+                .bind(id)
+                .bind(state)
+                .execute(&mut *tx)
+                .await;
         tx.rollback().await.unwrap();
         assert!(
             matches!(result, Err(sqlx::Error::Database(ref e)) if e.code().as_deref() == Some("23514")),
