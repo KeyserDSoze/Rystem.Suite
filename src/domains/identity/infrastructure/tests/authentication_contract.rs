@@ -102,6 +102,28 @@ async fn credentials_and_sessions_fail_closed() {
         .execute(&owner)
         .await
         .unwrap();
+    // Even a ready organization cannot be activated by a raw runtime write.
+    for statement in [
+        "UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid",
+        "UPDATE identity.organizations SET lifecycle_state=lifecycle_state WHERE id=$1::uuid",
+        "INSERT INTO identity.organizations(id,slug,display_name,lifecycle_state) SELECT id,'forged','Forged','pending' FROM identity.organizations WHERE id=$1::uuid AND false",
+    ] {
+        let mut tx = catalog.pool().begin().await.unwrap();
+        let result = sqlx::query(statement)
+            .bind(organization.to_string())
+            .execute(&mut *tx)
+            .await;
+        tx.rollback().await.unwrap();
+        assert!(
+            matches!(result, Err(sqlx::Error::Database(ref e)) if e.code().as_deref() == Some("42501")),
+            "direct lifecycle write must be denied: {statement}"
+        );
+    }
+    sqlx::query("UPDATE identity.organizations SET display_name='Renamed' WHERE id=$1::uuid")
+        .bind(organization.to_string())
+        .execute(catalog.pool())
+        .await
+        .unwrap();
     let native = svc
         .login_for("auth-alice", password, 3600, SessionAudience::Native)
         .await
