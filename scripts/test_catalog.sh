@@ -220,9 +220,19 @@ wait_access() {
 catalog_sql "UPDATE identity.organizations SET lifecycle_state='active' WHERE id='$first'"
 first_suffix="${first//-/}"
 test "$(worker_sql "SELECT has_database_privilege('rs_app_$first_suffix','rs_org_$first_suffix','CONNECT')")" = t
+# Initial activation is not a restoration; rollback must not leak a request.
+test "$(worker_sql "SELECT count(*) FROM identity.lifecycle_access_outbox WHERE organization_id='$first'")" = 0
+catalog_sql "BEGIN; UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id='$first'; ROLLBACK"
+test "$(worker_sql "SELECT count(*) FROM identity.lifecycle_access_outbox WHERE organization_id='$first'")" = 0
 catalog_sql "UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id='$first'"
 generation="$(worker_sql "SELECT lifecycle_generation FROM identity.organizations WHERE id='$first'")"
-worker_sql "INSERT INTO identity.tenant_access_intents(organization_id,action) VALUES('$first','revoked')"
+catalog_sql "UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id='$first'"
+test "$(worker_sql "SELECT count(*) FROM identity.lifecycle_access_outbox WHERE organization_id='$first' AND action='revoked' AND lifecycle_generation=$generation")" = 1
+test "$(worker_sql "SELECT count(*) FROM identity.tenant_access_intents WHERE organization_id='$first'")" = 0
+if catalog_sql "SELECT * FROM identity.lifecycle_access_outbox"; then exit 1; fi
+if catalog_sql "INSERT INTO identity.lifecycle_access_outbox(organization_id,lifecycle_generation,action) VALUES('$first',$generation,'restored')"; then exit 1; fi
+if worker_sql "UPDATE identity.lifecycle_access_outbox SET action='restored' WHERE organization_id='$first'"; then exit 1; fi
+if worker_sql "DELETE FROM identity.lifecycle_access_outbox WHERE organization_id='$first'"; then exit 1; fi
 start_worker
 wait_access "$first" revoked "$generation"
 test "$(worker_sql "SELECT has_database_privilege('rs_app_$first_suffix','rs_org_$first_suffix','CONNECT')")" = f
@@ -230,7 +240,9 @@ test "$(worker_sql "SELECT has_database_privilege('rs_app_$suffix','rs_org_$suff
 stop_worker
 catalog_sql "UPDATE identity.organizations SET lifecycle_state='active' WHERE id='$first'"
 generation="$(worker_sql "SELECT lifecycle_generation FROM identity.organizations WHERE id='$first'")"
-worker_sql "INSERT INTO identity.tenant_access_intents(organization_id,action) VALUES('$first','restored')"
+test "$(worker_sql "SELECT count(*) FROM identity.lifecycle_access_outbox WHERE organization_id='$first' AND action='restored' AND lifecycle_generation=$generation")" = 1
+test "$(worker_sql "SELECT count(*) FROM identity.lifecycle_access_outbox WHERE organization_id='$first'")" = 2
+test "$(worker_sql "SELECT count(*) FROM identity.tenant_access_intents WHERE organization_id='$first' AND lifecycle_generation=$generation")" = 0
 start_worker
 wait_access "$first" restored "$generation"
 test "$(worker_sql "SELECT has_database_privilege('rs_app_$first_suffix','rs_org_$first_suffix','CONNECT')")" = t
