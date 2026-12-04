@@ -99,6 +99,21 @@ impl OwnerCatalogPool {
     }
 }
 
+/// Dedicated offline issuance identity; no direct access to secret tables.
+pub struct IssuerCatalogPool(PgPool);
+
+impl IssuerCatalogPool {
+    pub async fn connect(url: &str) -> Result<Self, CatalogError> {
+        Ok(Self(
+            connect_checked(url, PoolConfig::new(1)?, "rsuite_catalog_issuer").await?,
+        ))
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.0
+    }
+}
+
 async fn connect_checked(
     url: &str,
     config: PoolConfig,
