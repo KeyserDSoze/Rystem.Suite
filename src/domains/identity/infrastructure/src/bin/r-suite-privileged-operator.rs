@@ -27,8 +27,8 @@ mod unix {
         Approve(PrincipalId, u32, IssuanceOperation),
         CancelApproval(PrincipalId, i64),
         ListApprovals(PrincipalId, i64, u32),
-        Issue(PrincipalId, u32, &'a Path),
-        Rotate(PrincipalId, u32, &'a Path),
+        Issue(PrincipalId, i64, u32, &'a Path),
+        Rotate(PrincipalId, i64, u32, &'a Path),
         Revoke(PrincipalId, &'a str),
     }
 
@@ -90,16 +90,22 @@ mod unix {
                 };
                 Some(Operation::Approve(principal, ttl, kind))
             }
-            [command, _, ttl, destination] if matches!(command.as_str(), "issue" | "rotate") => {
+            [command, _, approval, ttl, destination]
+                if matches!(command.as_str(), "issue" | "rotate") =>
+            {
+                let approval = approval.parse::<i64>().ok()?;
+                if approval <= 0 {
+                    return None;
+                }
                 let ttl = ttl.parse::<u32>().ok()?;
                 let destination = Path::new(destination);
                 if !(60..=900).contains(&ttl) || !destination.is_absolute() {
                     return None;
                 }
                 if command == "issue" {
-                    Some(Operation::Issue(principal, ttl, destination))
+                    Some(Operation::Issue(principal, approval, ttl, destination))
                 } else {
-                    Some(Operation::Rotate(principal, ttl, destination))
+                    Some(Operation::Rotate(principal, approval, ttl, destination))
                 }
             }
             [command, _, session] if command == "revoke" => {
@@ -167,7 +173,7 @@ mod unix {
             return failed();
         };
         let Some(operation) = parse(&args) else {
-            eprintln!("Expected grant/remove-grant PRINCIPAL, approve-issue/approve-rotate PRINCIPAL TTL, cancel-approval PRINCIPAL APPROVAL_ID, list-approvals PRINCIPAL AFTER_ID LIMIT, issue/rotate PRINCIPAL TTL ABSOLUTE_FILE, or revoke PRINCIPAL SESSION.");
+            eprintln!("Expected grant/remove-grant PRINCIPAL, approve-issue/approve-rotate PRINCIPAL TTL, cancel-approval PRINCIPAL APPROVAL_ID, list-approvals PRINCIPAL AFTER_ID LIMIT, issue/rotate PRINCIPAL APPROVAL_ID TTL ABSOLUTE_FILE, or revoke PRINCIPAL SESSION.");
             return ExitCode::FAILURE;
         };
         let Some(url) = read_catalog_url() else {
@@ -239,11 +245,11 @@ mod unix {
                     Operation::Revoke(principal, session) => {
                         issuer.revoke(principal, session).await
                     }
-                    Operation::Issue(principal, ttl, path) => {
-                        return delivered(issuer.issue_to_file(principal, ttl, path).await);
+                    Operation::Issue(principal, approval, ttl, path) => {
+                        return delivered(issuer.issue_to_file(principal, approval, ttl, path).await);
                     }
-                    Operation::Rotate(principal, ttl, path) => {
-                        return delivered(issuer.rotate_to_file(principal, ttl, path).await);
+                    Operation::Rotate(principal, approval, ttl, path) => {
+                        return delivered(issuer.rotate_to_file(principal, approval, ttl, path).await);
                     }
                     _ => return failed(),
                 }
