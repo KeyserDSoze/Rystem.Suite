@@ -184,8 +184,8 @@ impl AccessWorker {
         }
     }
 
-    /// Materialize at most one current lifecycle request. Historical requests
-    /// stay immutable; an existing intent for the generation needs no dispatch.
+    /// Materialize at most one current lifecycle request or historical denial.
+    /// Never infer restoration without an explicit current outbox request.
     pub async fn dispatch_lifecycle_intent(&self) -> Result<(), WorkerError> {
         let mut tx = self
             .catalog
@@ -200,20 +200,21 @@ impl AccessWorker {
         if locked {
             sqlx::query(
                 "INSERT INTO identity.tenant_access_intents (organization_id,action)
-                 SELECT o.id,q.action
-                 FROM identity.lifecycle_access_outbox q
-                 JOIN identity.organizations o ON o.id=q.organization_id
-                 WHERE o.lifecycle_generation=q.lifecycle_generation
-                   AND o.provisioning_state='ready'
-                   AND ((q.action='revoked' AND o.lifecycle_state IN ('suspended','archived'))
+                 SELECT o.id,COALESCE(q.action,'revoked')
+                 FROM identity.organizations o
+                 LEFT JOIN identity.lifecycle_access_outbox q
+                   ON q.organization_id=o.id AND q.lifecycle_generation=o.lifecycle_generation
+                 WHERE o.provisioning_state='ready'
+                   AND ((o.lifecycle_state IN ('suspended','archived')
+                         AND (q.action IS NULL OR q.action='revoked'))
                      OR (q.action='restored' AND o.lifecycle_state='active'
                          AND o.schema_version=$1 AND o.schema_last_result='ready'))
                    AND NOT EXISTS (
                        SELECT 1 FROM identity.tenant_access_intents i
-                       WHERE i.organization_id=q.organization_id
-                         AND i.lifecycle_generation=q.lifecycle_generation
-                         AND i.action=q.action)
-                 ORDER BY q.occurred_at,q.organization_id
+                       WHERE i.organization_id=o.id
+                         AND i.lifecycle_generation=o.lifecycle_generation
+                         AND i.action=COALESCE(q.action,'revoked'))
+                 ORDER BY q.occurred_at NULLS FIRST,o.id
                  LIMIT 1 FOR SHARE OF o",
             )
             .bind(CURRENT_VERSION)
