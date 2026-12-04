@@ -769,4 +769,59 @@ async fn application_roles_isolate_schemas_and_organizations() {
         .unwrap()
         .close()
         .await;
+    use r_suite_postgres::worker::{AccessTick, AccessWorker};
+    let worker = AccessWorker::new(control.pool().clone(), admin.clone());
+    let broken = AccessWorker::new(control.pool().clone(), admin.clone().port(1));
+    assert_eq!(worker.tick().await.unwrap(), AccessTick::Idle);
+
+    // An obsolete latest intent cannot be selected, even after an ABA cycle.
+    assert!(matches!(
+        unavailable.restore_active_access(b).await,
+        Err(ProvisioningError::Infrastructure)
+    ));
+    for state in ["suspended", "active"] {
+        sqlx::query("UPDATE identity.organizations SET lifecycle_state=$2 WHERE id=$1::uuid")
+            .bind(b.to_string())
+            .bind(state)
+            .execute(catalog.pool())
+            .await
+            .unwrap();
+    }
+    assert_eq!(worker.tick().await.unwrap(), AccessTick::Idle);
+
+    assert!(matches!(
+        unavailable.restore_active_access(b).await,
+        Err(ProvisioningError::Infrastructure)
+    ));
+    sqlx::query("UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id=$1::uuid")
+        .bind(a.to_string())
+        .execute(catalog.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        unavailable.revoke_suspended_access(a).await,
+        Err(ProvisioningError::Infrastructure)
+    ));
+    let mut lock = control.pool().begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(0x5253554954450005_i64)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    assert_eq!(worker.tick().await.unwrap(), AccessTick::Busy);
+    lock.rollback().await.unwrap();
+
+    // A failed attempt creates a newer intent, so the other tenant goes next.
+    assert_eq!(broken.tick().await.unwrap(), AccessTick::Retry(b));
+    assert_eq!(worker.tick().await.unwrap(), AccessTick::Applied(a));
+    let blocked = admin
+        .clone()
+        .database(names.database())
+        .username(&Application::Identity.role(a))
+        .password(ri);
+    assert!(PgConnection::connect_with(&blocked).await.is_err());
+    sqlx::query("SELECT 1").execute(&mut other).await.unwrap();
+    assert_eq!(worker.tick().await.unwrap(), AccessTick::Applied(b));
+    assert_eq!(worker.tick().await.unwrap(), AccessTick::Idle);
+    sqlx::query("SELECT 1").execute(&mut other).await.unwrap();
 }
