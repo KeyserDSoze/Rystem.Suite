@@ -417,6 +417,10 @@ pub(crate) fn valid_secret(secret: &str) -> bool {
 /// ASCII-only input avoids SASLprep ambiguity. A verifier is sensitive, not a log value.
 pub(crate) fn scram_verifier(secret: &str) -> Result<String, ProvisioningError> {
     use rand::SecureRandom;
+    // Enforce the ASCII secret contract even for future internal callers.
+    if !valid_secret(secret) {
+        return Err(ProvisioningError::InvalidConfiguration);
+    }
     let mut salt = [0u8; 16];
     rand::SystemRandom::new()
         .fill(&mut salt)
