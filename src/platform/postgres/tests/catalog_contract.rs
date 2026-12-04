@@ -311,11 +311,20 @@ async fn organization_readiness_is_worker_owned() {
     .await
     .unwrap();
     assert_eq!(after, before);
-    // Legitimate metadata/lifecycle writes remain available. Roll back the
-    // deliberately simulated activation; actual provisioning is tested separately.
+    // The catalog must enforce the same transition graph as the aggregate.
+    for state in ["active", "suspended"] {
+        let mut tx = conn.begin().await.unwrap();
+        let result = sqlx::query("UPDATE identity.organizations SET lifecycle_state=$2 WHERE id=$1::uuid")
+            .bind(id).bind(state).execute(&mut *tx).await;
+        tx.rollback().await.unwrap();
+        assert!(
+            matches!(result, Err(sqlx::Error::Database(ref e)) if e.code().as_deref() == Some("23514")),
+            "unready pending organization must not become {state}"
+        );
+    }
     let mut tx = conn.begin().await.unwrap();
     assert_eq!(
-        sqlx::query("UPDATE identity.organizations SET display_name='Probe',lifecycle_state='active' WHERE id=$1::uuid")
+        sqlx::query("UPDATE identity.organizations SET display_name='Probe',lifecycle_state='pending' WHERE id=$1::uuid")
             .bind(id).execute(&mut *tx).await.unwrap().rows_affected(),
         1
     );
@@ -340,7 +349,50 @@ async fn organization_readiness_is_worker_owned() {
     .await
     .unwrap();
     assert_eq!(ready, ("ready".into(), CURRENT_VERSION, "ready".into()));
+    tx.commit().await.unwrap();
+
+    // Fixture readiness was seeded by the control plane; runtime can now
+    // exercise domain-valid transitions and must reject forbidden edges.
+    let mut tx = runtime.pool().begin().await.unwrap();
+    for (from, to, allowed) in [
+        ("pending", "active", true),
+        ("active", "pending", false),
+        ("active", "archived", false),
+        ("active", "suspended", true),
+        ("suspended", "pending", false),
+        ("suspended", "active", true),
+        ("active", "active", true),
+        ("active", "suspended", true),
+        ("suspended", "archived", true),
+        ("archived", "active", false),
+        ("archived", "pending", false),
+        ("archived", "suspended", false),
+    ] {
+        let mut savepoint = sqlx::Acquire::begin(&mut tx).await.unwrap();
+        let result = sqlx::query(
+            "UPDATE identity.organizations SET lifecycle_state=$3
+             WHERE id=$1::uuid AND lifecycle_state=$2",
+        )
+        .bind(id)
+        .bind(from)
+        .bind(to)
+        .execute(&mut *savepoint)
+        .await;
+        if allowed {
+            assert_eq!(result.unwrap().rows_affected(), 1);
+            savepoint.commit().await.unwrap();
+        } else {
+            savepoint.rollback().await.unwrap();
+            assert!(
+                matches!(result, Err(sqlx::Error::Database(ref e)) if e.code().as_deref() == Some("23514")),
+                "invalid lifecycle edge {from} -> {to}"
+            );
+        }
+    }
     tx.rollback().await.unwrap();
+    // Restore the original fixture readiness for subsequent contracts.
+    sqlx::query("UPDATE identity.organizations SET provisioning_state='pending',schema_version=0,schema_last_result='pending' WHERE id=$1::uuid")
+        .bind(id).execute(worker.pool()).await.unwrap();
     for query in [
         "UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid",
         "UPDATE identity.organizations SET display_name='Probe' WHERE id=$1::uuid",
