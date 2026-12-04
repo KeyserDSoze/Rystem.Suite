@@ -1,5 +1,6 @@
-use r_i_domain::principals::PrincipalId;
-use r_i_infrastructure::authentication::{AuthError, AuthService, PasswordEngine};
+use r_i_application::lifecycle::{LifecycleAdminError, LifecycleAdministration, LifecycleCommand};
+use r_i_domain::{principals::PrincipalId, OrganizationId};
+use r_i_infrastructure::authentication::{AuthError, AuthService, PasswordEngine, SessionAudience};
 use r_suite_postgres::{CatalogPool, PoolConfig};
 use sqlx::postgres::PgPoolOptions;
 
@@ -66,6 +67,113 @@ async fn credentials_and_sessions_fail_closed() {
     assert_ne!(first.token(), second.token());
     assert_eq!(first.token().len(), 43);
     assert_eq!(svc.authenticate(first.token()).await.unwrap(), principal);
+
+    // Authentication alone does not grant platform lifecycle authority.
+    let organization = OrganizationId::from_bytes([143; 16]).unwrap();
+    let unknown = OrganizationId::from_bytes([144; 16]).unwrap();
+    sqlx::query("INSERT INTO identity.organizations(id,slug,display_name) VALUES($1::uuid,'auth-lifecycle','Lifecycle')")
+        .bind(organization.to_string()).execute(catalog.pool()).await.unwrap();
+    assert_eq!(
+        svc.change_lifecycle(first.token(), organization, LifecycleCommand::Activate)
+            .await,
+        Err(LifecycleAdminError::Denied)
+    );
+    for statement in [
+        "INSERT INTO identity.platform_lifecycle_admins(principal_id) SELECT id FROM identity.principals LIMIT 1",
+        "DELETE FROM identity.platform_lifecycle_admins",
+        "INSERT INTO identity.organization_lifecycle_admin_events(organization_id,actor_id,session_id,from_state,to_state) SELECT o.id,p.id,s.id,'pending','active' FROM identity.organizations o CROSS JOIN identity.principals p CROSS JOIN identity.sessions s LIMIT 1",
+        "UPDATE identity.organization_lifecycle_admin_events SET to_state='archived'",
+        "DELETE FROM identity.organization_lifecycle_admin_events",
+    ] {
+        assert!(sqlx::query(statement).execute(catalog.pool()).await.is_err());
+    }
+    sqlx::query("INSERT INTO identity.platform_lifecycle_admins(principal_id) VALUES($1::uuid)")
+        .bind(principal.to_string())
+        .execute(&owner)
+        .await
+        .unwrap();
+    assert_eq!(
+        svc.change_lifecycle(first.token(), organization, LifecycleCommand::Activate)
+            .await,
+        Err(LifecycleAdminError::InvalidTransition)
+    );
+    sqlx::query("UPDATE identity.organizations SET provisioning_state='ready' WHERE id=$1::uuid")
+        .bind(organization.to_string())
+        .execute(&owner)
+        .await
+        .unwrap();
+    let native = svc
+        .login_for("auth-alice", password, 3600, SessionAudience::Native)
+        .await
+        .unwrap();
+    assert_eq!(
+        svc.change_lifecycle(native.token(), organization, LifecycleCommand::Activate)
+            .await,
+        Err(LifecycleAdminError::Denied)
+    );
+    assert_eq!(
+        svc.change_lifecycle(first.token(), unknown, LifecycleCommand::Activate)
+            .await,
+        Err(LifecycleAdminError::NotFound)
+    );
+    for command in [
+        LifecycleCommand::Activate,
+        LifecycleCommand::Suspend,
+        LifecycleCommand::Activate,
+        LifecycleCommand::Suspend,
+        LifecycleCommand::Archive,
+    ] {
+        assert_eq!(
+            svc.change_lifecycle(first.token(), organization, command).await,
+            Ok(true)
+        );
+    }
+    assert_eq!(
+        svc.change_lifecycle(first.token(), organization, LifecycleCommand::Archive)
+            .await,
+        Ok(false)
+    );
+    assert_eq!(
+        svc.change_lifecycle(first.token(), organization, LifecycleCommand::Activate)
+            .await,
+        Err(LifecycleAdminError::InvalidTransition)
+    );
+    let events: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT from_state,to_state,actor_id::text,session_id::text
+         FROM identity.organization_lifecycle_admin_events
+         WHERE organization_id=$1::uuid ORDER BY id",
+    )
+    .bind(organization.to_string())
+    .fetch_all(&owner)
+    .await
+    .unwrap();
+    assert_eq!(events.len(), 5);
+    for ((from, to, actor_id, session_id), (expected_from, expected_to)) in events.iter().zip([
+        ("pending", "active"),
+        ("active", "suspended"),
+        ("suspended", "active"),
+        ("active", "suspended"),
+        ("suspended", "archived"),
+    ]) {
+        assert_eq!((from.as_str(), to.as_str()), (expected_from, expected_to));
+        assert_eq!(actor_id, &principal.to_string());
+        assert_eq!(session_id, first.id());
+    }
+    sqlx::query("DELETE FROM identity.platform_lifecycle_admins WHERE principal_id=$1::uuid")
+        .bind(principal.to_string())
+        .execute(&owner)
+        .await
+        .unwrap();
+    assert_eq!(
+        svc.change_lifecycle(second.token(), organization, LifecycleCommand::Archive)
+            .await,
+        Err(LifecycleAdminError::Denied)
+    );
+    sqlx::query("INSERT INTO identity.platform_lifecycle_admins(principal_id) VALUES($1::uuid)")
+        .bind(principal.to_string())
+        .execute(&owner)
+        .await
+        .unwrap();
     let digest: Vec<u8> =
         sqlx::query_scalar("SELECT token_digest FROM identity.sessions WHERE id=$1::uuid")
             .bind(first.id())
@@ -80,6 +188,11 @@ async fn credentials_and_sessions_fail_closed() {
         svc.authenticate(first.token()).await,
         Err(AuthError::InvalidSession)
     );
+    assert_eq!(
+        svc.change_lifecycle(first.token(), organization, LifecycleCommand::Archive)
+            .await,
+        Err(LifecycleAdminError::Denied)
+    );
     assert_eq!(svc.authenticate(second.token()).await.unwrap(), principal);
     let expired = svc.login("auth-alice", password, 3600).await.unwrap();
     sqlx::query("UPDATE identity.sessions SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1::uuid").bind(expired.id()).execute(&owner).await.unwrap();
@@ -87,10 +200,20 @@ async fn credentials_and_sessions_fail_closed() {
         svc.authenticate(expired.token()).await,
         Err(AuthError::InvalidSession)
     );
+    assert_eq!(
+        svc.change_lifecycle(expired.token(), organization, LifecycleCommand::Archive)
+            .await,
+        Err(LifecycleAdminError::Denied)
+    );
     svc.set_password(principal, next, actor).await.unwrap();
     assert_eq!(
         svc.authenticate(second.token()).await,
         Err(AuthError::InvalidSession)
+    );
+    assert_eq!(
+        svc.change_lifecycle(second.token(), organization, LifecycleCommand::Archive)
+            .await,
+        Err(LifecycleAdminError::Denied)
     );
     assert!(matches!(
         svc.login("auth-alice", password, 3600).await,
@@ -110,6 +233,11 @@ async fn credentials_and_sessions_fail_closed() {
         svc.login("auth-alice", next, 3600).await,
         Err(AuthError::InvalidCredentials)
     ));
+    assert_eq!(
+        svc.change_lifecycle(current.token(), organization, LifecycleCommand::Archive)
+            .await,
+        Err(LifecycleAdminError::Denied)
+    );
     assert!(svc.set_password(principal, password, actor).await.is_err());
     assert!(sqlx::query("DELETE FROM identity.authentication_events")
         .execute(catalog.pool())
