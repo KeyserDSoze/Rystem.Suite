@@ -205,7 +205,7 @@ impl AccessWorker {
                  JOIN identity.organizations o ON o.id=q.organization_id
                  WHERE o.lifecycle_generation=q.lifecycle_generation
                    AND o.provisioning_state='ready'
-                   AND ((q.action='revoked' AND o.lifecycle_state='suspended')
+                   AND ((q.action='revoked' AND o.lifecycle_state IN ('suspended','archived'))
                      OR (q.action='restored' AND o.lifecycle_state='active'
                          AND o.schema_version=$1 AND o.schema_last_result='ready'))
                    AND NOT EXISTS (
@@ -260,7 +260,7 @@ impl AccessWorker {
                AND i.lifecycle_generation=o.lifecycle_generation
                AND NOT EXISTS (SELECT 1 FROM identity.tenant_access_events e
                                WHERE e.intent_id=i.id)
-               AND ((i.action='revoked' AND o.lifecycle_state='suspended')
+               AND ((i.action='revoked' AND o.lifecycle_state IN ('suspended','archived'))
                  OR (i.action='restored' AND o.lifecycle_state='active'
                      AND o.schema_version=$1 AND o.schema_last_result='ready'))
              ORDER BY i.id LIMIT 1",
