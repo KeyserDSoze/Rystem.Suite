@@ -44,6 +44,12 @@ fn application_role_names_are_fixed_and_tenant_scoped() {
 #[tokio::test]
 #[ignore = "isolated PostgreSQL fixture"]
 async fn application_roles_isolate_schemas_and_organizations() {
+    // Fixture-only lifecycle transitions; runtime access is tested separately.
+    let lifecycle_owner = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("R_SUITE_TEST_MIGRATION_URL").unwrap())
+        .await
+        .unwrap();
     let catalog = CatalogPool::connect(
         &std::env::var("R_SUITE_TEST_CATALOG_URL").unwrap(),
         PoolConfig::new(4).unwrap(),
@@ -78,7 +84,7 @@ async fn application_roles_isolate_schemas_and_organizations() {
         provisioner.provision(id, base).await.unwrap();
         sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
             .bind(id.to_string())
-            .execute(catalog.pool())
+            .execute(&lifecycle_owner)
             .await
             .unwrap();
     }
@@ -366,7 +372,7 @@ async fn application_roles_isolate_schemas_and_organizations() {
     ));
     sqlx::query("UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id=$1::uuid")
         .bind(a.to_string())
-        .execute(catalog.pool())
+        .execute(&lifecycle_owner)
         .await
         .unwrap();
     assert!(router
@@ -481,7 +487,7 @@ async fn application_roles_isolate_schemas_and_organizations() {
         .unwrap();
     sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
         .bind(a.to_string())
-        .execute(catalog.pool())
+        .execute(&lifecycle_owner)
         .await
         .unwrap();
     let mail_role = Application::Mail.role(a);
@@ -664,7 +670,7 @@ async fn application_roles_isolate_schemas_and_organizations() {
     ));
     sqlx::query("UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id=$1::uuid")
         .bind(a.to_string())
-        .execute(catalog.pool())
+        .execute(&lifecycle_owner)
         .await
         .unwrap();
     let before: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.tenant_access_intents")
@@ -689,7 +695,7 @@ async fn application_roles_isolate_schemas_and_organizations() {
     // An old restore must not survive an active -> suspended -> active cycle.
     sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
         .bind(a.to_string())
-        .execute(catalog.pool())
+        .execute(&lifecycle_owner)
         .await
         .unwrap();
     let generation: i64 = sqlx::query_scalar(
@@ -707,7 +713,7 @@ async fn application_roles_isolate_schemas_and_organizations() {
         sqlx::query("UPDATE identity.organizations SET lifecycle_state=$2 WHERE id=$1::uuid")
             .bind(a.to_string())
             .bind(state)
-            .execute(catalog.pool())
+            .execute(&lifecycle_owner)
             .await
             .unwrap();
     }
@@ -791,7 +797,7 @@ async fn application_roles_isolate_schemas_and_organizations() {
         sqlx::query("UPDATE identity.organizations SET lifecycle_state=$2 WHERE id=$1::uuid")
             .bind(b.to_string())
             .bind(state)
-            .execute(catalog.pool())
+            .execute(&lifecycle_owner)
             .await
             .unwrap();
     }
@@ -803,7 +809,7 @@ async fn application_roles_isolate_schemas_and_organizations() {
     ));
     sqlx::query("UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id=$1::uuid")
         .bind(a.to_string())
-        .execute(catalog.pool())
+        .execute(&lifecycle_owner)
         .await
         .unwrap();
     assert!(matches!(
@@ -885,7 +891,7 @@ async fn application_roles_isolate_schemas_and_organizations() {
         sqlx::query("UPDATE identity.organizations SET lifecycle_state=$2 WHERE id=$1::uuid")
             .bind(b.to_string())
             .bind(state)
-            .execute(catalog.pool())
+            .execute(&lifecycle_owner)
             .await
             .unwrap();
     }
@@ -928,7 +934,7 @@ async fn application_roles_isolate_schemas_and_organizations() {
     // Archival must supersede an incomplete suspension revocation.
     sqlx::query("UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id=$1::uuid")
         .bind(b.to_string())
-        .execute(catalog.pool())
+        .execute(&lifecycle_owner)
         .await
         .unwrap();
     assert!(matches!(
@@ -937,7 +943,7 @@ async fn application_roles_isolate_schemas_and_organizations() {
     ));
     sqlx::query("UPDATE identity.organizations SET lifecycle_state='archived' WHERE id=$1::uuid")
         .bind(b.to_string())
-        .execute(catalog.pool())
+        .execute(&lifecycle_owner)
         .await
         .unwrap();
     assert_eq!(
