@@ -1,6 +1,10 @@
 //! Durable, single-cluster organization reconciliation.
 
-use crate::{provisioning::Provisioner, secrets::SecretProvider};
+use crate::{
+    provisioning::{AccessReconcile, Provisioner, ProvisioningError},
+    schemas::CURRENT_VERSION,
+    secrets::SecretProvider,
+};
 use r_i_domain::OrganizationId;
 use sqlx::{postgres::PgConnectOptions, PgPool};
 use std::time::Duration;
@@ -138,5 +142,94 @@ impl<S: SecretProvider> ProvisioningWorker<S> {
         } else {
             Ok(Tick::Retry(id))
         }
+    }
+}
+
+const ACCESS_RECONCILIATION_LOCK: i64 = 0x5253554954450005;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessTick {
+    Idle,
+    Busy,
+    Applied(OrganizationId),
+    Stale(OrganizationId),
+    Retry(OrganizationId),
+}
+
+/// Trusted, bounded reconciliation of already recorded access intents.
+pub struct AccessWorker {
+    catalog: PgPool,
+    provisioner: Provisioner,
+}
+
+impl AccessWorker {
+    /// Requires at least two catalog connections for the scheduler and operation.
+    pub fn new(catalog: PgPool, cluster: PgConnectOptions) -> Self {
+        Self {
+            provisioner: Provisioner::new(catalog.clone(), cluster),
+            catalog,
+        }
+    }
+
+    /// Process at most one current incomplete intent per tick.
+    pub async fn tick(&self) -> Result<AccessTick, WorkerError> {
+        let mut tx = self
+            .catalog
+            .begin()
+            .await
+            .map_err(|_| WorkerError::CatalogUnavailable)?;
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+            .bind(ACCESS_RECONCILIATION_LOCK)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| WorkerError::CatalogUnavailable)?;
+        if !locked {
+            tx.rollback()
+                .await
+                .map_err(|_| WorkerError::CatalogUnavailable)?;
+            return Ok(AccessTick::Busy);
+        }
+        let bytes: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT uuid_send(o.id)
+             FROM identity.organizations o
+             JOIN LATERAL (
+                 SELECT id,action,lifecycle_generation
+                 FROM identity.tenant_access_intents
+                 WHERE organization_id=o.id ORDER BY id DESC LIMIT 1
+             ) i ON true
+             WHERE o.provisioning_state='ready'
+               AND i.lifecycle_generation=o.lifecycle_generation
+               AND NOT EXISTS (SELECT 1 FROM identity.tenant_access_events e
+                               WHERE e.intent_id=i.id)
+               AND ((i.action='revoked' AND o.lifecycle_state='suspended')
+                 OR (i.action='restored' AND o.lifecycle_state='active'
+                     AND o.schema_version=$1 AND o.schema_last_result='ready'))
+             ORDER BY i.id LIMIT 1",
+        )
+        .bind(CURRENT_VERSION)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| WorkerError::CatalogUnavailable)?;
+        let outcome = if let Some(bytes) = bytes {
+            let id = OrganizationId::from_bytes(
+                bytes.try_into().map_err(|_| WorkerError::CorruptCatalog)?,
+            )
+            .map_err(|_| WorkerError::CorruptCatalog)?;
+            match self.provisioner.reconcile_latest_access(id).await {
+                Ok(AccessReconcile::Idle) => AccessTick::Idle,
+                Ok(AccessReconcile::Stale) => AccessTick::Stale(id),
+                Ok(AccessReconcile::Applied) => AccessTick::Applied(id),
+                Err(ProvisioningError::CatalogUnavailable) => {
+                    return Err(WorkerError::CatalogUnavailable);
+                }
+                Err(_) => AccessTick::Retry(id),
+            }
+        } else {
+            AccessTick::Idle
+        };
+        tx.commit()
+            .await
+            .map_err(|_| WorkerError::CatalogUnavailable)?;
+        Ok(outcome)
     }
 }
