@@ -257,6 +257,15 @@ async fn verify(pool: &PgPool, id: OrganizationId, app: Application) -> Result<(
              SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
              WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
                AND c.relowner=pg_roles.oid)
+         AND NOT EXISTS (
+             SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+             WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+               AND c.relkind='S'
+               AND has_sequence_privilege(current_user,c.oid,'USAGE,SELECT,UPDATE'))
+         AND NOT EXISTS (
+             SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+             WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+               AND (p.proowner=pg_roles.oid OR has_function_privilege(current_user,p.oid,'EXECUTE')))
          AND EXISTS (SELECT 1 FROM r_suite.organization_identity WHERE singleton AND organization_id=$3::uuid)
          AND NOT EXISTS (SELECT 1 FROM pg_namespace n
              WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
