@@ -209,7 +209,10 @@ impl Provisioner {
     }
 
     /// Terminal revocation for a ready archived organization; never restores access.
-    pub async fn revoke_archived_access(&self, id: OrganizationId) -> Result<(), ProvisioningError> {
+    pub async fn revoke_archived_access(
+        &self,
+        id: OrganizationId,
+    ) -> Result<(), ProvisioningError> {
         self.revoke_access(id, None, Some("archived")).await
     }
 
