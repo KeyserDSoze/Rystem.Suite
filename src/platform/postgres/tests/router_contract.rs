@@ -137,6 +137,30 @@ async fn bounded_router_reuses_evicts_and_fails_closed() {
     conn.close().await.unwrap();
     assert!(router.get(a, sa).await.is_err());
     let a3 = router.get(a, new_secret).await.unwrap();
+    let cached_c = router.get(c, sc).await.unwrap();
+    let borrowed = a3.acquire().await.unwrap();
+    // Simulate catalog unavailability without stopping either tenant database.
+    catalog.pool().close().await;
+    assert!(matches!(
+        router.get(a, new_secret).await,
+        Err(RouterError::Unavailable)
+    ));
+    assert!(a3.is_closed());
+    assert!(a3.acquire().await.is_err());
+    assert_eq!(router.len().await, 2);
+    drop(borrowed);
+    assert!(matches!(
+        router.get(a, new_secret).await,
+        Err(RouterError::Unavailable)
+    ));
+    assert_eq!(router.len().await, 1);
+    assert!(matches!(
+        router.get(c, sc).await,
+        Err(RouterError::Unavailable)
+    ));
+    assert!(cached_c.is_closed());
+    assert!(cached_c.acquire().await.is_err());
+    assert!(router.is_empty().await);
     router.shutdown().await.unwrap();
     assert!(a3.is_closed());
     assert!(matches!(
