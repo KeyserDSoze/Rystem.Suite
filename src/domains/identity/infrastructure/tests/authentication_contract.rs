@@ -172,6 +172,7 @@ async fn credentials_and_sessions_fail_closed() {
         "UPDATE identity.platform_admin_sessions SET revoked_at=NULL",
         "SELECT identity.issue_platform_admin_session(NULL::uuid,NULL::uuid,NULL::bytea,60,false,1)",
         "SELECT identity.revoke_platform_admin_session(NULL::uuid,NULL::uuid)",
+        "SELECT identity.revoke_platform_admin_approval_session(NULL::uuid,1)",
         "SELECT identity.change_privileged_organization_lifecycle(NULL::bytea,NULL::uuid,'active')",
         "CREATE TABLE identity.grantor_probe(id int)",
     ] {
@@ -229,6 +230,12 @@ async fn credentials_and_sessions_fail_closed() {
             .is_err()
     );
     for pool in [catalog.pool(), admin_catalog.pool()] {
+        assert!(
+            sqlx::query("SELECT identity.revoke_platform_admin_approval_session(NULL::uuid,1)")
+                .execute(pool)
+                .await
+                .is_err()
+        );
         assert!(sqlx::query(
             "SELECT * FROM identity.list_pending_platform_admin_approvals(NULL::uuid,0,10)"
         )
@@ -785,12 +792,24 @@ async fn credentials_and_sessions_fail_closed() {
                 .await,
             Err(LifecycleAdminError::InvalidTransition)
         );
-        let wrong_role = operator(&grantor_url, &["revoke", &principal_arg, next_id]);
+        let wrong_role = operator(
+            &grantor_url,
+            &["revoke-approval-session", &principal_arg, rotation_id],
+        );
         assert!(!wrong_role.status.success());
         assert!(wrong_role.stdout.is_empty());
-        let output = operator(&issuer_url, &["revoke", &principal_arg, next_id]);
+        let output = operator(
+            &issuer_url,
+            &["revoke-approval-session", &principal_arg, rotation_id],
+        );
         assert!(output.status.success());
         assert_eq!(output.stdout, b"changed\n");
+        let output = operator(
+            &issuer_url,
+            &["revoke-approval-session", &principal_arg, rotation_id],
+        );
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"unchanged\n");
         let output = operator(&issuer_url, &["revoke", &principal_arg, next_id]);
         assert!(output.status.success());
         assert_eq!(output.stdout, b"unchanged\n");
@@ -802,6 +821,63 @@ async fn credentials_and_sessions_fail_closed() {
         );
         fs::remove_dir_all(&root).unwrap();
     }
+    // Recover a committed issuance without relying on the session ID returned by
+    // the original process. Another approval of identical scope is unaffected.
+    let recovery_approval = grantor
+        .approve(principal, 600, IssuanceOperation::Issue)
+        .await
+        .unwrap();
+    let retained_approval = grantor
+        .approve(principal, 600, IssuanceOperation::Issue)
+        .await
+        .unwrap();
+    for id in [0, i64::MAX, cancelled_same_scope, recovery_approval] {
+        assert!(!issuer.revoke_approval_session(principal, id).await.unwrap());
+    }
+    let recovered = issuer
+        .issue(principal, recovery_approval, 600)
+        .await
+        .unwrap();
+    let retained = issuer
+        .issue(principal, retained_approval, 600)
+        .await
+        .unwrap();
+    assert!(!issuer
+        .revoke_approval_session(actor, recovery_approval)
+        .await
+        .unwrap());
+    assert!(issuer
+        .revoke_approval_session(principal, recovery_approval)
+        .await
+        .unwrap());
+    assert!(!issuer
+        .revoke_approval_session(principal, recovery_approval)
+        .await
+        .unwrap());
+    assert_eq!(
+        admin
+            .change_lifecycle(recovered.token(), organization, LifecycleCommand::Activate)
+            .await,
+        Err(LifecycleAdminError::Denied)
+    );
+    assert_eq!(
+        admin
+            .change_lifecycle(retained.token(), organization, LifecycleCommand::Activate)
+            .await,
+        Err(LifecycleAdminError::InvalidTransition)
+    );
+    let revocations: Vec<String> = sqlx::query_scalar(
+        "SELECT session_id::text FROM identity.platform_admin_issuance_events
+         WHERE principal_id=$1::uuid AND event='session_revoked'
+           AND session_id IN ($2::uuid,$3::uuid)",
+    )
+    .bind(principal.to_string())
+    .bind(recovered.id())
+    .bind(retained.id())
+    .fetch_all(&owner)
+    .await
+    .unwrap();
+    assert_eq!(revocations, [recovered.id()]);
     let (admin_session, admin_token) = issue_admin_session(&owner, principal).await;
     assert_eq!(
         admin
@@ -919,6 +995,14 @@ async fn credentials_and_sessions_fail_closed() {
     );
     assert!(grantor.grant(principal).await.unwrap());
     assert!(!grantor.grant(principal).await.unwrap());
+    assert!(issuer
+        .revoke_approval_session(principal, retained_approval)
+        .await
+        .unwrap());
+    assert!(!issuer
+        .revoke_approval_session(principal, retained_approval)
+        .await
+        .unwrap());
     assert!(grantor
         .list_pending_approvals(principal, 0, 100)
         .await
@@ -1177,6 +1261,7 @@ async fn credentials_and_sessions_fail_closed() {
         "SELECT identity.change_privileged_organization_lifecycle(NULL::bytea,NULL::uuid,'active')",
         "SELECT * FROM identity.platform_admin_sessions",
         "SELECT identity.cancel_platform_admin_issuance(NULL::uuid,1)",
+        "SELECT identity.revoke_platform_admin_approval_session(NULL::uuid,1)",
         "SELECT * FROM identity.list_pending_platform_admin_approvals(NULL::uuid,0,10)",
         "UPDATE identity.platform_admin_issuance_approvals SET cancelled_at=NULL",
         "UPDATE identity.organization_lifecycle_admin_events SET to_state='archived'",
