@@ -43,6 +43,10 @@ impl PreparedOperatorScope {
         self.commitment
     }
 
+    pub fn time_window(&self) -> (u64, u64) {
+        self.challenge.time_window()
+    }
+
     /// Hand off the domain aggregate to a future durable ceremony store.
     pub fn into_challenge(self) -> OperatorChallenge {
         self.challenge
