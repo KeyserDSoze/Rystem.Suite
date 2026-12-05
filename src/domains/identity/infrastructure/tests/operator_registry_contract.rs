@@ -4,8 +4,7 @@ use r_i_domain::{
     principals::PrincipalId,
 };
 use r_i_infrastructure::{
-    operator_registry::PgOperatorRegistry,
-    operator_scope::prepare_operator_scope,
+    operator_registry::PgOperatorRegistry, operator_scope::prepare_operator_scope,
     operator_scope_store::PgOperatorScopeStore,
 };
 
@@ -68,10 +67,11 @@ async fn independent_enrollment_is_versioned_and_isolated() {
     assert_eq!(current.public_material, key);
     let store = PgOperatorScopeStore::connect(&owner_url).await.unwrap();
     let another_store = PgOperatorScopeStore::connect(&owner_url).await.unwrap();
-    let now: i64 = sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
-        .fetch_one(&owner)
-        .await
-        .unwrap();
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .fetch_one(&owner)
+            .await
+            .unwrap();
     let now = u64::try_from(now).unwrap();
     let command = OperatorCommand::Grant {
         principal: PrincipalId::from_bytes([174; 16]).unwrap(),
@@ -90,25 +90,23 @@ async fn independent_enrollment_is_versioned_and_isolated() {
     assert!(store.record(&scope).await.unwrap());
     assert!(!store.record(&scope).await.unwrap());
     assert!(store.record(&stale).await.unwrap());
-    let wrong_commitment: bool = sqlx::query_scalar(
-        "SELECT identity.retire_platform_operator_scope($1::uuid,$2,$3)",
-    )
-    .bind(first.to_string())
-    .bind(&scope.binding().nonce[..])
-    .bind(&[0_u8; 32][..])
-    .fetch_one(&owner)
-    .await
-    .unwrap();
+    let wrong_commitment: bool =
+        sqlx::query_scalar("SELECT identity.retire_platform_operator_scope($1::uuid,$2,$3)")
+            .bind(first.to_string())
+            .bind(&scope.binding().nonce[..])
+            .bind(&[0_u8; 32][..])
+            .fetch_one(&owner)
+            .await
+            .unwrap();
     assert!(!wrong_commitment);
-    let wrong_operator: bool = sqlx::query_scalar(
-        "SELECT identity.retire_platform_operator_scope($1::uuid,$2,$3)",
-    )
-    .bind(second.to_string())
-    .bind(&scope.binding().nonce[..])
-    .bind(&scope.commitment()[..])
-    .fetch_one(&owner)
-    .await
-    .unwrap();
+    let wrong_operator: bool =
+        sqlx::query_scalar("SELECT identity.retire_platform_operator_scope($1::uuid,$2,$3)")
+            .bind(second.to_string())
+            .bind(&scope.binding().nonce[..])
+            .bind(&scope.commitment()[..])
+            .fetch_one(&owner)
+            .await
+            .unwrap();
     assert!(!wrong_operator);
     let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         tokio::join!(store.retire(&scope), another_store.retire(&scope))
