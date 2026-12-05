@@ -11,6 +11,7 @@ import json
 import re
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -177,6 +178,14 @@ def cargo_metadata(workspace: Path) -> dict:
     ))
 
 
+def run_candidate_graph(workspace: Path) -> None:
+    subprocess.run(
+        [sys.executable, str(workspace / "scripts" / "check_postgres_graph.py"),
+         "--webauthn-candidate"],
+        cwd=workspace, check=True,
+    )
+
+
 def validate_candidate(root: Path, bundle: Path, fingerprint: str) -> None:
     with tempfile.TemporaryDirectory(prefix="rsuite-webauthn-validate-") as directory:
         workspace = Path(directory)
@@ -193,6 +202,7 @@ def validate_candidate(root: Path, bundle: Path, fingerprint: str) -> None:
         report = json.loads((bundle / "report.json").read_text(encoding="utf-8"))
         if report.get("packages") != observed:
             raise ValueError("candidate dependency report mismatch")
+        run_candidate_graph(workspace)
         if lockfile.read_bytes() != lock or manifest.read_bytes() != candidate:
             raise ValueError("locked validation changed candidate inputs")
         print(f"Validated exact candidate lock SHA-256: {fingerprint}")
