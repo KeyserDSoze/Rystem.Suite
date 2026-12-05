@@ -82,9 +82,9 @@ impl OperatorCommand {
             | Self::Approve { .. }
             | Self::CancelApproval { .. }
             | Self::ListApprovals { .. } => OperatorRole::Grantor,
-            Self::Issue { .. } | Self::RevokeSession { .. } | Self::RevokeApprovalSession { .. } => {
-                OperatorRole::Issuer
-            }
+            Self::Issue { .. }
+            | Self::RevokeSession { .. }
+            | Self::RevokeApprovalSession { .. } => OperatorRole::Issuer,
         }
     }
 
@@ -94,9 +94,7 @@ impl OperatorCommand {
             Self::Approve { ttl_seconds, .. } => (60..=900).contains(ttl_seconds),
             Self::CancelApproval { approval_id, .. }
             | Self::RevokeApprovalSession { approval_id, .. } => *approval_id > 0,
-            Self::ListApprovals { after, limit, .. } => {
-                *after >= 0 && (1..=100).contains(limit)
-            }
+            Self::ListApprovals { after, limit, .. } => *after >= 0 && (1..=100).contains(limit),
             Self::Issue {
                 approval_id,
                 ttl_seconds,
