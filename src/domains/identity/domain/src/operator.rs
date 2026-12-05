@@ -246,6 +246,10 @@ impl OperatorChallenge {
         &self.binding
     }
 
+    pub fn time_window(&self) -> (u64, u64) {
+        (self.issued_at, self.expires_at)
+    }
+
     /// Canonical server-side scope encoding, not an authenticator challenge.
     /// The deployment ID is a stable nonzero identifier supplied by trusted
     /// configuration. The future verifier must independently enforce RP/origin.
