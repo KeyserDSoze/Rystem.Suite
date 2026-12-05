@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/webauthn-probe.yml'
       - 'scripts/probe_webauthn.py'
+      - 'scripts/check_postgres_graph.py'
       - 'tests/test_webauthn_probe.py'
       - 'Cargo.lock'
       - 'Cargo.toml'
