@@ -344,6 +344,8 @@ cargo test --locked -p r-i-infrastructure --test invitation_repository_contract 
 
 cargo test --locked -p r-i-infrastructure --test authentication_contract credentials_and_sessions_fail_closed -- --ignored --exact
 
+cargo test --locked -p r-i-infrastructure --test operator_registry_contract independent_enrollment_is_versioned_and_isolated -- --ignored --exact
+
 cargo test --locked -p r-i-infrastructure --test recovery_contract verified_binding_and_password_reset_are_atomic -- --ignored --exact
 
 # Joint PostgreSQL/Valkey contract. The test shuts down only this fixture.
