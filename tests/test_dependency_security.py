@@ -20,5 +20,49 @@ class DependencySecurityContract(unittest.TestCase):
                 self.assertIsNotNone(re.fullmatch(r"[0-9a-f]{64}", package["checksum"]))
 
 
+class PostgresDependencyGraphContract(unittest.TestCase):
+    def fixture(self):
+        return (
+            'version = 4\n'
+            '[[package]]\nname = "r-suite-api"\nversion = "0.1.0"\n'
+            '[[package]]\nname = "sqlx-postgres"\nversion = "0.8.6"\n'
+            '[[package]]\nname = "sqlx-mysql"\nversion = "0.8.6"\n'
+            '[[package]]\nname = "sqlx-sqlite"\nversion = "0.8.6"\n'
+            '[[package]]\nname = "rsa"\nversion = "0.9.10"\n'
+            '[[package]]\nname = "libsqlite3-sys"\nversion = "0.30.1"\n'
+        ).encode()
+
+    def test_graph_distinguishes_lock_only_and_selected_backends(self):
+        import hashlib
+        import sys
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import check_postgres_graph as graph
+
+        lock = self.fixture()
+        tree = "r-suite-api v0.1.0 (/fixture)\nsqlx-postgres v0.8.6\n"
+        report = graph.graph_report(lock, tree)
+        self.assertEqual(report["lock_sha256"], hashlib.sha256(lock).hexdigest())
+        self.assertEqual(report["selected_forbidden"], [])
+        self.assertEqual(
+            report["lock_only_forbidden"],
+            ["libsqlite3-sys@0.30.1", "rsa@0.9.10",
+             "sqlx-mysql@0.8.6", "sqlx-sqlite@0.8.6"],
+        )
+        for row in ("sqlx-mysql v0.8.6", "sqlx-sqlite v0.8.6",
+                    "rsa v0.9.10 (*)", "libsqlite3-sys v0.30.1"):
+            with self.subTest(row=row):
+                selected = graph.graph_report(lock, tree + row + "\n")
+                self.assertEqual(len(selected["selected_forbidden"]), 1)
+                with self.assertRaises(ValueError):
+                    graph.require_postgres_only(selected)
+
+        graph.require_postgres_only(report)
+        for invalid in ("", "r-suite-api v0.1.0\n",
+                        tree + "not a package\n", tree + "rsa v9.9.9\n"):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    graph.graph_report(lock, invalid)
+
+
 if __name__ == "__main__":
     unittest.main()
