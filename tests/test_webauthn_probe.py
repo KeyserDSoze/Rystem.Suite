@@ -152,8 +152,12 @@ class WebAuthnProbeContract(unittest.TestCase):
                 probe, "checkout_commit", return_value="a" * 40
             ), patch.object(probe, "run_cargo", cargo), patch.object(
                 probe, "cargo_metadata", return_value=metadata
-            ), patch("builtins.print"):
+            ), patch.object(
+                probe, "run_candidate_graph", create=True
+            ) as graph, patch("builtins.print"):
                 probe.validate_candidate(root, bundle, report["lock_sha256"])
+                graph.assert_called_once()
+                self.assertNotEqual(graph.call_args.args[0], root)
 
                 # A matching lock digest is insufficient: the review report
                 # must agree with fresh locked metadata on every runner.
@@ -172,6 +176,7 @@ class WebAuthnProbeContract(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "dependency report mismatch"):
                             probe.validate_candidate(root, bundle, report["lock_sha256"])
                 report_path.write_text(json.dumps(report), encoding="utf-8")
+                graph.assert_called_once()
 
             self.assertEqual(calls, [["check", "--workspace", "--locked", "--all-targets"]] * 5)
             self.assertEqual(manifest.read_bytes(), MANIFEST.encode())
