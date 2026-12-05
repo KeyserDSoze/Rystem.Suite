@@ -1,4 +1,7 @@
-//! Distributed, fail-closed security admission. No local fallback.
+//! Separate data-cache values and distributed fail-closed security admission.
+
+pub mod data;
+
 use redis::{aio::MultiplexedConnection, ConnectionAddr};
 use ring::hmac;
 use std::{
