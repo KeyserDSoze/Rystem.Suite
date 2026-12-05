@@ -23,6 +23,90 @@ redis = "0.32"
 
 
 class WebAuthnProbeContract(unittest.TestCase):
+    def test_inventory_rejects_non_registry_sources_and_missing_checksums(self):
+        lock = (
+            'version = 4\n[[package]]\nname = "webauthn-rs"\nversion = "0.6.2"\n'
+            'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+            'checksum = "' + "a" * 64 + '"\n'
+        ).encode()
+        inventory = probe.lock_inventory(lock)
+        self.assertEqual(len(inventory), 1)
+        self.assertEqual(inventory[0]["checksum"], "a" * 64)
+        for invalid in (
+            lock.replace(b"registry+https://github.com/rust-lang/crates.io-index", b"git+https://example.invalid/repo"),
+            lock.replace(b"a" * 64, b"wrong"),
+            lock.replace(b'checksum = "', b'other = "'),
+            lock + lock.split(b"[[package]]", 1)[1].join([b"[[package]]", b""]),
+        ):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    probe.lock_inventory(invalid)
+
+    def test_report_and_candidate_bundle_are_bound_to_exact_bytes(self):
+        import hashlib
+        import json
+
+        registry = "registry+https://github.com/rust-lang/crates.io-index"
+        lock = (
+            'version = 4\n[[package]]\nname = "webauthn-rs"\nversion = "0.6.2"\n'
+            f'source = "{registry}"\nchecksum = "' + "a" * 64 + '"\n'
+        ).encode()
+        metadata = {
+            "packages": [{
+                "id": "registry#webauthn-rs@0.6.2",
+                "name": "webauthn-rs", "version": "0.6.2", "source": registry,
+                "license": "MPL-2.0", "rust_version": "1.89",
+                "license_file": None,
+            }],
+            "workspace_members": [],
+        }
+        original = b"original lock\n"
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory) / "bundle"
+            manifest = probe.candidate_manifest(MANIFEST).encode()
+            report = probe.write_candidate_bundle(
+                bundle, "a" * 40, original, manifest, lock, metadata
+            )
+            self.assertEqual(report["lock_sha256"], hashlib.sha256(lock).hexdigest())
+            self.assertEqual(report["packages"][0]["license"], "MPL-2.0")
+            self.assertEqual(report["packages"][0]["rust_version"], "1.89")
+            self.assertEqual(report["packages"][0]["source"], registry)
+            self.assertEqual(json.loads((bundle / "report.json").read_text()), report)
+            self.assertEqual(
+                probe.read_candidate_bundle(
+                    bundle, "a" * 40, original, manifest, report["lock_sha256"]
+                ), lock
+            )
+            for commit, base, expected, fingerprint in (
+                ("b" * 40, original, manifest, report["lock_sha256"]),
+                ("a" * 40, b"other", manifest, report["lock_sha256"]),
+                ("a" * 40, original, b"other", report["lock_sha256"]),
+                ("a" * 40, original, manifest, "0" * 64),
+            ):
+                with self.assertRaises(ValueError):
+                    probe.read_candidate_bundle(bundle, commit, base, expected, fingerprint)
+            (bundle / "Cargo.lock").write_bytes(lock + b"\n")
+            with self.assertRaises(ValueError):
+                probe.read_candidate_bundle(
+                    bundle, "a" * 40, original, manifest, report["lock_sha256"]
+                )
+
+    def test_metadata_rejects_unexpected_sources(self):
+        lock = (
+            'version = 4\n[[package]]\nname = "webauthn-rs"\nversion = "0.6.2"\n'
+            'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+            'checksum = "' + "a" * 64 + '"\n'
+        ).encode()
+        metadata = {
+            "packages": [{
+                "id": "other", "name": "webauthn-rs", "version": "0.6.2",
+                "source": "git+https://example.invalid/repo",
+            }],
+            "workspace_members": [],
+        }
+        with self.assertRaises(ValueError):
+            probe.dependency_report(lock, metadata)
+
     def test_exact_pin_and_preserved_sections(self):
         result = probe.candidate_manifest(MANIFEST)
         self.assertEqual(
