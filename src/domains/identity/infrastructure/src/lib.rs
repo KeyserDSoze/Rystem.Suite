@@ -100,3 +100,5 @@ pub mod protected_delivery;
 pub mod operator_registry;
 
 pub mod operator_scope;
+
+pub mod operator_scope_store;
