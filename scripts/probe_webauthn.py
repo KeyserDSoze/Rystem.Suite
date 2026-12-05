@@ -189,7 +189,10 @@ def validate_candidate(root: Path, bundle: Path, fingerprint: str) -> None:
         manifest.write_bytes(candidate)
         lockfile.write_bytes(lock)
         run_cargo(["check", "--workspace", "--locked", "--all-targets"], workspace)
-        dependency_report(lock, cargo_metadata(workspace))
+        observed = dependency_report(lock, cargo_metadata(workspace))
+        report = json.loads((bundle / "report.json").read_text(encoding="utf-8"))
+        if report.get("packages") != observed:
+            raise ValueError("candidate dependency report mismatch")
         if lockfile.read_bytes() != lock or manifest.read_bytes() != candidate:
             raise ValueError("locked validation changed candidate inputs")
         print(f"Validated exact candidate lock SHA-256: {fingerprint}")
