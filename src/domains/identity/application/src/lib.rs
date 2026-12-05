@@ -53,3 +53,5 @@ pub async fn create_organization<R: OrganizationRepository>(
 pub mod principals;
 
 pub mod lifecycle;
+
+pub mod operator_registry;
