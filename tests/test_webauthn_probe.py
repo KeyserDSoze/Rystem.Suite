@@ -177,6 +177,87 @@ class WebAuthnProbeContract(unittest.TestCase):
             self.assertEqual(manifest.read_bytes(), MANIFEST.encode())
             self.assertEqual((root / "Cargo.lock").read_bytes(), original)
 
+    def test_advisory_scan_uses_exact_candidate_and_fails_closed(self):
+        import json
+
+        registry = probe.REGISTRY
+        lock = (
+            'version = 4\n[[package]]\nname = "webauthn-rs"\nversion = "0.6.2"\n'
+            f'source = "{registry}"\nchecksum = "' + "a" * 64 + '"\n'
+        ).encode()
+        metadata = {
+            "packages": [{
+                "id": "registry#webauthn-rs@0.6.2",
+                "name": "webauthn-rs", "version": "0.6.2", "source": registry,
+            }],
+            "workspace_members": [],
+        }
+        original = b"original lock\n"
+        candidate = probe.candidate_manifest(MANIFEST).encode()
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / "checkout"
+            root.mkdir()
+            (root / "Cargo.lock").write_bytes(original)
+            bundle = base / "bundle"
+            report = probe.write_candidate_bundle(
+                bundle, "a" * 40, original, candidate, lock, metadata
+            )
+            fingerprint = report["lock_sha256"]
+
+            def archive(source, destination):
+                self.assertEqual(source, root)
+                target = destination / probe.MANIFEST_PATH
+                target.parent.mkdir(parents=True)
+                target.write_bytes(MANIFEST.encode())
+                (destination / "Cargo.lock").write_bytes(original)
+
+            def scan(args, *, cwd, stdout, check):
+                self.assertNotEqual(cwd, root)
+                self.assertEqual(
+                    args, ["cargo", "audit", "--file", str(cwd / "Cargo.lock"),
+                           "--json", "--deny", "warnings"]
+                )
+                self.assertEqual((cwd / "Cargo.lock").read_bytes(), lock)
+                self.assertEqual(list(cwd.iterdir()), [cwd / "Cargo.lock"])
+                self.assertEqual(stdout, subprocess.PIPE)
+                self.assertFalse(check)
+                return subprocess.CompletedProcess(args, status, output)
+
+            with patch.object(probe, "archive_checkout", archive), patch.object(
+                probe, "checkout_commit", return_value="a" * 40
+            ), patch.object(probe.subprocess, "run", side_effect=scan) as scanner:
+                evidence = base / "invalid.json"
+                with self.assertRaises(ValueError):
+                    probe.audit_candidate(root, bundle, "0" * 64, evidence)
+                scanner.assert_not_called()
+                self.assertFalse(evidence.exists())
+
+                for status, output in (
+                    (0, b'{"vulnerabilities":{"found":false,"count":0,"list":[]},"database":{}}'),
+                    (1, b'{"vulnerabilities":{"found":true,"count":1,"list":[{}]},"database":{}}'),
+                    (2, b""),
+                ):
+                    with self.subTest(status=status):
+                        evidence = base / f"audit-{status}.json"
+                        if status:
+                            with self.assertRaises(subprocess.CalledProcessError):
+                                probe.audit_candidate(root, bundle, fingerprint, evidence)
+                        else:
+                            probe.audit_candidate(root, bundle, fingerprint, evidence)
+                        result = json.loads(evidence.read_text(encoding="utf-8"))
+                        self.assertEqual(result["lock_sha256"], fingerprint)
+                        self.assertEqual(result["base_commit"], "a" * 40)
+                        self.assertEqual(result["exit_code"], status)
+                        self.assertEqual(result["stdout"], output.decode())
+
+                status, output = 0, b""
+                with self.assertRaises(ValueError):
+                    probe.audit_candidate(root, bundle, fingerprint, base / "empty.json")
+
+            self.assertEqual((root / "Cargo.lock").read_bytes(), original)
+            self.assertEqual((bundle / "Cargo.lock").read_bytes(), lock)
+
     def test_exact_pin_and_preserved_sections(self):
         result = probe.candidate_manifest(MANIFEST)
         self.assertEqual(
