@@ -100,6 +100,55 @@ impl OperatorCommand {
         }
     }
 
+    /// Version 1 command tags and fixed-width fields. Never reuse a tag for
+    /// another semantic operation; introduce a new scope version if needed.
+    fn encode_scope(&self, out: &mut Vec<u8>) {
+        let (tag, principal) = match *self {
+            Self::Grant { principal } => (1, principal),
+            Self::RemoveGrant { principal } => (2, principal),
+            Self::Approve { principal, .. } => (3, principal),
+            Self::CancelApproval { principal, .. } => (4, principal),
+            Self::ListApprovals { principal, .. } => (5, principal),
+            Self::Issue { principal, .. } => (6, principal),
+            Self::RevokeSession { principal, .. } => (7, principal),
+            Self::RevokeApprovalSession { principal, .. } => (8, principal),
+        };
+        out.push(tag);
+        out.extend_from_slice(principal.as_bytes());
+        match *self {
+            Self::Grant { .. } | Self::RemoveGrant { .. } => {}
+            Self::Approve {
+                ttl_seconds, kind, ..
+            } => {
+                out.extend_from_slice(&ttl_seconds.to_be_bytes());
+                out.push(kind_tag(kind));
+            }
+            Self::CancelApproval { approval_id, .. }
+            | Self::RevokeApprovalSession { approval_id, .. } => {
+                out.extend_from_slice(&approval_id.to_be_bytes());
+            }
+            Self::ListApprovals { after, limit, .. } => {
+                out.extend_from_slice(&after.to_be_bytes());
+                out.extend_from_slice(&limit.to_be_bytes());
+            }
+            Self::Issue {
+                approval_id,
+                ttl_seconds,
+                kind,
+                destination_commitment,
+                ..
+            } => {
+                out.extend_from_slice(&approval_id.to_be_bytes());
+                out.extend_from_slice(&ttl_seconds.to_be_bytes());
+                out.push(kind_tag(kind));
+                out.extend_from_slice(&destination_commitment);
+            }
+            Self::RevokeSession { session_id, .. } => {
+                out.extend_from_slice(&session_id);
+            }
+        }
+    }
+
     fn valid(&self) -> bool {
         match self {
             Self::Grant { .. } | Self::RemoveGrant { .. } => true,
@@ -119,6 +168,13 @@ impl OperatorCommand {
             }
             Self::RevokeSession { session_id, .. } => *session_id != [0; 16],
         }
+    }
+}
+
+fn kind_tag(kind: IssuanceKind) -> u8 {
+    match kind {
+        IssuanceKind::Issue => 1,
+        IssuanceKind::Rotate => 2,
     }
 }
 
@@ -184,6 +240,33 @@ impl OperatorChallenge {
             expires_at,
             consumed: false,
         })
+    }
+
+    pub fn binding(&self) -> &ChallengeBinding {
+        &self.binding
+    }
+
+    /// Canonical server-side scope encoding, not an authenticator challenge.
+    /// The deployment ID is a stable nonzero identifier supplied by trusted
+    /// configuration. The future verifier must independently enforce RP/origin.
+    pub fn canonical_scope(&self, deployment_id: &[u8; 32]) -> Result<Vec<u8>, ChallengeError> {
+        if *deployment_id == [0; 32] {
+            return Err(ChallengeError::InvalidBinding);
+        }
+        let mut out = Vec::with_capacity(190);
+        out.extend_from_slice(b"rsuite.operator.scope\x00\x01");
+        out.extend_from_slice(deployment_id);
+        out.extend_from_slice(&self.binding.nonce);
+        out.extend_from_slice(self.binding.operator.as_bytes());
+        out.extend_from_slice(&self.binding.credential_generation.to_be_bytes());
+        out.push(match self.binding.role {
+            OperatorRole::Grantor => 1,
+            OperatorRole::Issuer => 2,
+        });
+        out.extend_from_slice(&self.issued_at.to_be_bytes());
+        out.extend_from_slice(&self.expires_at.to_be_bytes());
+        self.binding.command.encode_scope(&mut out);
+        Ok(out)
     }
 
     /// Check already cryptographically verified evidence against trusted state.
