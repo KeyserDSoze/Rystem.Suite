@@ -116,11 +116,11 @@ class WebAuthnProbeContract(unittest.TestCase):
         metadata = {
             "packages": [{
                 "id": "registry#webauthn-rs@0.6.2", "name": "webauthn-rs",
-                "version": "0.6.2", "source": registry,
+                "version": "0.6.2", "source": registry, "license": "MPL-2.0",
             }],
             "workspace_members": [],
         }
-        original = b"original lock\n"
+        original = b'version = 4\n[[package]]\nname = "fixture"\nversion = "1.0.0"\n'
         candidate = probe.candidate_manifest(MANIFEST).encode()
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
@@ -133,6 +133,10 @@ class WebAuthnProbeContract(unittest.TestCase):
             report = probe.write_candidate_bundle(
                 bundle, "a" * 40, original, candidate, lock, metadata
             )
+            import json
+            review = probe.license_delta(original, lock, report["packages"])
+            review_path = bundle / "license-review.json"
+            review_path.write_text(json.dumps(review), encoding="utf-8")
             calls = []
 
             def archive(source, destination):
@@ -177,8 +181,12 @@ class WebAuthnProbeContract(unittest.TestCase):
                             probe.validate_candidate(root, bundle, report["lock_sha256"])
                 report_path.write_text(json.dumps(report), encoding="utf-8")
                 graph.assert_called_once()
+                review_path.write_text(json.dumps({**review, "added": []}), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "license review mismatch"):
+                    probe.validate_candidate(root, bundle, report["lock_sha256"])
+                graph.assert_called_once()
 
-            self.assertEqual(calls, [["check", "--workspace", "--locked", "--all-targets"]] * 5)
+            self.assertEqual(calls, [["check", "--workspace", "--locked", "--all-targets"]] * 6)
             self.assertEqual(manifest.read_bytes(), MANIFEST.encode())
             self.assertEqual((root / "Cargo.lock").read_bytes(), original)
 
