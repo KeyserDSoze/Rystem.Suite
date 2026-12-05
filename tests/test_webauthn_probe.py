@@ -1,6 +1,7 @@
 """Contract for the isolated dependency resolution probe."""
 import importlib.util
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -42,6 +43,39 @@ class WebAuthnProbeContract(unittest.TestCase):
             with self.subTest(manifest=manifest):
                 with self.assertRaises(ValueError):
                     probe.candidate_manifest(manifest)
+
+    def test_archive_uses_committed_files_not_dirty_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / "repo"
+            root.mkdir()
+            destination = base / "snapshot"
+            destination.mkdir()
+
+            def git(*args):
+                subprocess.run(
+                    ["git", *args], cwd=root, check=True, capture_output=True
+                )
+
+            git("init")
+            manifest = root / probe.MANIFEST_PATH
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(MANIFEST, encoding="utf-8")
+            (root / "Cargo.lock").write_text("committed\n", encoding="utf-8")
+            git("add", ".")
+            git(
+                "-c", "user.name=Fixture",
+                "-c", "user.email=fixture@example.invalid",
+                "commit", "-m", "fixture",
+            )
+            manifest.write_text("dirty", encoding="utf-8")
+            (root / "untracked-secret").write_text("fixture", encoding="utf-8")
+            probe.archive_checkout(root, destination)
+            self.assertEqual((destination / probe.MANIFEST_PATH).read_text(), MANIFEST)
+            self.assertEqual((destination / "Cargo.lock").read_text(), "committed\n")
+            self.assertFalse((destination / "untracked-secret").exists())
+            self.assertFalse((destination / ".git").exists())
+            self.assertEqual(manifest.read_text(), "dirty")
 
     def test_probe_only_mutates_archive_workspace(self):
         with tempfile.TemporaryDirectory() as directory:
