@@ -198,6 +198,54 @@ def validate_candidate(root: Path, bundle: Path, fingerprint: str) -> None:
         print(f"Validated exact candidate lock SHA-256: {fingerprint}")
 
 
+def audit_candidate(root: Path, bundle: Path, fingerprint: str, evidence: Path) -> None:
+    # Validate the exact candidate against the committed inputs before invoking
+    # a scanner. Do not audit a newly resolved or ordinary workspace lockfile.
+    with tempfile.TemporaryDirectory(prefix="rsuite-webauthn-audit-base-") as directory:
+        workspace = Path(directory)
+        archive_checkout(root, workspace)
+        commit = checkout_commit(root)
+        manifest = candidate_manifest(
+            (workspace / MANIFEST_PATH).read_text(encoding="utf-8")
+        ).encode("utf-8")
+        lock = read_candidate_bundle(bundle, commit, (workspace / "Cargo.lock").read_bytes(),
+                                     manifest, fingerprint)
+
+    # Cargo reads configuration from its current directory; scan outside the
+    # checkout and outside the candidate workspace, with only the exact lock.
+    with tempfile.TemporaryDirectory(prefix="rsuite-webauthn-audit-") as directory:
+        isolated = Path(directory)
+        lockfile = isolated / "Cargo.lock"
+        lockfile.write_bytes(lock)
+        result = subprocess.run(
+            ["cargo", "audit", "--file", str(lockfile), "--json", "--deny", "warnings"],
+            cwd=isolated, stdout=subprocess.PIPE, check=False,
+        )
+        output = result.stdout.decode("utf-8", errors="replace")
+        record = {
+            "base_commit": commit,
+            "lock_sha256": fingerprint,
+            "exit_code": result.returncode,
+            "stdout": output,
+        }
+        # Preserve evidence even when the scanner reports a vulnerability or
+        # fails. Never turn scanner errors into a successful review.
+        with evidence.open("x", encoding="utf-8") as file:
+            json.dump(record, file, indent=2)
+            file.write("\n")
+        if lockfile.read_bytes() != lock:
+            raise ValueError("advisory scan changed candidate lock")
+        result.check_returncode()
+        report = json.loads(output)
+        if not isinstance(report, dict) or not isinstance(report.get("database"), dict):
+            raise ValueError("invalid advisory scan report")
+        vulnerabilities = report.get("vulnerabilities")
+        if (not isinstance(vulnerabilities, dict) or vulnerabilities.get("found") is not False
+                or vulnerabilities.get("count") != 0 or vulnerabilities.get("list") != []):
+            raise ValueError("advisory scan did not report zero vulnerabilities")
+        print(f"Advisory scan completed for candidate lock SHA-256: {fingerprint}")
+
+
 def resolve_candidate(root: Path, bundle: Path | None = None) -> None:
     with tempfile.TemporaryDirectory(prefix="rsuite-webauthn-probe-") as directory:
         workspace = Path(directory)
@@ -234,14 +282,23 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--bundle", type=Path)
     mode.add_argument("--validate-bundle", type=Path)
+    mode.add_argument("--audit-bundle", type=Path)
     parser.add_argument("--fingerprint")
+    parser.add_argument("--evidence", type=Path)
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
-    if args.validate_bundle:
+    if args.validate_bundle or args.audit_bundle:
         if not args.fingerprint or not re.fullmatch(r"[0-9a-f]{64}", args.fingerprint):
-            parser.error("--validate-bundle requires an exact SHA-256 fingerprint")
-        validate_candidate(root, args.validate_bundle, args.fingerprint)
+            parser.error("bundle verification requires an exact SHA-256 fingerprint")
+        if args.audit_bundle:
+            if not args.evidence:
+                parser.error("--audit-bundle requires --evidence")
+            audit_candidate(root, args.audit_bundle, args.fingerprint, args.evidence)
+        else:
+            if args.evidence:
+                parser.error("--evidence requires --audit-bundle")
+            validate_candidate(root, args.validate_bundle, args.fingerprint)
     else:
-        if args.fingerprint:
-            parser.error("--fingerprint requires --validate-bundle")
+        if args.fingerprint or args.evidence:
+            parser.error("--fingerprint/--evidence require bundle verification")
         resolve_candidate(root, args.bundle)
