@@ -96,3 +96,5 @@ pub mod privileged_issuance;
 
 #[cfg(unix)]
 pub mod protected_delivery;
+
+pub mod operator_registry;
