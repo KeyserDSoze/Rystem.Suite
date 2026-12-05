@@ -237,13 +237,14 @@ impl PrivilegedIssuer {
         principal: PrincipalId,
         approval_id: i64,
     ) -> Result<bool, IssuanceError> {
-        let outcome: String =
-            sqlx::query_scalar("SELECT identity.revoke_platform_admin_approval_session($1::uuid,$2)")
-                .bind(principal.to_string())
-                .bind(approval_id)
-                .fetch_one(self.catalog.pool())
-                .await
-                .map_err(unavailable)?;
+        let outcome: String = sqlx::query_scalar(
+            "SELECT identity.revoke_platform_admin_approval_session($1::uuid,$2)",
+        )
+        .bind(principal.to_string())
+        .bind(approval_id)
+        .fetch_one(self.catalog.pool())
+        .await
+        .map_err(unavailable)?;
         changed(&outcome)
     }
 
