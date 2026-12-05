@@ -49,6 +49,13 @@ def archive_checkout(source: Path, destination: Path) -> None:
         archive.seek(0)
         with tarfile.open(fileobj=archive, mode="r:") as entries:
             entries.extractall(destination, filter="data")
+    # Git archive can apply platform-specific working-tree line endings.
+    # Fingerprint the actual committed input blobs, not their checkout form.
+    for path in (MANIFEST_PATH, Path("Cargo.lock")):
+        data = subprocess.check_output(
+            ["git", "cat-file", "blob", f"HEAD:{path.as_posix()}"], cwd=source
+        )
+        (destination / path).write_bytes(data)
 
 
 def run_cargo(args: list[str], cwd: Path) -> None:
@@ -145,13 +152,17 @@ def read_candidate_bundle(bundle: Path, commit: str, original_lock: bytes,
                           manifest: bytes, fingerprint: str) -> bytes:
     lock = (bundle / "Cargo.lock").read_bytes()
     report = json.loads((bundle / "report.json").read_text(encoding="utf-8"))
-    if (report["base_commit"] != commit
-            or report["base_lock_sha256"] != sha256(original_lock)
-            or report["manifest_sha256"] != sha256(manifest)
-            or (bundle / "manifest.toml").read_bytes() != manifest
-            or report["lock_sha256"] != fingerprint
-            or sha256(lock) != fingerprint):
-        raise ValueError("candidate bundle does not match exact checkout and lock fingerprint")
+    checks = {
+        "base commit": report["base_commit"] == commit,
+        "base lock": report["base_lock_sha256"] == sha256(original_lock),
+        "candidate manifest fingerprint": report["manifest_sha256"] == sha256(manifest),
+        "candidate manifest bytes": (bundle / "manifest.toml").read_bytes() == manifest,
+        "reported lock fingerprint": report["lock_sha256"] == fingerprint,
+        "candidate lock bytes": sha256(lock) == fingerprint,
+    }
+    for label, valid in checks.items():
+        if not valid:
+            raise ValueError(f"candidate bundle mismatch: {label}")
     lock_inventory(lock)
     return lock
 
