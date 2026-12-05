@@ -18,9 +18,8 @@ async fn data_cache_is_scoped_bounded_and_disposable() {
     ));
     let a = DataCache::connect(&url, true).await.unwrap();
     let b = DataCache::connect(&url, true).await.unwrap();
-    let key = |org, app| {
-        CacheKey::new(CacheScope::new(org, app).unwrap(), "profile", [3; 16]).unwrap()
-    };
+    let key =
+        |org, app| CacheKey::new(CacheScope::new(org, app).unwrap(), "profile", [3; 16]).unwrap();
     let x = key([1; 16], CacheApplication::Identity);
     let y = key([2; 16], CacheApplication::Identity);
     let z = key([1; 16], CacheApplication::Mail);
