@@ -76,3 +76,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Real Valkey distributed security limits
         run: bash scripts/test_cache.sh
+
+  data-cache:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Real isolated Valkey data cache contracts
+        run: bash scripts/test_data_cache.sh
