@@ -230,6 +230,23 @@ impl PrivilegedIssuer {
         Ok(PrivilegedProof { id, token })
     }
 
+    /// Revoke the session consumed by an exact approval, even after regrant.
+    /// Pending approvals are unaffected; cancel them separately via the grantor.
+    pub async fn revoke_approval_session(
+        &self,
+        principal: PrincipalId,
+        approval_id: i64,
+    ) -> Result<bool, IssuanceError> {
+        let outcome: String =
+            sqlx::query_scalar("SELECT identity.revoke_platform_admin_approval_session($1::uuid,$2)")
+                .bind(principal.to_string())
+                .bind(approval_id)
+                .fetch_one(self.catalog.pool())
+                .await
+                .map_err(unavailable)?;
+        changed(&outcome)
+    }
+
     /// Scope revocation to both principal and session; repeat is a no-op.
     pub async fn revoke(
         &self,
