@@ -98,3 +98,5 @@ pub mod privileged_issuance;
 pub mod protected_delivery;
 
 pub mod operator_registry;
+
+pub mod operator_scope;
