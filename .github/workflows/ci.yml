@@ -20,6 +20,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - run: rustc --version
+      - name: Verify selected PostgreSQL dependency graph
+        run: python scripts/check_postgres_graph.py
       - run: cargo fmt --all -- --check
       - run: cargo test --workspace --locked --all-targets
       - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
