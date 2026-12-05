@@ -121,7 +121,6 @@ impl CachePayload {
     }
 }
 
-
 // Dedicated, disposable Valkey adapter. Never share credentials or an eviction
 // service with the security rate limiter.
 use redis::{aio::MultiplexedConnection, ConnectionAddr, FromRedisValue};
