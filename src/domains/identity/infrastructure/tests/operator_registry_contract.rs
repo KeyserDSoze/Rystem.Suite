@@ -23,24 +23,34 @@ async fn independent_enrollment_is_versioned_and_isolated() {
         (&old[..], &[0_u8; 4097][..]),
     ] {
         assert_eq!(
-            registry.register(first, OperatorRole::Grantor, id, material).await,
+            registry
+                .register(first, OperatorRole::Grantor, id, material)
+                .await,
             Err(EnrollmentError::InvalidInput)
         );
     }
     assert_eq!(
-        registry.register(first, OperatorRole::Grantor, &old, &key).await,
+        registry
+            .register(first, OperatorRole::Grantor, &old, &key)
+            .await,
         Ok(())
     );
     assert_eq!(
-        registry.register(first, OperatorRole::Issuer, &other, &key).await,
+        registry
+            .register(first, OperatorRole::Issuer, &other, &key)
+            .await,
         Err(EnrollmentError::Conflict)
     );
     assert_eq!(
-        registry.register(second, OperatorRole::Issuer, &old, &key).await,
+        registry
+            .register(second, OperatorRole::Issuer, &old, &key)
+            .await,
         Err(EnrollmentError::Conflict)
     );
     assert_eq!(
-        registry.register(second, OperatorRole::Issuer, &other, &key).await,
+        registry
+            .register(second, OperatorRole::Issuer, &other, &key)
+            .await,
         Ok(())
     );
     let current = registry.find_current(&old).await.unwrap().unwrap();
@@ -68,7 +78,10 @@ async fn independent_enrollment_is_versioned_and_isolated() {
         registry.rotate(second, 1, &old, &key).await,
         Err(EnrollmentError::Conflict)
     );
-    assert_eq!(registry.disable(first, 1).await, Err(EnrollmentError::Denied));
+    assert_eq!(
+        registry.disable(first, 1).await,
+        Err(EnrollmentError::Denied)
+    );
     assert_eq!(registry.disable(first, 2).await, Ok(true));
     assert_eq!(registry.disable(first, 2).await, Ok(false));
     assert!(registry.find_current(&new).await.unwrap().is_none());
@@ -95,23 +108,31 @@ async fn independent_enrollment_is_versioned_and_isolated() {
     };
     assert!(registry.find_current(&other).await.unwrap().is_none());
     assert_eq!(
-        registry.find_current(&winner).await.unwrap().unwrap().enrollment.credential_generation,
+        registry
+            .find_current(&winner)
+            .await
+            .unwrap()
+            .unwrap()
+            .enrollment
+            .credential_generation,
         2
     );
-    let invalid = sqlx::query("SELECT identity.register_platform_operator($1::uuid,'issuer',$2,$3)")
-        .bind(OperatorId::from_bytes([173; 16]).unwrap().to_string())
-        .bind(&[] as &[u8])
-        .bind(&key[..])
-        .execute(&owner)
-        .await;
-    assert!(matches!(invalid, Err(sqlx::Error::Database(ref e)) if e.code().as_deref() == Some("23514")));
-    let invalid_operator_count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM identity.platform_operators WHERE id=$1::uuid",
-    )
-    .bind(OperatorId::from_bytes([173; 16]).unwrap().to_string())
-    .fetch_one(&owner)
-    .await
-    .unwrap();
+    let invalid =
+        sqlx::query("SELECT identity.register_platform_operator($1::uuid,'issuer',$2,$3)")
+            .bind(OperatorId::from_bytes([173; 16]).unwrap().to_string())
+            .bind(&[] as &[u8])
+            .bind(&key[..])
+            .execute(&owner)
+            .await;
+    assert!(
+        matches!(invalid, Err(sqlx::Error::Database(ref e)) if e.code().as_deref() == Some("23514"))
+    );
+    let invalid_operator_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM identity.platform_operators WHERE id=$1::uuid")
+            .bind(OperatorId::from_bytes([173; 16]).unwrap().to_string())
+            .fetch_one(&owner)
+            .await
+            .unwrap();
     assert_eq!(invalid_operator_count, 0);
     let events: Vec<(String, i64, String)> = sqlx::query_as(
         "SELECT event,generation,operator_role FROM identity.platform_operator_enrollment_events
@@ -124,7 +145,11 @@ async fn independent_enrollment_is_versioned_and_isolated() {
     assert_eq!(
         events,
         [
-            ("registered".to_owned(), 1, "rsuite_catalog_owner".to_owned()),
+            (
+                "registered".to_owned(),
+                1,
+                "rsuite_catalog_owner".to_owned()
+            ),
             ("rotated".to_owned(), 2, "rsuite_catalog_owner".to_owned()),
             ("disabled".to_owned(), 2, "rsuite_catalog_owner".to_owned()),
         ]
