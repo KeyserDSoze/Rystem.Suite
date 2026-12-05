@@ -223,3 +223,85 @@ fn invalid_scopes_cannot_create_challenges() {
         ));
     }
 }
+
+#[test]
+fn all_operator_commands_bind_role_and_validate_scope() {
+    let principal = principal(8);
+    for command in [
+        OperatorCommand::Grant { principal },
+        OperatorCommand::RemoveGrant { principal },
+        OperatorCommand::Approve {
+            principal,
+            ttl_seconds: 900,
+            kind: IssuanceKind::Rotate,
+        },
+        OperatorCommand::CancelApproval {
+            principal,
+            approval_id: 1,
+        },
+        OperatorCommand::ListApprovals {
+            principal,
+            after: 0,
+            limit: 100,
+        },
+    ] {
+        assert_eq!(command.required_role(), OperatorRole::Grantor);
+        assert!(OperatorChallenge::new(binding(command, OperatorRole::Grantor), 100, 160).is_ok());
+        assert!(matches!(
+            OperatorChallenge::new(binding(command, OperatorRole::Issuer), 100, 160),
+            Err(ChallengeError::InvalidBinding)
+        ));
+    }
+    for command in [
+        OperatorCommand::RevokeSession {
+            principal,
+            session_id: [8; 16],
+        },
+        OperatorCommand::RevokeApprovalSession {
+            principal,
+            approval_id: 1,
+        },
+    ] {
+        assert_eq!(command.required_role(), OperatorRole::Issuer);
+        let expected = binding(command, OperatorRole::Issuer);
+        let mut challenge = OperatorChallenge::new(expected, 100, 160).unwrap();
+        assert_eq!(
+            challenge.consume(&expected, &enrollment(OperatorRole::Issuer), None, 110),
+            Ok(())
+        );
+    }
+    for command in [
+        OperatorCommand::Approve {
+            principal,
+            ttl_seconds: 59,
+            kind: IssuanceKind::Issue,
+        },
+        OperatorCommand::CancelApproval {
+            principal,
+            approval_id: -1,
+        },
+        OperatorCommand::ListApprovals {
+            principal,
+            after: -1,
+            limit: 1,
+        },
+        OperatorCommand::ListApprovals {
+            principal,
+            after: 0,
+            limit: 101,
+        },
+        OperatorCommand::RevokeSession {
+            principal,
+            session_id: [0; 16],
+        },
+        OperatorCommand::RevokeApprovalSession {
+            principal,
+            approval_id: 0,
+        },
+    ] {
+        assert!(matches!(
+            OperatorChallenge::new(binding(command, command.required_role()), 100, 160),
+            Err(ChallengeError::InvalidBinding)
+        ));
+    }
+}
