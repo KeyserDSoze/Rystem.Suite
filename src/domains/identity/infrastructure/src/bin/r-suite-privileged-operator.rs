@@ -30,6 +30,7 @@ mod unix {
         Issue(PrincipalId, i64, u32, &'a Path),
         Rotate(PrincipalId, i64, u32, &'a Path),
         Revoke(PrincipalId, &'a str),
+        RevokeApprovalSession(PrincipalId, i64),
     }
 
     fn uuid_bytes(value: &str) -> Option<[u8; 16]> {
@@ -108,6 +109,13 @@ mod unix {
                     Some(Operation::Rotate(principal, approval, ttl, destination))
                 }
             }
+            [command, _, approval] if command == "revoke-approval-session" => {
+                let approval = approval.parse::<i64>().ok()?;
+                if approval <= 0 {
+                    return None;
+                }
+                Some(Operation::RevokeApprovalSession(principal, approval))
+            }
             [command, _, session] if command == "revoke" => {
                 uuid_bytes(session)?;
                 Some(Operation::Revoke(principal, session))
@@ -173,7 +181,7 @@ mod unix {
             return failed();
         };
         let Some(operation) = parse(&args) else {
-            eprintln!("Expected grant/remove-grant PRINCIPAL, approve-issue/approve-rotate PRINCIPAL TTL, cancel-approval PRINCIPAL APPROVAL_ID, list-approvals PRINCIPAL AFTER_ID LIMIT, issue/rotate PRINCIPAL APPROVAL_ID TTL ABSOLUTE_FILE, or revoke PRINCIPAL SESSION.");
+            eprintln!("Expected grant/remove-grant PRINCIPAL, approve-issue/approve-rotate PRINCIPAL TTL, cancel-approval PRINCIPAL APPROVAL_ID, list-approvals PRINCIPAL AFTER_ID LIMIT, issue/rotate PRINCIPAL APPROVAL_ID TTL ABSOLUTE_FILE, revoke PRINCIPAL SESSION, or revoke-approval-session PRINCIPAL APPROVAL_ID.");
             return ExitCode::FAILURE;
         };
         let Some(url) = read_catalog_url() else {
@@ -242,6 +250,9 @@ mod unix {
                 };
                 drop(url);
                 match operation {
+                    Operation::RevokeApprovalSession(principal, approval) => {
+                        issuer.revoke_approval_session(principal, approval).await
+                    }
                     Operation::Revoke(principal, session) => {
                         issuer.revoke(principal, session).await
                     }
