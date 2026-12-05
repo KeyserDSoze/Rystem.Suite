@@ -198,6 +198,13 @@ class WebAuthnProbeContract(unittest.TestCase):
             manifest.parent.mkdir(parents=True)
             manifest.write_text(MANIFEST, encoding="utf-8")
             (root / "Cargo.lock").write_text("committed\n", encoding="utf-8")
+            # Git archive may apply working-tree line ending attributes on
+            # Windows. The candidate input files must be raw committed blobs.
+            (root / ".gitattributes").write_text(
+                "Cargo.lock text eol=crlf\n"
+                + probe.MANIFEST_PATH.as_posix() + " text eol=crlf\n",
+                encoding="utf-8",
+            )
             git("add", ".")
             git(
                 "-c", "user.name=Fixture",
@@ -207,8 +214,8 @@ class WebAuthnProbeContract(unittest.TestCase):
             manifest.write_text("dirty", encoding="utf-8")
             (root / "untracked-secret").write_text("fixture", encoding="utf-8")
             probe.archive_checkout(root, destination)
-            self.assertEqual((destination / probe.MANIFEST_PATH).read_text(), MANIFEST)
-            self.assertEqual((destination / "Cargo.lock").read_text(), "committed\n")
+            self.assertEqual((destination / probe.MANIFEST_PATH).read_bytes(), MANIFEST.encode())
+            self.assertEqual((destination / "Cargo.lock").read_bytes(), b"committed\n")
             self.assertFalse((destination / "untracked-secret").exists())
             self.assertFalse((destination / ".git").exists())
             self.assertEqual(manifest.read_text(), "dirty")
