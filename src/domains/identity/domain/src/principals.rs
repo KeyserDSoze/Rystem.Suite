@@ -13,6 +13,10 @@ impl PrincipalId {
         }
         Ok(Self(bytes))
     }
+
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
 }
 
 impl fmt::Display for PrincipalId {
