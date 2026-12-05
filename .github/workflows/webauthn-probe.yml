@@ -7,6 +7,11 @@ on:
       - '.github/workflows/webauthn-probe.yml'
       - 'scripts/probe_webauthn.py'
       - 'tests/test_webauthn_probe.py'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'src/**/Cargo.toml'
+      - 'rust-toolchain.toml'
+      - 'tests/test_dependency_security.py'
 permissions:
   contents: read
 jobs:
