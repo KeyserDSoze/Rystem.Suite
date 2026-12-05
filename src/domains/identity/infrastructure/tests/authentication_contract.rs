@@ -230,12 +230,12 @@ async fn credentials_and_sessions_fail_closed() {
             .is_err()
     );
     for pool in [catalog.pool(), admin_catalog.pool()] {
-        assert!(
-            sqlx::query("SELECT identity.revoke_platform_admin_approval_session(NULL::uuid,1)")
-                .execute(pool)
-                .await
-                .is_err()
-        );
+        assert!(sqlx::query(
+            "SELECT identity.revoke_platform_admin_approval_session(NULL::uuid,1)"
+        )
+        .execute(pool)
+        .await
+        .is_err());
         assert!(sqlx::query(
             "SELECT * FROM identity.list_pending_platform_admin_approvals(NULL::uuid,0,10)"
         )
