@@ -1,0 +1,26 @@
+name: WebAuthn dependency probe
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/webauthn-probe.yml'
+      - 'scripts/probe_webauthn.py'
+      - 'tests/test_webauthn_probe.py'
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: rustc --version
+      - run: python3 -m unittest discover -s tests -p test_webauthn_probe.py
+      - name: Resolve and check candidate in disposable workspace
+        run: python3 scripts/probe_webauthn.py
+      - name: Verify unchanged checkout
+        if: always()
+        run: git diff --exit-code HEAD -- Cargo.lock src/domains/identity/infrastructure/Cargo.toml
