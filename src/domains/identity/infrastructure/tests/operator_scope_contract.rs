@@ -53,9 +53,9 @@ fn canonical_scope_has_stable_vector_and_deployment_separation() {
     let binding = binding();
     let challenge = OperatorChallenge::new(binding, 100, 160).unwrap();
     let expected = [
-        0x66, 0x28, 0xc5, 0x19, 0x5c, 0x45, 0xce, 0xfb, 0x30, 0x6c, 0xf8, 0x99, 0xc8, 0x16,
-        0x3d, 0xf0, 0x06, 0x2b, 0x28, 0xe0, 0x79, 0x60, 0xe3, 0xaf, 0xe3, 0x7b, 0x1a, 0x30,
-        0x79, 0x51, 0x8b, 0x31,
+        0x66, 0x28, 0xc5, 0x19, 0x5c, 0x45, 0xce, 0xfb, 0x30, 0x6c, 0xf8, 0x99, 0xc8, 0x16, 0x3d,
+        0xf0, 0x06, 0x2b, 0x28, 0xe0, 0x79, 0x60, 0xe3, 0xaf, 0xe3, 0x7b, 0x1a, 0x30, 0x79, 0x51,
+        0x8b, 0x31,
     ];
     assert_eq!(commitment(binding, 100, 160), expected);
     assert_ne!(scope_commitment(&challenge, &[12; 32]).unwrap(), expected);
@@ -198,16 +198,40 @@ fn prepare_scope_uses_fresh_random_nonce_and_current_policy() {
     assert_ne!(first.binding().nonce, second.binding().nonce);
     assert_ne!(first.commitment(), second.commitment());
     assert_eq!(first.binding().operator, current.operator);
-    assert_eq!(first.binding().credential_generation, current.credential_generation);
-    assert_eq!(first.binding().command, command());
     assert_eq!(
-        first.commitment(),
-        commitment(*first.binding(), 100, 160)
+        first.binding().credential_generation,
+        current.credential_generation
     );
+    assert_eq!(first.binding().command, command());
+    assert_eq!(first.commitment(), commitment(*first.binding(), 100, 160));
     for (current, deployment, now, ttl) in [
-        (OperatorEnrollment { enabled: false, ..current }, [11; 32], 100, 60),
-        (OperatorEnrollment { role: OperatorRole::Grantor, ..current }, [11; 32], 100, 60),
-        (OperatorEnrollment { credential_generation: 0, ..current }, [11; 32], 100, 60),
+        (
+            OperatorEnrollment {
+                enabled: false,
+                ..current
+            },
+            [11; 32],
+            100,
+            60,
+        ),
+        (
+            OperatorEnrollment {
+                role: OperatorRole::Grantor,
+                ..current
+            },
+            [11; 32],
+            100,
+            60,
+        ),
+        (
+            OperatorEnrollment {
+                credential_generation: 0,
+                ..current
+            },
+            [11; 32],
+            100,
+            60,
+        ),
         (current, [0; 32], 100, 60),
         (current, [11; 32], 100, 0),
         (current, [11; 32], 100, 301),
