@@ -4,7 +4,11 @@
 No repository writes, no automatic dependency adoption, no verifier integration.
 Requires Python 3.12+ (safe tar extraction), Git and the pinned Rust toolchain.
 """
+import argparse
 import difflib
+import hashlib
+import json
+import re
 from pathlib import Path
 import subprocess
 import tarfile
@@ -14,6 +18,7 @@ import tomllib
 MANIFEST_PATH = Path("src/domains/identity/infrastructure/Cargo.toml")
 PIN = 'webauthn-rs = { version = "=0.6.2", default-features = false }'
 HEADER = "[dependencies]\n"
+REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 
 
 def candidate_manifest(original: str) -> str:
@@ -60,15 +65,136 @@ def emit_diff(path: Path, original: str, candidate: str) -> None:
         print(line, end="")
 
 
-def resolve_candidate(root: Path) -> None:
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def lock_inventory(lock: bytes) -> list[dict]:
+    parsed = tomllib.loads(lock.decode("utf-8"))
+    packages = parsed.get("package")
+    if parsed.get("version") != 4 or not isinstance(packages, list) or not packages:
+        raise ValueError("unexpected lockfile format")
+    inventory = []
+    seen = set()
+    for package in packages:
+        name, version = package["name"], package["version"]
+        source, checksum = package.get("source"), package.get("checksum")
+        key = (name, version, source)
+        if key in seen:
+            raise ValueError("duplicate locked package")
+        seen.add(key)
+        if source is not None:
+            if source != REGISTRY or not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-f]{64}", checksum):
+                raise ValueError("unexpected external package source or checksum")
+        elif checksum is not None:
+            raise ValueError("unexpected checksum for local package")
+        inventory.append({"name": name, "version": version, "source": source, "checksum": checksum})
+    if not any(p["name"] == "webauthn-rs" and p["version"] == "0.6.2"
+               and p["source"] == REGISTRY for p in inventory):
+        raise ValueError("exact registry WebAuthn candidate missing")
+    return sorted(inventory, key=lambda p: (p["name"], p["version"], p["source"] or ""))
+
+
+def dependency_report(lock: bytes, metadata: dict) -> list[dict]:
+    inventory = lock_inventory(lock)
+    locked = {(p["name"], p["version"], p["source"]): p for p in inventory}
+    workspace = set(metadata["workspace_members"])
+    observed = {}
+    for package in metadata["packages"]:
+        source = package["source"]
+        key = (package["name"], package["version"], source)
+        if (key not in locked or key in observed
+                or (source is None and package["id"] not in workspace)
+                or (source is not None and source != REGISTRY)):
+            raise ValueError("metadata package does not match allowed lock inventory")
+        observed[key] = {
+            "license": package.get("license"),
+            "rust_version": package.get("rust_version"),
+            "has_license_file": bool(package.get("license_file")),
+            "metadata_resolved": True,
+        }
+    if ("webauthn-rs", "0.6.2", REGISTRY) not in observed:
+        raise ValueError("candidate missing from resolved metadata")
+    # Keep even inactive/target-specific lock entries visible for review.
+    return [
+        {**p, **observed.get((p["name"], p["version"], p["source"]), {
+            "license": None, "rust_version": None,
+            "has_license_file": False, "metadata_resolved": False,
+        })}
+        for p in inventory
+    ]
+
+
+def write_candidate_bundle(bundle: Path, commit: str, original_lock: bytes,
+                           manifest: bytes, lock: bytes, metadata: dict) -> dict:
+    report = {
+        "base_commit": commit,
+        "base_lock_sha256": sha256(original_lock),
+        "manifest_sha256": sha256(manifest),
+        "lock_sha256": sha256(lock),
+        "packages": dependency_report(lock, metadata),
+    }
+    bundle.mkdir(parents=True, exist_ok=False)
+    (bundle / "Cargo.lock").write_bytes(lock)
+    (bundle / "manifest.toml").write_bytes(manifest)
+    (bundle / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return report
+
+
+def read_candidate_bundle(bundle: Path, commit: str, original_lock: bytes,
+                          manifest: bytes, fingerprint: str) -> bytes:
+    lock = (bundle / "Cargo.lock").read_bytes()
+    report = json.loads((bundle / "report.json").read_text(encoding="utf-8"))
+    if (report["base_commit"] != commit
+            or report["base_lock_sha256"] != sha256(original_lock)
+            or report["manifest_sha256"] != sha256(manifest)
+            or (bundle / "manifest.toml").read_bytes() != manifest
+            or report["lock_sha256"] != fingerprint
+            or sha256(lock) != fingerprint):
+        raise ValueError("candidate bundle does not match exact checkout and lock fingerprint")
+    lock_inventory(lock)
+    return lock
+
+
+def checkout_commit(root: Path) -> str:
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+
+
+def cargo_metadata(workspace: Path) -> dict:
+    return json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--locked", "--format-version", "1"], cwd=workspace
+    ))
+
+
+def validate_candidate(root: Path, bundle: Path, fingerprint: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="rsuite-webauthn-validate-") as directory:
+        workspace = Path(directory)
+        archive_checkout(root, workspace)
+        manifest = workspace / MANIFEST_PATH
+        lockfile = workspace / "Cargo.lock"
+        candidate = candidate_manifest(manifest.read_text(encoding="utf-8")).encode("utf-8")
+        lock = read_candidate_bundle(bundle, checkout_commit(root), lockfile.read_bytes(),
+                                     candidate, fingerprint)
+        manifest.write_bytes(candidate)
+        lockfile.write_bytes(lock)
+        run_cargo(["check", "--workspace", "--locked", "--all-targets"], workspace)
+        dependency_report(lock, cargo_metadata(workspace))
+        if lockfile.read_bytes() != lock or manifest.read_bytes() != candidate:
+            raise ValueError("locked validation changed candidate inputs")
+        print(f"Validated exact candidate lock SHA-256: {fingerprint}")
+
+
+def resolve_candidate(root: Path, bundle: Path | None = None) -> None:
     with tempfile.TemporaryDirectory(prefix="rsuite-webauthn-probe-") as directory:
         workspace = Path(directory)
         archive_checkout(root, workspace)
         manifest = workspace / MANIFEST_PATH
         lockfile = workspace / "Cargo.lock"
         original_manifest = manifest.read_text(encoding="utf-8")
-        original_lock = lockfile.read_text(encoding="utf-8")
-        manifest.write_text(candidate_manifest(original_manifest), encoding="utf-8")
+        original_lock_bytes = lockfile.read_bytes()
+        original_lock = original_lock_bytes.decode("utf-8")
+        candidate = candidate_manifest(original_manifest).encode("utf-8")
+        manifest.write_bytes(candidate)
 
         # Keep the existing lockfile as a resolution seed. Only this disposable
         # workspace permits unlocked resolution; normal CI stays --locked.
@@ -79,7 +205,29 @@ def resolve_candidate(root: Path) -> None:
         emit_diff(MANIFEST_PATH, original_manifest, manifest.read_text(encoding="utf-8"))
         emit_diff(Path("Cargo.lock"), original_lock, lockfile.read_text(encoding="utf-8"))
         print("END WEBAUTHN CANDIDATE DIFF")
+        if bundle is not None:
+            lock = lockfile.read_bytes()
+            metadata = cargo_metadata(workspace)
+            if lockfile.read_bytes() != lock or manifest.read_bytes() != candidate:
+                raise ValueError("metadata changed candidate inputs")
+            report = write_candidate_bundle(bundle, checkout_commit(root), original_lock_bytes,
+                                            candidate, lock, metadata)
+            print(f"Candidate lock SHA-256: {report['lock_sha256']}")
 
 
 if __name__ == "__main__":
-    resolve_candidate(Path(__file__).resolve().parents[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--bundle", type=Path)
+    mode.add_argument("--validate-bundle", type=Path)
+    parser.add_argument("--fingerprint")
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parents[1]
+    if args.validate_bundle:
+        if not args.fingerprint or not re.fullmatch(r"[0-9a-f]{64}", args.fingerprint):
+            parser.error("--validate-bundle requires an exact SHA-256 fingerprint")
+        validate_candidate(root, args.validate_bundle, args.fingerprint)
+    else:
+        if args.fingerprint:
+            parser.error("--fingerprint requires --validate-bundle")
+        resolve_candidate(root, args.bundle)
