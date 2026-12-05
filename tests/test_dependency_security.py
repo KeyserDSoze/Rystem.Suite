@@ -64,5 +64,28 @@ class PostgresDependencyGraphContract(unittest.TestCase):
                     graph.graph_report(lock, invalid)
 
 
+    def test_candidate_classifies_chrono_without_waiving_advisory(self):
+        import sys
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import check_postgres_graph as graph
+
+        lock = self.fixture() + (
+            '[[package]]\nname = "webauthn-rs"\nversion = "0.6.2"\n'
+            '[[package]]\nname = "chrono"\nversion = "0.4.45"\n'
+        ).encode()
+        baseline = "r-suite-api v0.1.0 (/fixture)\nsqlx-postgres v0.8.6\n"
+        tree = baseline + "webauthn-rs v0.6.2\n"
+        report = graph.graph_report(lock, tree, candidate=True)
+        self.assertEqual(report["selected_advisories"], [])
+        self.assertEqual(report["lock_only_advisories"],
+                         ["chrono@0.4.45", "libsqlite3-sys@0.30.1", "rsa@0.9.10"])
+        selected = graph.graph_report(lock, tree + "chrono v0.4.45\n", candidate=True)
+        self.assertEqual(selected["selected_advisories"], ["chrono@0.4.45"])
+        self.assertEqual(selected["lock_only_advisories"],
+                         ["libsqlite3-sys@0.30.1", "rsa@0.9.10"])
+        with self.assertRaises(ValueError):
+            graph.graph_report(lock, baseline, candidate=True)
+
+
 if __name__ == "__main__":
     unittest.main()
