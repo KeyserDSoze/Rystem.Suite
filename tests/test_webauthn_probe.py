@@ -263,6 +263,53 @@ class WebAuthnProbeContract(unittest.TestCase):
             self.assertEqual((root / "Cargo.lock").read_bytes(), original)
             self.assertEqual((bundle / "Cargo.lock").read_bytes(), lock)
 
+    def test_license_delta_is_bound_to_exact_registry_inventory(self):
+        registry = probe.REGISTRY
+
+        def entry(name, version, checksum):
+            return (
+                f'[[package]]\nname = "{name}"\nversion = "{version}"\n'
+                f'source = "{registry}"\nchecksum = "{checksum}"\n'
+            ).encode()
+
+        base = b"version = 4\n" + entry("retained", "1.0.0", "a" * 64) + entry(
+            "removed", "1.0.0", "b" * 64
+        )
+        lock = b"version = 4\n" + entry("retained", "1.0.0", "a" * 64) + entry(
+            "webauthn-rs", "0.6.2", "c" * 64
+        )
+        metadata = {
+            "workspace_members": [],
+            "packages": [
+                {"id": "retained", "name": "retained", "version": "1.0.0",
+                 "source": registry, "license": "MIT/Apache-2.0"},
+                {"id": "candidate", "name": "webauthn-rs", "version": "0.6.2",
+                 "source": registry, "license": "MPL-2.0"},
+            ],
+        }
+        rows = probe.dependency_report(lock, metadata)
+        review = probe.license_delta(base, lock, rows)
+        self.assertEqual(review["base_lock_sha256"], probe.sha256(base))
+        self.assertEqual(review["lock_sha256"], probe.sha256(lock))
+        self.assertEqual([p["name"] for p in review["added"]], ["webauthn-rs"])
+        self.assertEqual([p["name"] for p in review["retained"]], ["retained"])
+        self.assertEqual([p["name"] for p in review["removed"]], ["removed"])
+        self.assertEqual(review["added_license_counts"], {"MPL-2.0": 1})
+        self.assertEqual(review["retained"][0]["license"], "MIT/Apache-2.0")
+        for invalid in (
+            rows[:-1], rows + rows[:1],
+            [{**rows[0], "checksum": "f" * 64}, rows[1]],
+            [{**rows[0], "license": " "}, rows[1]],
+            [{**rows[0], "metadata_resolved": False}, rows[1]],
+            [{**rows[0], "name": "unexpected"}, rows[1]],
+        ):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    probe.license_delta(base, lock, invalid)
+        changed = base.replace(b"a" * 64, b"d" * 64)
+        with self.assertRaises(ValueError):
+            probe.license_delta(changed, lock, rows)
+
     def test_exact_pin_and_preserved_sections(self):
         result = probe.candidate_manifest(MANIFEST)
         self.assertEqual(
