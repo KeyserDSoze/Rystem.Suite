@@ -36,7 +36,7 @@ class WebAuthnProbeContract(unittest.TestCase):
             lock.replace(b"registry+https://github.com/rust-lang/crates.io-index", b"git+https://example.invalid/repo"),
             lock.replace(b"a" * 64, b"wrong"),
             lock.replace(b'checksum = "', b'other = "'),
-            lock + lock.split(b"[[package]]", 1)[1].join([b"[[package]]", b""]),
+            lock + b"[[package]]" + lock.split(b"[[package]]", 1)[1],
         ):
             with self.subTest(invalid=invalid):
                 with self.assertRaises(ValueError):
@@ -106,6 +106,58 @@ class WebAuthnProbeContract(unittest.TestCase):
         }
         with self.assertRaises(ValueError):
             probe.dependency_report(lock, metadata)
+
+    def test_validation_uses_only_locked_candidate_in_disposable_workspace(self):
+        registry = "registry+https://github.com/rust-lang/crates.io-index"
+        lock = (
+            'version = 4\n[[package]]\nname = "webauthn-rs"\nversion = "0.6.2"\n'
+            f'source = "{registry}"\nchecksum = "' + "a" * 64 + '"\n'
+        ).encode()
+        metadata = {
+            "packages": [{
+                "id": "registry#webauthn-rs@0.6.2", "name": "webauthn-rs",
+                "version": "0.6.2", "source": registry,
+            }],
+            "workspace_members": [],
+        }
+        original = b"original lock\n"
+        candidate = probe.candidate_manifest(MANIFEST).encode()
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / "checkout"
+            manifest = root / probe.MANIFEST_PATH
+            manifest.parent.mkdir(parents=True)
+            manifest.write_bytes(MANIFEST.encode())
+            (root / "Cargo.lock").write_bytes(original)
+            bundle = base / "bundle"
+            report = probe.write_candidate_bundle(
+                bundle, "a" * 40, original, candidate, lock, metadata
+            )
+            calls = []
+
+            def archive(source, destination):
+                self.assertEqual(source, root)
+                target = destination / probe.MANIFEST_PATH
+                target.parent.mkdir(parents=True)
+                target.write_bytes(MANIFEST.encode())
+                (destination / "Cargo.lock").write_bytes(original)
+
+            def cargo(args, cwd):
+                self.assertNotEqual(cwd, root)
+                self.assertEqual((cwd / "Cargo.lock").read_bytes(), lock)
+                self.assertEqual((cwd / probe.MANIFEST_PATH).read_bytes(), candidate)
+                calls.append(args)
+
+            with patch.object(probe, "archive_checkout", archive), patch.object(
+                probe, "checkout_commit", return_value="a" * 40
+            ), patch.object(probe, "run_cargo", cargo), patch.object(
+                probe, "cargo_metadata", return_value=metadata
+            ), patch("builtins.print"):
+                probe.validate_candidate(root, bundle, report["lock_sha256"])
+
+            self.assertEqual(calls, [["check", "--workspace", "--locked", "--all-targets"]])
+            self.assertEqual(manifest.read_bytes(), MANIFEST.encode())
+            self.assertEqual((root / "Cargo.lock").read_bytes(), original)
 
     def test_exact_pin_and_preserved_sections(self):
         result = probe.candidate_manifest(MANIFEST)
