@@ -5,6 +5,7 @@ No repository writes, no automatic dependency adoption, no verifier integration.
 Requires Python 3.12+ (safe tar extraction), Git and the pinned Rust toolchain.
 """
 import argparse
+from collections import Counter
 import difflib
 import hashlib
 import json
@@ -77,7 +78,7 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def lock_inventory(lock: bytes) -> list[dict]:
+def lock_inventory(lock: bytes, *, require_candidate: bool = True) -> list[dict]:
     parsed = tomllib.loads(lock.decode("utf-8"))
     packages = parsed.get("package")
     if parsed.get("version") != 4 or not isinstance(packages, list) or not packages:
@@ -97,7 +98,7 @@ def lock_inventory(lock: bytes) -> list[dict]:
         elif checksum is not None:
             raise ValueError("unexpected checksum for local package")
         inventory.append({"name": name, "version": version, "source": source, "checksum": checksum})
-    if not any(p["name"] == "webauthn-rs" and p["version"] == "0.6.2"
+    if require_candidate and not any(p["name"] == "webauthn-rs" and p["version"] == "0.6.2"
                and p["source"] == REGISTRY for p in inventory):
         raise ValueError("exact registry WebAuthn candidate missing")
     return sorted(inventory, key=lambda p: (p["name"], p["version"], p["source"] or ""))
@@ -131,6 +132,52 @@ def dependency_report(lock: bytes, metadata: dict) -> list[dict]:
         })}
         for p in inventory
     ]
+
+
+def license_delta(base: bytes, lock: bytes, rows: list[dict]) -> dict:
+    """Inventory declared licenses, not a license-policy or legal decision."""
+    def identity(package):
+        return package["name"], package["version"], package["source"]
+
+    before = {identity(p): p for p in lock_inventory(base, require_candidate=False)}
+    after = {identity(p): p for p in lock_inventory(lock)}
+    observed = {}
+    for row in rows:
+        key = identity(row)
+        if key in observed or key not in after:
+            raise ValueError("unexpected or duplicate license inventory identity")
+        if any(row.get(field) != value for field, value in after[key].items()):
+            raise ValueError("license inventory does not match exact lock")
+        if row["source"] is not None and (
+            row.get("metadata_resolved") is not True
+            or not isinstance(row.get("license"), str)
+            or not row["license"].strip()
+        ):
+            raise ValueError("external dependency license metadata missing")
+        observed[key] = row
+    if observed.keys() != after.keys():
+        raise ValueError("incomplete license inventory")
+    for key in before.keys() & after.keys():
+        if before[key] != after[key]:
+            raise ValueError("retained dependency identity changed checksum")
+    added = [observed[key] for key in after if key not in before]
+    retained = [observed[key] for key in after if key in before]
+    removed = [before[key] for key in before if key not in after]
+
+    def counts(packages):
+        return dict(sorted(Counter(
+            p["license"] for p in packages if p["source"] is not None
+        ).items()))
+
+    return {
+        "base_lock_sha256": sha256(base),
+        "lock_sha256": sha256(lock),
+        "added": added,
+        "retained": retained,
+        "removed": removed,
+        "added_license_counts": counts(added),
+        "retained_license_counts": counts(retained),
+    }
 
 
 def write_candidate_bundle(bundle: Path, commit: str, original_lock: bytes,
@@ -193,7 +240,8 @@ def validate_candidate(root: Path, bundle: Path, fingerprint: str) -> None:
         manifest = workspace / MANIFEST_PATH
         lockfile = workspace / "Cargo.lock"
         candidate = candidate_manifest(manifest.read_text(encoding="utf-8")).encode("utf-8")
-        lock = read_candidate_bundle(bundle, checkout_commit(root), lockfile.read_bytes(),
+        base_lock = lockfile.read_bytes()
+        lock = read_candidate_bundle(bundle, checkout_commit(root), base_lock,
                                      candidate, fingerprint)
         manifest.write_bytes(candidate)
         lockfile.write_bytes(lock)
@@ -202,6 +250,10 @@ def validate_candidate(root: Path, bundle: Path, fingerprint: str) -> None:
         report = json.loads((bundle / "report.json").read_text(encoding="utf-8"))
         if report.get("packages") != observed:
             raise ValueError("candidate dependency report mismatch")
+        review = license_delta(base_lock, lock, observed)
+        recorded_review = json.loads((bundle / "license-review.json").read_text(encoding="utf-8"))
+        if recorded_review != review:
+            raise ValueError("candidate license review mismatch")
         run_candidate_graph(workspace)
         if lockfile.read_bytes() != lock or manifest.read_bytes() != candidate:
             raise ValueError("locked validation changed candidate inputs")
@@ -284,6 +336,10 @@ def resolve_candidate(root: Path, bundle: Path | None = None) -> None:
                 raise ValueError("metadata changed candidate inputs")
             report = write_candidate_bundle(bundle, checkout_commit(root), original_lock_bytes,
                                             candidate, lock, metadata)
+            review = license_delta(original_lock_bytes, lock, report["packages"])
+            (bundle / "license-review.json").write_text(
+                json.dumps(review, indent=2) + "\n", encoding="utf-8"
+            )
             print(f"Candidate lock SHA-256: {report['lock_sha256']}")
 
 
