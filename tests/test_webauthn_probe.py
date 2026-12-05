@@ -155,7 +155,25 @@ class WebAuthnProbeContract(unittest.TestCase):
             ), patch("builtins.print"):
                 probe.validate_candidate(root, bundle, report["lock_sha256"])
 
-            self.assertEqual(calls, [["check", "--workspace", "--locked", "--all-targets"]])
+                # A matching lock digest is insufficient: the review report
+                # must agree with fresh locked metadata on every runner.
+                import json
+                report_path = bundle / "report.json"
+                for rows in (
+                    [{**report["packages"][0], "license": "MIT"}],
+                    [{**report["packages"][0], "rust_version": "1.99"}],
+                    [],
+                    report["packages"] + [{**report["packages"][0], "name": "unexpected"}],
+                ):
+                    with self.subTest(rows=rows):
+                        report_path.write_text(
+                            json.dumps({**report, "packages": rows}), encoding="utf-8"
+                        )
+                        with self.assertRaisesRegex(ValueError, "dependency report mismatch"):
+                            probe.validate_candidate(root, bundle, report["lock_sha256"])
+                report_path.write_text(json.dumps(report), encoding="utf-8")
+
+            self.assertEqual(calls, [["check", "--workspace", "--locked", "--all-targets"]] * 5)
             self.assertEqual(manifest.read_bytes(), MANIFEST.encode())
             self.assertEqual((root / "Cargo.lock").read_bytes(), original)
 
