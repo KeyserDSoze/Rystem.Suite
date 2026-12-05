@@ -77,6 +77,42 @@ async fn independent_enrollment_is_versioned_and_isolated() {
         Err(EnrollmentError::Denied)
     );
     assert!(registry.find_current(&other).await.unwrap().is_some());
+    let another = PgOperatorRegistry::connect(&owner_url).await.unwrap();
+    let left = [6_u8; 32];
+    let right = [7_u8; 32];
+    let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            registry.rotate(second, 1, &left, &key),
+            another.rotate(second, 1, &right, &key)
+        )
+    })
+    .await
+    .unwrap();
+    let winner = match (a, b) {
+        (Ok(2), Err(EnrollmentError::Denied)) => left,
+        (Err(EnrollmentError::Denied), Ok(2)) => right,
+        results => panic!("unexpected concurrent rotation outcomes: {results:?}"),
+    };
+    assert!(registry.find_current(&other).await.unwrap().is_none());
+    assert_eq!(
+        registry.find_current(&winner).await.unwrap().unwrap().enrollment.credential_generation,
+        2
+    );
+    let invalid = sqlx::query("SELECT identity.register_platform_operator($1::uuid,'issuer',$2,$3)")
+        .bind(OperatorId::from_bytes([173; 16]).unwrap().to_string())
+        .bind(&[] as &[u8])
+        .bind(&key[..])
+        .execute(&owner)
+        .await;
+    assert!(matches!(invalid, Err(sqlx::Error::Database(ref e)) if e.code().as_deref() == Some("23514")));
+    let invalid_operator_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM identity.platform_operators WHERE id=$1::uuid",
+    )
+    .bind(OperatorId::from_bytes([173; 16]).unwrap().to_string())
+    .fetch_one(&owner)
+    .await
+    .unwrap();
+    assert_eq!(invalid_operator_count, 0);
     let events: Vec<(String, i64, String)> = sqlx::query_as(
         "SELECT event,generation,operator_role FROM identity.platform_operator_enrollment_events
          WHERE operator_id=$1::uuid ORDER BY id",
