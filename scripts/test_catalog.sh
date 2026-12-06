@@ -479,3 +479,5 @@ R_SUITE_TEST_VALKEY_CONTAINER="$valkey_cid" bash scripts/test_proxy_mtls.sh
 
 # Run last: creates isolated pending organizations that must not enter earlier worker fixtures.
 cargo test --locked -p r-suite-postgres --test cache_outbox_contract organization_summary_changes_enqueue_transactionally -- --ignored --exact
+
+cargo test --locked -p r-suite-postgres --test cache_delivery_contract cache_delivery_leases_are_fenced_and_recoverable -- --ignored --exact
