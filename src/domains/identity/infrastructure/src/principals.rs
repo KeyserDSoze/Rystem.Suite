@@ -407,8 +407,14 @@ mod summary_race_contract {
         )
         .await
         .unwrap();
-        let org = OrganizationId::from_bytes([170; 16]).unwrap();
-        let member = PrincipalId::from_bytes([171; 16]).unwrap();
+        // Allocate fixture IDs from PostgreSQL, not shared repeated-byte constants.
+        let (org_bytes, member_bytes): (Vec<u8>, Vec<u8>) =
+            sqlx::query_as("SELECT uuid_send(gen_random_uuid()),uuid_send(gen_random_uuid())")
+                .fetch_one(owner.pool())
+                .await
+                .unwrap();
+        let org = OrganizationId::from_bytes(org_bytes.try_into().unwrap()).unwrap();
+        let member = PrincipalId::from_bytes(member_bytes.try_into().unwrap()).unwrap();
         sqlx::query("INSERT INTO identity.organizations(id,slug,display_name) VALUES($1::uuid,'summary-race-fixture','Before')")
             .bind(org.to_string()).execute(runtime.pool()).await.unwrap();
         sqlx::query("UPDATE identity.organizations SET provisioning_state='ready',lifecycle_state='active' WHERE id=$1::uuid")
