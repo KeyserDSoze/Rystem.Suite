@@ -1,5 +1,7 @@
 use r_i_infrastructure::cache_dispatch::{CacheDispatcher, DispatchOutcome};
-use r_suite_cache::data::{CacheApplication, CacheKey, CachePayload, CacheScope, CacheTtl, DataCache};
+use r_suite_cache::data::{
+    CacheApplication, CacheKey, CachePayload, CacheScope, CacheTtl, DataCache,
+};
 use r_suite_postgres::{CatalogPool, OwnerCatalogPool, PoolConfig, WorkerCatalogPool};
 
 fn key(org: [u8; 16], app: CacheApplication, namespace: &str, resource: [u8; 16]) -> CacheKey {
@@ -28,12 +30,32 @@ async fn dispatch_invalidates_exact_scope_and_recovers_after_failure() {
     let cache = DataCache::connect(&url, true).await.unwrap();
     let dispatcher = CacheDispatcher::new(&worker, cache.clone());
     let org = "a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1";
-    let target = key([161; 16], CacheApplication::Identity, "organization-summary", [161; 16]);
+    let target = key(
+        [161; 16],
+        CacheApplication::Identity,
+        "organization-summary",
+        [161; 16],
+    );
     let others = [
-        key([162; 16], CacheApplication::Identity, "organization-summary", [161; 16]),
-        key([161; 16], CacheApplication::Mail, "organization-summary", [161; 16]),
+        key(
+            [162; 16],
+            CacheApplication::Identity,
+            "organization-summary",
+            [161; 16],
+        ),
+        key(
+            [161; 16],
+            CacheApplication::Mail,
+            "organization-summary",
+            [161; 16],
+        ),
         key([161; 16], CacheApplication::Identity, "other", [161; 16]),
-        key([161; 16], CacheApplication::Identity, "organization-summary", [162; 16]),
+        key(
+            [161; 16],
+            CacheApplication::Identity,
+            "organization-summary",
+            [162; 16],
+        ),
     ];
     let value = CachePayload::new(b"stale").unwrap();
     let ttl = CacheTtl::new(60).unwrap();
@@ -94,7 +116,10 @@ async fn dispatch_invalidates_exact_scope_and_recovers_after_failure() {
         .arg("NOSAVE")
         .query_async(&mut conn)
         .await;
-    assert_eq!(dispatcher.tick().await.unwrap(), DispatchOutcome::RetryScheduled);
+    assert_eq!(
+        dispatcher.tick().await.unwrap(),
+        DispatchOutcome::RetryScheduled
+    );
     let pending: bool = sqlx::query_scalar(
         "SELECT delivered_at IS NULL AND lease_until IS NULL AND available_at>clock_timestamp()
          FROM identity.cache_invalidation_outbox WHERE organization_id=$1::uuid
