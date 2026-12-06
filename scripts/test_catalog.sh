@@ -667,7 +667,9 @@ audit_table=identity.cache_invalidation_remediation_audit
 test "$(lifecycle_owner_sql "SELECT count(*) FROM $audit_table WHERE event_id=$remedy_event AND generation=7 AND previous_available_at>expedited_at AND actor_role=session_user")" = 1
 test "$(lifecycle_owner_sql "SELECT count(*) FROM $audit_table")" = 1
 other_before="$(lifecycle_owner_sql "SELECT available_at FROM identity.cache_invalidation_outbox WHERE event_id=$other_event")"
-lifecycle_owner_sql "BEGIN; SELECT identity.expedite_cache_invalidation($other_event,7); ROLLBACK"
+# Assert the operation and audit both occurred inside the rolled-back transaction.
+rollback_probe="$(lifecycle_owner_sql "BEGIN; SELECT identity.expedite_cache_invalidation($other_event,7); SELECT count(*) FROM $audit_table WHERE event_id=$other_event; ROLLBACK")"
+test "$rollback_probe" = "$(printf 't\n1')"
 test "$(lifecycle_owner_sql "SELECT available_at FROM identity.cache_invalidation_outbox WHERE event_id=$other_event")" = "$other_before"
 test "$(lifecycle_owner_sql "SELECT count(*) FROM $audit_table")" = 1
 for role in rsuite_catalog_runtime rsuite_catalog_worker rsuite_catalog_admin rsuite_catalog_issuer rsuite_catalog_grantor; do
