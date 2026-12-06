@@ -51,20 +51,28 @@ async fn data_cache_is_scoped_bounded_and_disposable() {
 
     // Simulate an old reader completing its cache fill after a newer reader.
     let scope = CacheScope::new([1; 16], CacheApplication::Identity).unwrap();
-    let old = CacheKey::for_revision(scope, "profile", [3; 16], CacheRevision::new(1).unwrap())
-        .unwrap();
-    let current = CacheKey::for_revision(scope, "profile", [3; 16], CacheRevision::new(2).unwrap())
-        .unwrap();
+    let old =
+        CacheKey::for_revision(scope, "profile", [3; 16], CacheRevision::new(1).unwrap()).unwrap();
+    let current =
+        CacheKey::for_revision(scope, "profile", [3; 16], CacheRevision::new(2).unwrap()).unwrap();
     let fresh = CachePayload::new(b"current").unwrap();
     let stale = CachePayload::new(b"stale").unwrap();
     b.put(&current, &fresh, ttl).await.unwrap();
-    a.put(&old, &stale, CacheTtl::new(1).unwrap()).await.unwrap();
+    a.put(&old, &stale, CacheTtl::new(1).unwrap())
+        .await
+        .unwrap();
     a.invalidate(&x).await.unwrap();
-    assert_eq!(b.get(&current).await.unwrap().unwrap().as_bytes(), b"current");
+    assert_eq!(
+        b.get(&current).await.unwrap().unwrap().as_bytes(),
+        b"current"
+    );
     assert_eq!(b.get(&old).await.unwrap().unwrap().as_bytes(), b"stale");
     tokio::time::sleep(Duration::from_millis(1150)).await;
     assert!(a.get(&old).await.unwrap().is_none());
-    assert_eq!(a.get(&current).await.unwrap().unwrap().as_bytes(), b"current");
+    assert_eq!(
+        a.get(&current).await.unwrap().unwrap().as_bytes(),
+        b"current"
+    );
 
     let client = redis::Client::open(url.as_str()).unwrap();
     let mut restricted = client.get_multiplexed_async_connection().await.unwrap();
