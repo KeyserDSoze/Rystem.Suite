@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 project="rsuite-ci-${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}"
 export COMPOSE_PROJECT_NAME="$project"
-export R_SUITE_HTTP_PORT=0 POSTGRES_PASSWORD=rsuite-dev-postgres-secret NATS_TOKEN=rsuite-dev-nats-token VALKEY_PASSWORD=rsuite-dev-valkey-secret S3_ACCESS_KEY=rsuite-dev-access S3_SECRET_KEY=rsuite-dev-object-secret
+export R_SUITE_HTTP_PORT=0 POSTGRES_PASSWORD=rsuite-dev-postgres-secret NATS_TOKEN=rsuite-dev-nats-token VALKEY_PASSWORD=rsuite-dev-valkey-secret DATA_CACHE_PASSWORD=rsuite-dev-data-cache-secret S3_ACCESS_KEY=rsuite-dev-access S3_SECRET_KEY=rsuite-dev-object-secret
 compose=(docker compose --env-file docker/.env.example -f docker/compose.yml)
 test_compose=("${compose[@]}" -f docker/compose.test.yml)
 tmp="$(mktemp -d)"
@@ -12,7 +12,7 @@ cleanup() {
   status=$?
   if [ "$status" -ne 0 ]; then
     "${test_compose[@]}" ps -a >&2 || true
-    "${test_compose[@]}" logs --tail=80 valkey postgres nats object-storage api >&2 || true
+    "${test_compose[@]}" logs --tail=80 valkey valkey-data-cache postgres nats object-storage api >&2 || true
   fi
   "${test_compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
   rm -rf "$tmp"
@@ -24,7 +24,7 @@ python3 - "$tmp/config.json" <<'PY'
 import json, sys
 c = json.load(open(sys.argv[1]))
 s = c["services"]
-assert set(s) == {"api", "postgres", "nats", "valkey", "object-storage"}, s.keys()
+assert set(s) == {"api", "postgres", "nats", "valkey", "valkey-data-cache", "object-storage"}, s.keys()
 for name in s:
     assert s[name].get("healthcheck", {}).get("test"), name
 for name in ("postgres", "nats", "valkey", "object-storage"):
@@ -33,6 +33,18 @@ for name in ("postgres", "nats", "valkey", "object-storage"):
     assert ":latest" not in s[name]["image"], name
 assert s["api"]["ports"][0]["host_ip"] == "127.0.0.1"
 assert s["api"]["read_only"]
+cache = s["valkey-data-cache"]
+assert not cache.get("ports"), cache
+assert cache["read_only"]
+assert set(cache["networks"]) == {"data-cache"}
+assert c["networks"]["data-cache"]["internal"]
+assert all("data-cache" not in v.get("networks", {}) for k, v in s.items() if k != "valkey-data-cache")
+assert not any(v["type"] == "volume" for v in cache.get("volumes", []))
+assert any(v.startswith("/data:") for v in cache["tmpfs"]), cache["tmpfs"]
+assert cache["user"] == "999:1000"
+assert cache["environment"]["DATA_CACHE_PASSWORD"] != s["valkey"]["environment"]["VALKEY_PASSWORD"]
+assert "VALKEY_PASSWORD" not in cache["environment"]
+assert "DATA_CACHE_PASSWORD" not in s["valkey"]["environment"]
 PY
 "${test_compose[@]}" up --build --wait --wait-timeout 240
 api_port=$("${test_compose[@]}" port api 8080 | sed 's/.*://')
@@ -48,8 +60,25 @@ pg() {
 vk() {
   "${test_compose[@]}" exec -T valkey sh -ec 'REDISCLI_AUTH="$VALKEY_PASSWORD" valkey-cli "$@"' sh "$@"
 }
+dc() {
+  "${test_compose[@]}" exec -T valkey-data-cache sh -ec 'REDISCLI_AUTH="$DATA_CACHE_PASSWORD" valkey-cli --user rsuite_data_cache "$@"' sh "$@"
+}
+cache_key="rsuite:data:v1:01010101010101010101010101010101:identity:profile:03030303030303030303030303030303"
 test "$(pg "CREATE TABLE IF NOT EXISTS smoke (id text PRIMARY KEY); INSERT INTO smoke VALUES ('persisted'); SELECT count(*) FROM smoke;" | tail -1)" = 1
 test "$(vk SET rsuite:smoke persisted)" = OK
+test "$(dc SET "$cache_key" disposable EX 60)" = OK
+test "$(dc GETRANGE "$cache_key" 0 65536)" = disposable
+test "$(vk EXISTS "$cache_key")" = 0
+dc GETRANGE rsuite:security:v1:login:global 0 1 | grep -q NOPERM
+dc SET rsuite:security:v1:login:global forbidden | grep -q NOPERM
+dc CONFIG GET maxmemory-policy | grep -q NOPERM
+"${test_compose[@]}" exec -T valkey-data-cache valkey-cli PING 2>&1 | grep -q NOAUTH
+"${test_compose[@]}" exec -T valkey-data-cache sh -ec 'REDISCLI_AUTH="$DATA_CACHE_PASSWORD" valkey-cli PING' 2>&1 | grep -q WRONGPASS
+"${test_compose[@]}" exec -T -e REDISCLI_AUTH="$VALKEY_PASSWORD" valkey-data-cache valkey-cli --user rsuite_data_cache PING 2>&1 | grep -q WRONGPASS
+# Data cache is intentionally disposable; security state is independent.
+"${test_compose[@]}" up -d --force-recreate --no-deps --wait --wait-timeout 60 valkey-data-cache
+test "$(dc EXISTS "$cache_key")" = 0
+test "$(vk GET rsuite:smoke)" = persisted
 if "${test_compose[@]}" exec -T postgres sh -ec 'PGPASSWORD=incorrect psql -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "select 1"' >/dev/null 2>&1; then
   echo "unexpected PostgreSQL authentication success"; exit 1
 fi
