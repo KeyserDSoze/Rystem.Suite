@@ -481,3 +481,19 @@ R_SUITE_TEST_VALKEY_CONTAINER="$valkey_cid" bash scripts/test_proxy_mtls.sh
 cargo test --locked -p r-suite-postgres --test cache_outbox_contract organization_summary_changes_enqueue_transactionally -- --ignored --exact
 
 cargo test --locked -p r-suite-postgres --test cache_delivery_contract cache_delivery_leases_are_fenced_and_recoverable -- --ignored --exact
+
+# Dedicated disposable data cache, never reuse the security limiter fixture.
+docker rm -f "$valkey_cid" >/dev/null 2>&1 || true
+valkey_cid="$(docker run -d -p 127.0.0.1::6379 valkey/valkey:8.1.12-alpine valkey-server --requirepass dispatch-admin-fixture-only --maxmemory 64mb --maxmemory-policy allkeys-lru --save "" --appendonly no)"
+for i in {1..30}; do
+  if docker exec -e REDISCLI_AUTH=dispatch-admin-fixture-only "$valkey_cid" valkey-cli PING | grep -qx PONG; then break; fi
+  sleep 1
+done
+docker exec -e REDISCLI_AUTH=dispatch-admin-fixture-only "$valkey_cid" valkey-cli PING | grep -qx PONG
+docker exec -e REDISCLI_AUTH=dispatch-admin-fixture-only "$valkey_cid" valkey-cli ACL SETUSER \
+  rsuite_data_cache reset on '>dispatch-data-fixture-only' '~rsuite:data:v1:*' \
+  +ping +eval +exists +getrange +set +del '+client|setinfo' | grep -qx OK
+valkey_port="$(docker port "$valkey_cid" 6379/tcp | sed 's/.*://')"
+export R_SUITE_TEST_DATA_CACHE_URL="redis://rsuite_data_cache:dispatch-data-fixture-only@127.0.0.1:$valkey_port/0"
+export R_SUITE_TEST_DATA_ADMIN_URL="redis://:dispatch-admin-fixture-only@127.0.0.1:$valkey_port/0"
+cargo test --locked -p r-i-infrastructure --test cache_dispatch_contract dispatch_invalidates_exact_scope_and_recovers_after_failure -- --ignored --exact
