@@ -57,9 +57,10 @@ async fn cache_retention_is_bounded_and_preserves_pending() {
     .await
     .unwrap();
 
-    let lock_owner = OwnerCatalogPool::connect(&std::env::var("R_SUITE_TEST_MIGRATION_URL").unwrap())
-        .await
-        .unwrap();
+    let lock_owner =
+        OwnerCatalogPool::connect(&std::env::var("R_SUITE_TEST_MIGRATION_URL").unwrap())
+            .await
+            .unwrap();
     let mut locked = lock_owner.pool().begin().await.unwrap();
     let held: i64 = sqlx::query_scalar(
         "SELECT event_id FROM identity.cache_invalidation_outbox
@@ -70,14 +71,26 @@ async fn cache_retention_is_bounded_and_preserves_pending() {
     .fetch_one(&mut *locked)
     .await
     .unwrap();
-    let first: i64 = sqlx::query_scalar(PRUNE).fetch_one(owner.pool()).await.unwrap();
+    let first: i64 = sqlx::query_scalar(PRUNE)
+        .fetch_one(owner.pool())
+        .await
+        .unwrap();
     assert_eq!(first, 1000);
-    let second: i64 = sqlx::query_scalar(PRUNE).fetch_one(owner.pool()).await.unwrap();
+    let second: i64 = sqlx::query_scalar(PRUNE)
+        .fetch_one(owner.pool())
+        .await
+        .unwrap();
     assert_eq!(second, 1);
-    let third: i64 = sqlx::query_scalar(PRUNE).fetch_one(owner.pool()).await.unwrap();
+    let third: i64 = sqlx::query_scalar(PRUNE)
+        .fetch_one(owner.pool())
+        .await
+        .unwrap();
     assert_eq!(third, 0);
     locked.rollback().await.unwrap();
-    let fourth: i64 = sqlx::query_scalar(PRUNE).fetch_one(owner.pool()).await.unwrap();
+    let fourth: i64 = sqlx::query_scalar(PRUNE)
+        .fetch_one(owner.pool())
+        .await
+        .unwrap();
     assert_eq!(fourth, 1);
     let remaining: (i64, i64, i64) = sqlx::query_as(
         "SELECT count(*) FILTER (WHERE delivered_at IS NULL),
