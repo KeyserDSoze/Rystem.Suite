@@ -27,6 +27,7 @@ cleanup() {
   fi
   if [ -n "${secret_dir:-}" ]; then rm -rf "$secret_dir"; fi
   if [ -n "${tls_dir:-}" ]; then rm -rf "$tls_dir"; fi
+  if [ -n "${maintenance_dir:-}" ]; then rm -rf "$maintenance_dir"; fi
   return "$status"
 }
 trap cleanup EXIT
@@ -685,6 +686,41 @@ test "$(lifecycle_owner_sql "SELECT count(*) FROM $audit_table WHERE event_id=$r
 echo "Transactional cache remediation audit and retention independence verified."
 lifecycle_owner_sql "UPDATE identity.cache_invalidation_outbox SET delivered_at=clock_timestamp() WHERE event_id=$other_event"
 echo "Fenced targeted cache invalidation recovery verified."
+
+# Standalone offline maintenance command, never run in the API/worker.
+cargo build --locked -p r-suite-postgres --bin r-suite-cache-maintenance
+maintenance_bin=target/debug/r-suite-cache-maintenance
+maintenance_dir="$(mktemp -d)"
+chmod 700 "$maintenance_dir"
+owner_secret="$maintenance_dir/owner-url"
+runtime_secret="$maintenance_dir/runtime-url"
+worker_secret="$maintenance_dir/worker-url"
+(umask 077; printf '%s\n' "$R_SUITE_TEST_MIGRATION_URL" > "$owner_secret"; printf '%s\n' "$R_SUITE_TEST_CATALOG_URL" > "$runtime_secret"; printf '%s\n' "$R_SUITE_TEST_WORKER_CATALOG_URL" > "$worker_secret")
+reject_start env -u R_SUITE_CACHE_MAINTENANCE_OWNER_URL_FILE "$maintenance_bin"
+reject_start env R_SUITE_CACHE_MAINTENANCE_OWNER_URL_FILE="$maintenance_dir" "$maintenance_bin"
+reject_start env R_SUITE_CACHE_MAINTENANCE_OWNER_URL_FILE="$runtime_secret" "$maintenance_bin"
+reject_start env R_SUITE_CACHE_MAINTENANCE_OWNER_URL_FILE="$worker_secret" "$maintenance_bin"
+chmod 644 "$owner_secret"
+reject_start env R_SUITE_CACHE_MAINTENANCE_OWNER_URL_FILE="$owner_secret" "$maintenance_bin"
+chmod 600 "$owner_secret"
+reject_start env R_SUITE_CACHE_MAINTENANCE_OWNER_URL_FILE="$owner_secret" "$maintenance_bin" unexpected
+maintenance_org="$(lifecycle_owner_sql "SELECT gen_random_uuid()")"
+catalog_sql "INSERT INTO identity.organizations(id,slug,display_name) VALUES('$maintenance_org','cache-maintenance-fixture','Maintenance')"
+lifecycle_owner_sql "INSERT INTO identity.cache_invalidation_outbox(organization_id,application,namespace,resource_id,generation,delivered_at)
+SELECT '$maintenance_org','identity','organization-summary','$maintenance_org',1,clock_timestamp()-interval '8 days' FROM generate_series(1,1001)"
+lifecycle_owner_sql "INSERT INTO identity.cache_invalidation_outbox(organization_id,application,namespace,resource_id,generation,delivered_at)
+VALUES('$maintenance_org','identity','organization-summary','$maintenance_org',1,clock_timestamp())"
+maintenance_run() {
+  timeout 25 env R_SUITE_CACHE_MAINTENANCE_OWNER_URL_FILE="$owner_secret" "$maintenance_bin"
+}
+test "$(maintenance_run)" = 'cache invalidations pruned: 1000'
+test "$(worker_sql "SELECT count(*) FROM identity.cache_invalidation_outbox WHERE organization_id='$maintenance_org'")" = 3
+test "$(maintenance_run)" = 'cache invalidations pruned: 1'
+test "$(maintenance_run)" = 'cache invalidations pruned: 0'
+test "$(worker_sql "SELECT count(*) FILTER(WHERE delivered_at IS NULL),count(*) FILTER(WHERE delivered_at IS NOT NULL) FROM identity.cache_invalidation_outbox WHERE organization_id='$maintenance_org'")" = '1|1'
+test "$(lifecycle_owner_sql "SELECT count(*) FROM $audit_table WHERE event_id=$remedy_event")" = 1
+lifecycle_owner_sql "UPDATE identity.cache_invalidation_outbox SET delivered_at=clock_timestamp() WHERE organization_id='$maintenance_org' AND delivered_at IS NULL"
+echo "Bounded offline cache maintenance command verified."
 
 # Aggregate diagnostics are offline owner-only, never tenant-facing.
 # Earlier fixtures have completed all events; verify empty pending state first.
