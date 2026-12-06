@@ -323,3 +323,18 @@ Build `cargo build --locked -p r-suite-postgres --bin r-suite-cache-maintenance`
 The command validates the owner role via OwnerCatalogPool, runs exactly one retention batch in an explicit transaction with a five-second PostgreSQL statement timeout and a twenty-second asynchronous operation deadline, commits, then reports only the number pruned (0–1000). A failure emits generic text and nonzero exit; if a connection fails around commit, do not assume the transaction did not commit. Re-running is safe because eligibility is evaluated anew. Zero is not evidence that no locked eligible events remain. It does not prune pending or recent events, remediation audit, or tenant data.
 
 No API, invalidation worker or provisioning worker receives the owner credential. This is a one-shot command suitable for a separately supervised maintenance job, not a deployed scheduler or a recommendation to distribute the owner credential to ordinary services. Production scheduling, dedicated maintenance identity/secret custody and audit export policy remain separate security-reviewed work. Real integration tests reject missing/invalid configuration, insecure Unix file mode, ordinary catalog roles and unexpected arguments; verify exact batch limits, repeat runs, pending/recent preservation and audit independence.
+
+
+### Least-privilege retention capability (#173)
+
+Migration 0044 changes the existing fixed-bound, no-argument pruning function to SECURITY DEFINER with its existing fixed pg_catalog search path, fully qualified table and owner-restricted grants. It neither creates roles nor activates a maintenance login automatically, so upgrades of existing installations do not require a new cluster role at migration time.
+
+For a future isolated scheduler, the trusted cluster bootstrap may provision a fresh dedicated LOGIN role named `rsuite_catalog_maintenance` with independently managed high-entropy credentials, no memberships, no elevated role flags, no ownership, and no CREATE/TEMP or grant-option privileges. Explicitly grant only CONNECT on r_suite_shared and, as catalog owner after migration 0044:
+
+```sql
+GRANT USAGE ON SCHEMA identity TO rsuite_catalog_maintenance;
+GRANT EXECUTE ON FUNCTION identity.prune_delivered_cache_invalidations()
+    TO rsuite_catalog_maintenance;
+```
+
+No table, column, sequence or other identity routine privileges are necessary. Check effective privileges (including PUBLIC and role memberships), prohibit use by hosts or workers, and retain separate credentials. Revoke EXECUTE to disable the capability. Each call retains the existing seven-day/1000-row limit; repeated calls are possible, so enforce scheduling and deadlines externally. The dedicated login cannot expedite pending events or read the remediation audit. This does not yet change the owner-only command in #172: a checked maintenance pool and migration of that command to the dedicated credential are separate increments. No production role provisioning or deployment is performed. The integration fixture explicitly bootstraps the login, verifies denial before enrollment and successful bounded pruning after enrollment, checks effective table/column/sequence/routine privileges, and exercises denied direct operations.
