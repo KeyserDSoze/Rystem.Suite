@@ -328,9 +328,11 @@ impl PgOrganizationSummaryReader {
         principal: PrincipalId,
         org: OrganizationId,
     ) -> Result<Option<OrganizationSummary>, RepoError> {
-        self.get_with_lookup(SummarySubject::Principal(principal), org, |key| async move {
-            self.cache.get(&key).await.ok().flatten()
-        })
+        self.get_with_lookup(
+            SummarySubject::Principal(principal),
+            org,
+            |key| async move { self.cache.get(&key).await.ok().flatten() },
+        )
         .await
     }
 
@@ -347,9 +349,11 @@ impl PgOrganizationSummaryReader {
             Err(AuthError::InvalidSession) => return Ok(None),
             Err(_) => return Err(RepoError::Unavailable),
         };
-        self.get_with_lookup(SummarySubject::Session(digest, audience), org, |key| async move {
-            self.cache.get(&key).await.ok().flatten()
-        })
+        self.get_with_lookup(
+            SummarySubject::Session(digest, audience),
+            org,
+            |key| async move { self.cache.get(&key).await.ok().flatten() },
+        )
         .await
     }
 
@@ -552,18 +556,30 @@ mod summary_race_contract {
         );
         let password = "fixture-only-race-password";
         auth.set_password(member, password, member).await.unwrap();
-        let session = auth.login_for("summary-race-member", password, 600, SessionAudience::Native)
-            .await.unwrap();
+        let session = auth
+            .login_for(
+                "summary-race-member",
+                password,
+                600,
+                SessionAudience::Native,
+            )
+            .await
+            .unwrap();
         let token = session.token();
-        let subject = SummarySubject::Session(token_digest(token).unwrap(), SessionAudience::Native);
+        let subject =
+            SummarySubject::Session(token_digest(token).unwrap(), SessionAudience::Native);
         let auth = &auth;
         let result = reader
             .get_with_lookup(subject, org, |key| async move {
                 let payload = cache.get(&key).await.unwrap().unwrap();
-                assert!(auth.logout_for(token, SessionAudience::Native).await.unwrap());
+                assert!(auth
+                    .logout_for(token, SessionAudience::Native)
+                    .await
+                    .unwrap());
                 Some(payload)
             })
-            .await.unwrap();
+            .await
+            .unwrap();
         assert!(result.is_none());
 
         let result = reader
