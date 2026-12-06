@@ -652,3 +652,7 @@ done
 if worker_sql "$backlog_sql"; then exit 1; fi
 if catalog_sql "$backlog_sql"; then exit 1; fi
 echo "Aggregate cache backlog diagnostics and role isolation verified."
+
+# The read-through fixture stops the dedicated cache; keep it last.
+export R_SUITE_SUMMARY_TEST_ADMIN_URL="redis://:worker-cache-admin-fixture@127.0.0.1:$valkey_port/0"
+cargo test --locked -p r-i-infrastructure --test summary_cache_contract member_summary_reads_are_revision_scoped_and_fail_closed -- --ignored --exact
