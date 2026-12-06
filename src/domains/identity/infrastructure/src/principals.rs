@@ -302,6 +302,22 @@ impl PgOrganizationSummaryReader {
         principal: PrincipalId,
         org: OrganizationId,
     ) -> Result<Option<OrganizationSummary>, RepoError> {
+        self.get_with_lookup(principal, org, |key| async move {
+            self.cache.get(&key).await.ok().flatten()
+        })
+        .await
+    }
+
+    async fn get_with_lookup<F, Fut>(
+        &self,
+        principal: PrincipalId,
+        org: OrganizationId,
+        lookup: F,
+    ) -> Result<Option<OrganizationSummary>, RepoError>
+    where
+        F: FnOnce(CacheKey) -> Fut,
+        Fut: std::future::Future<Output = Option<CachePayload>>,
+    {
         let statement =
             format!("SELECT o.summary_revision {SELECTABLE} AND m.organization_id=$2::uuid");
         let revision: Option<i64> = sqlx::query_scalar(&statement)
@@ -315,7 +331,7 @@ impl PgOrganizationSummaryReader {
         };
         let revision = CacheRevision::new(revision).map_err(|_| RepoError::CorruptData)?;
         let key = summary_key(org, revision)?;
-        if let Ok(Some(payload)) = self.cache.get(&key).await {
+        if let Some(payload) = lookup(key).await {
             if let Some(summary) = OrganizationSummary::decode(&payload, org, revision) {
                 return Ok(Some(summary));
             }
@@ -350,4 +366,113 @@ fn summary_key(org: OrganizationId, revision: CacheRevision) -> Result<CacheKey,
         .map_err(|_| RepoError::CorruptData)?;
     CacheKey::for_revision(scope, "organization-summary", *org.as_bytes(), revision)
         .map_err(|_| RepoError::CorruptData)
+}
+
+
+#[cfg(test)]
+mod summary_race_contract {
+    use super::*;
+    use r_suite_postgres::{OwnerCatalogPool, PoolConfig};
+
+    #[tokio::test]
+    #[ignore = "requires isolated catalog and data Valkey"]
+    async fn cache_hit_rechecks_committed_changes() {
+        let owner = OwnerCatalogPool::connect(&std::env::var("R_SUITE_TEST_MIGRATION_URL").unwrap())
+            .await
+            .unwrap();
+        let runtime = CatalogPool::connect(
+            &std::env::var("R_SUITE_TEST_CATALOG_URL").unwrap(),
+            PoolConfig::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+        let cache = DataCache::connect(
+            &std::env::var("R_SUITE_CACHE_WORKER_VALKEY_URL").unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+        let org = OrganizationId::from_bytes([170; 16]).unwrap();
+        let member = PrincipalId::from_bytes([171; 16]).unwrap();
+        sqlx::query("INSERT INTO identity.organizations(id,slug,display_name) VALUES($1::uuid,'summary-race-fixture','Before')")
+            .bind(org.to_string()).execute(runtime.pool()).await.unwrap();
+        sqlx::query("UPDATE identity.organizations SET provisioning_state='ready',lifecycle_state='active' WHERE id=$1::uuid")
+            .bind(org.to_string()).execute(owner.pool()).await.unwrap();
+        sqlx::query("INSERT INTO identity.principals(id,login_handle,display_name) VALUES($1::uuid,'summary-race-member','Reader')")
+            .bind(member.to_string()).execute(runtime.pool()).await.unwrap();
+        sqlx::query("INSERT INTO identity.memberships(principal_id,organization_id) VALUES($1::uuid,$2::uuid)")
+            .bind(member.to_string()).bind(org.to_string()).execute(runtime.pool()).await.unwrap();
+        let reader = PgOrganizationSummaryReader::new(&runtime, cache.clone());
+        assert!(reader.get(member, org).await.unwrap().is_some());
+
+        let cache = &cache;
+        let owner = &owner;
+        let runtime = &runtime;
+        // The real cache hit has already occurred when the concurrent change commits.
+        let result = reader
+            .get_with_lookup(member, org, |key| async move {
+                let payload = cache.get(&key).await.unwrap().unwrap();
+                sqlx::query("UPDATE identity.organizations SET display_name='After' WHERE id=$1::uuid")
+                    .bind(org.to_string()).execute(owner.pool()).await.unwrap();
+                Some(payload)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.display_name(), "After");
+
+        let result = reader
+            .get_with_lookup(member, org, |key| async move {
+                let payload = cache.get(&key).await.unwrap().unwrap();
+                sqlx::query("UPDATE identity.memberships SET status='disabled' WHERE principal_id=$1::uuid AND organization_id=$2::uuid")
+                    .bind(member.to_string()).bind(org.to_string()).execute(owner.pool()).await.unwrap();
+                Some(payload)
+            })
+            .await
+            .unwrap();
+        assert!(result.is_none());
+        sqlx::query("UPDATE identity.memberships SET status='active' WHERE principal_id=$1::uuid AND organization_id=$2::uuid")
+            .bind(member.to_string()).bind(org.to_string()).execute(owner.pool()).await.unwrap();
+
+        let result = reader
+            .get_with_lookup(member, org, |key| async move {
+                let payload = cache.get(&key).await.unwrap().unwrap();
+                sqlx::query("UPDATE identity.principals SET status='disabled' WHERE id=$1::uuid")
+                    .bind(member.to_string()).execute(owner.pool()).await.unwrap();
+                Some(payload)
+            })
+            .await
+            .unwrap();
+        assert!(result.is_none());
+        sqlx::query("UPDATE identity.principals SET status='active' WHERE id=$1::uuid")
+            .bind(member.to_string())
+            .execute(owner.pool())
+            .await
+            .unwrap();
+
+        let result = reader
+            .get_with_lookup(member, org, |key| async move {
+                let payload = cache.get(&key).await.unwrap().unwrap();
+                sqlx::query("UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id=$1::uuid")
+                    .bind(org.to_string()).execute(owner.pool()).await.unwrap();
+                Some(payload)
+            })
+            .await
+            .unwrap();
+        assert!(result.is_none());
+        sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
+            .bind(org.to_string())
+            .execute(owner.pool())
+            .await
+            .unwrap();
+
+        let result = reader
+            .get_with_lookup(member, org, |key| async move {
+                let payload = cache.get(&key).await.unwrap().unwrap();
+                runtime.pool().close().await;
+                Some(payload)
+            })
+            .await;
+        assert_eq!(result, Err(RepoError::Unavailable));
+    }
 }
