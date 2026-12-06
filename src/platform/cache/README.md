@@ -23,3 +23,10 @@ Run `bash scripts/test_data_cache.sh` (CI data-cache job). The isolated fixture 
 ### Local deployment (#157)
 
 Docker Compose now defines a separate `valkey-data-cache` service on an internal network, with a named restricted user, disabled default account, 64 MiB allkeys-lru and no persistent data. It is not connected to the API yet; see `docker/README.md` for the local password format and remaining production TLS/ACL/service composition work. The original security Valkey remains unchanged.
+
+
+### Revision-qualified cache addresses (#166)
+
+`CacheRevision::new(i64)` accepts positive signed bigint revisions only, matching the authoritative PostgreSQL summary revision (#165). `CacheKey::for_revision(scope, namespace, resource, revision)` reuses the existing canonical address validation and appends `:rev:<decimal>`; it remains inside the dedicated v1 ACL prefix and cannot collide with an unversioned address. No new cache command, dependency or ACL permission is required. The revision is not a cache-generated counter or authorization credential: obtain it from the same authoritative committed snapshot as the payload, and establish authorization independently. A reader must not label a stale payload with a newly read revision.
+
+A late fill of revision N cannot overwrite revision N+1. Old revision keys expire according to their bounded TTL or eviction; the existing outbox dispatcher still deletes only the unversioned address, not every revision. Consumers must select the authoritative current revision on every read and never fall back to an older revision. The real dedicated Valkey contract uses independent clients to populate the current revision, then populate an older revision, delete the unversioned address, and verify isolation and old-key expiration. This is a key-level fence, not a fully wired read-through or linearizable response guarantee. Production read authorization, payload binding, fallback on cache failure, and database/Valkey race integration remain separate.
