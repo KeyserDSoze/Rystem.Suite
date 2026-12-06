@@ -280,3 +280,16 @@ Invoke only with the offline catalog owner, committing each batch separately. Ru
 Migration 0039 replaces only the body of the existing generation-fenced finish function, retaining its signature, owner, SECURITY DEFINER search path and restricted grants. An acknowledged failure releases its lease and schedules the next attempt from the database clock with delay min(300 seconds, 5 seconds * 2^(generation-1)). The exponent is clamped before shifting, including for very large bigint generations. The first six delays are 5, 10, 20, 40, 80 and 160 seconds; from generation seven onward the delay is five minutes. Generation counts claims, not exclusively failures, so recovery after a crash can also increase subsequent delay. An expired lease remains immediately reclaimable; an obsolete or duplicate finish cannot reschedule a newer claim. Successful delivery and retention semantics are unchanged.
 
 Retries are deliberately not terminal: no pending invalidation is discarded or falsely marked delivered after repeated failure. The worker's separate connection retry delay remains five seconds. This change limits per-event explicit failure pressure, not overall queue size or all crash-driven retries. No automatic poison quarantine, jitter, backlog admission policy or production monitoring is implied. The real catalog smoke checks first and second delays, saturation, bigint maximum, pending state and generation fencing with owner-only fixture setup; no production generation reset is provided.
+
+
+### Aggregate cache invalidation backlog diagnostics (#164)
+
+Migration 0040 introduces the offline catalog-owner function `identity.cache_invalidation_backlog()`. It returns one row of exact aggregate counts: pending (not delivered), ready (eligible for claim), delayed (not actively leased and not yet available), active leases, expired leases, and pending events with generation >=7. Ready, delayed and active lease counts partition pending; expired lease and high generation counts are overlapping diagnostic subsets, not additional queue entries. Generation counts claims, including crash recovery, not just failures. The result also includes the oldest pending age in whole seconds (clamped to zero for future timestamps, NULL when empty) and maximum pending generation (zero when empty). Delivered rows are excluded even if their generation was high.
+
+The SQL STABLE SECURITY INVOKER function uses a single statement snapshot and statement_timestamp, fixed pg_catalog search_path and no caller arguments. No event IDs, organization IDs, cache keys, payload or state mutations are exposed. EXECUTE is revoked from PUBLIC and all non-owner catalog roles. The real catalog smoke checks empty and mixed-state snapshots, age, retained pending rows and denied roles. Example for trusted offline owner maintenance only:
+
+```sql
+SELECT * FROM identity.cache_invalidation_backlog();
+```
+
+This is exact diagnostic aggregation and may scan all pending records: run with an operator-configured statement timeout and an appropriate cadence, not on the API path or every worker tick. No automatic alert, terminal poison classification, hard backlog cap or production monitoring is implied. High generation is an investigation signal, never permission to discard an undelivered event.
