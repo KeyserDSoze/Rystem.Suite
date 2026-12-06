@@ -570,3 +570,25 @@ wait_cache_delivery 2
 test "$(cache_cli EXISTS "$cache_key")" = 0
 stop_worker
 echo "Standalone cache worker configuration, outage recovery and graceful SIGTERM verified."
+
+
+# Retry policy uses claim generation, including recovered expired leases.
+# Owner-only fixture time travel avoids waiting minutes for capped retries.
+retry_org="c1c1c1c1-c1c1-c1c1-c1c1-c1c1c1c1c1c1"
+catalog_sql "INSERT INTO identity.organizations(id,slug,display_name) VALUES('$retry_org','cache-retry-policy-fixture','Retry')"
+retry_event="$(worker_sql "SELECT event_id FROM identity.cache_invalidation_outbox WHERE organization_id='$retry_org'")"
+for pair in 1:5 2:10 3:20 6:160 7:300 9223372036854775807:300; do
+  generation="${pair%:*}"
+  seconds="${pair#*:}"
+  lifecycle_owner_sql "UPDATE identity.cache_invalidation_outbox SET generation=$generation,available_at=clock_timestamp(),lease_until=clock_timestamp()+interval '30 seconds' WHERE event_id=$retry_event"
+  test "$(worker_sql "SELECT identity.finish_cache_invalidation($retry_event,$generation,false)")" = t
+  # Database clock only; allow small elapsed command overhead.
+  test "$(worker_sql "SELECT delivered_at IS NULL AND lease_until IS NULL AND available_at BETWEEN clock_timestamp()+make_interval(secs=>$seconds-2) AND clock_timestamp()+make_interval(secs=>$seconds) FROM identity.cache_invalidation_outbox WHERE event_id=$retry_event")" = t
+  test "$(worker_sql "SELECT identity.finish_cache_invalidation($retry_event,$generation,true)")" = f
+done
+# Restore a normal generation for fixture completion; no production reset.
+lifecycle_owner_sql "UPDATE identity.cache_invalidation_outbox SET generation=10,available_at=clock_timestamp(),lease_until=clock_timestamp()+interval '30 seconds' WHERE event_id=$retry_event"
+test "$(worker_sql "SELECT identity.finish_cache_invalidation($retry_event,9,true)")" = f
+test "$(worker_sql "SELECT identity.finish_cache_invalidation($retry_event,10,true)")" = t
+test "$(worker_sql "SELECT delivered_at IS NOT NULL AND lease_until IS NULL FROM identity.cache_invalidation_outbox WHERE event_id=$retry_event")" = t
+echo "Bounded exponential cache invalidation retry policy verified."
