@@ -145,7 +145,7 @@ pub enum SessionAudience {
 }
 
 impl SessionAudience {
-    fn code(self) -> &'static str {
+    pub(crate) fn code(self) -> &'static str {
         match self {
             Self::Internal => "internal",
             Self::Native => "native",
@@ -153,6 +153,14 @@ impl SessionAudience {
         }
     }
 }
+
+// Shared authoritative session predicate; binds digest and server-selected audience.
+pub(crate) const CURRENT_SESSION: &str = "FROM identity.sessions s
+             JOIN identity.principals p ON p.id=s.principal_id
+             JOIN identity.password_credentials c ON c.principal_id=p.id
+             WHERE s.token_digest=$1 AND s.revoked_at IS NULL AND s.expires_at>clock_timestamp()
+             AND s.credential_version=c.credential_version AND p.status='active'
+             AND s.audience=$2";
 
 /// A bearer token returned only to the trusted caller; not Debug/Display.
 pub struct IssuedSession {
@@ -295,14 +303,8 @@ impl AuthService {
         audience: SessionAudience,
     ) -> Result<PrincipalId, AuthError> {
         let hash = token_digest(token)?;
-        let principal: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT uuid_send(p.id) FROM identity.sessions s
-             JOIN identity.principals p ON p.id=s.principal_id
-             JOIN identity.password_credentials c ON c.principal_id=p.id
-             WHERE s.token_digest=$1 AND s.revoked_at IS NULL AND s.expires_at>clock_timestamp()
-             AND s.credential_version=c.credential_version AND p.status='active'
-             AND s.audience=$2",
-        )
+        let statement = format!("SELECT uuid_send(p.id) {CURRENT_SESSION}");
+        let principal: Option<Vec<u8>> = sqlx::query_scalar(&statement)
         .bind(hash.as_ref())
         .bind(audience.code())
         .fetch_optional(&self.pool)
