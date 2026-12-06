@@ -485,6 +485,8 @@ cargo test --locked -p r-suite-postgres --test cache_outbox_contract organizatio
 
 cargo test --locked -p r-suite-postgres --test cache_delivery_contract cache_delivery_leases_are_fenced_and_recoverable -- --ignored --exact
 
+cargo test --locked -p r-suite-postgres --test cache_retention_contract cache_retention_is_bounded_and_preserves_pending -- --ignored --exact
+
 # Dedicated disposable data cache, never reuse the security limiter fixture.
 docker rm -f "$valkey_cid" >/dev/null 2>&1 || true
 valkey_cid="$(docker run -d -p 127.0.0.1::6379 valkey/valkey:8.1.12-alpine valkey-server --requirepass dispatch-admin-fixture-only --maxmemory 64mb --maxmemory-policy allkeys-lru --save "" --appendonly no)"
