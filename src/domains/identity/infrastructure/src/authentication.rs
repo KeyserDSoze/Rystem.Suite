@@ -305,11 +305,11 @@ impl AuthService {
         let hash = token_digest(token)?;
         let statement = format!("SELECT uuid_send(p.id) {CURRENT_SESSION}");
         let principal: Option<Vec<u8>> = sqlx::query_scalar(&statement)
-        .bind(hash.as_ref())
-        .bind(audience.code())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(unavailable)?;
+            .bind(hash.as_ref())
+            .bind(audience.code())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(unavailable)?;
         let bytes = principal.ok_or(AuthError::InvalidSession)?;
         PrincipalId::from_bytes(bytes.try_into().map_err(|_| AuthError::Unavailable)?)
             .map_err(|_| AuthError::Unavailable)
