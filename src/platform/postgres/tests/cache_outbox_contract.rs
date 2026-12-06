@@ -95,8 +95,10 @@ async fn organization_summary_changes_enqueue_transactionally() {
         assert!(sqlx::query(query).execute(worker.pool()).await.is_err());
     }
     assert!(count(a).await.is_ok());
-    assert!(sqlx::query("SELECT * FROM identity.cache_invalidation_outbox")
-        .execute(runtime.pool())
-        .await
-        .is_err());
+    assert!(
+        sqlx::query("SELECT * FROM identity.cache_invalidation_outbox")
+            .execute(runtime.pool())
+            .await
+            .is_err()
+    );
 }
