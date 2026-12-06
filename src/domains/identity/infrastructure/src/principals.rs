@@ -23,7 +23,7 @@ impl PgIdentityRepository {
 const SELECTABLE: &str = "FROM identity.memberships m
     JOIN identity.principals p ON p.id=m.principal_id
     JOIN identity.organizations o ON o.id=m.organization_id
-    WHERE m.principal_id=$1::uuid AND m.status='active' AND p.status='active'
+    WHERE m.status='active' AND p.status='active'
     AND o.lifecycle_state='active' AND o.provisioning_state='ready'";
 
 impl IdentityRepository for PgIdentityRepository {
@@ -164,7 +164,7 @@ impl IdentityRepository for PgIdentityRepository {
 
     async fn can_select(&self, id: PrincipalId, org: OrganizationId) -> Result<bool, RepoError> {
         let statement =
-            format!("SELECT EXISTS(SELECT 1 {SELECTABLE} AND m.organization_id=$2::uuid)");
+            format!("SELECT EXISTS(SELECT 1 {SELECTABLE} AND m.principal_id=$1::uuid AND m.organization_id=$2::uuid)");
         sqlx::query_scalar(&statement)
             .bind(id.to_string())
             .bind(org.to_string())
@@ -175,7 +175,7 @@ impl IdentityRepository for PgIdentityRepository {
 
     async fn organizations(&self, id: PrincipalId) -> Result<Vec<OrganizationId>, RepoError> {
         let statement =
-            format!("SELECT uuid_send(m.organization_id) {SELECTABLE} ORDER BY m.organization_id");
+            format!("SELECT uuid_send(m.organization_id) {SELECTABLE} AND m.principal_id=$1::uuid ORDER BY m.organization_id");
         let ids: Vec<Vec<u8>> = sqlx::query_scalar(&statement)
             .bind(id.to_string())
             .fetch_all(&self.pool)
@@ -282,6 +282,32 @@ use r_suite_cache::data::{
     CacheApplication, CacheKey, CachePayload, CacheRevision, CacheScope, CacheTtl, DataCache,
 };
 
+use crate::authentication::{token_digest, AuthError, SessionAudience, CURRENT_SESSION};
+
+enum SummarySubject {
+    Principal(PrincipalId),
+    Session(ring::digest::Digest, SessionAudience),
+}
+
+impl SummarySubject {
+    fn bindings(&self) -> (Option<&[u8]>, Option<&'static str>, Option<String>) {
+        match self {
+            Self::Principal(id) => (None, None, Some(id.to_string())),
+            Self::Session(digest, audience) => (Some(digest.as_ref()), Some(audience.code()), None),
+        }
+    }
+}
+
+// Both the session and membership predicates are evaluated by one DB statement.
+// The session path never accepts a caller-supplied principal ID.
+fn summary_statement(columns: &str) -> String {
+    format!(
+        "SELECT {columns} {SELECTABLE}
+         AND m.principal_id=COALESCE($3::uuid,(SELECT p.id {CURRENT_SESSION}))
+         AND m.organization_id=$4::uuid"
+    )
+}
+
 /// Internal display-only reader. Caller MUST authenticate the principal first.
 /// This establishes membership selection, not application/license authorization.
 pub struct PgOrganizationSummaryReader {
@@ -302,7 +328,26 @@ impl PgOrganizationSummaryReader {
         principal: PrincipalId,
         org: OrganizationId,
     ) -> Result<Option<OrganizationSummary>, RepoError> {
-        self.get_with_lookup(principal, org, |key| async move {
+        self.get_with_lookup(SummarySubject::Principal(principal), org, |key| async move {
+            self.cache.get(&key).await.ok().flatten()
+        })
+        .await
+    }
+
+    /// The caller selects the audience from trusted transport configuration,
+    /// never from request data. Denial includes invalid/expired sessions.
+    pub async fn get_for_session(
+        &self,
+        token: &str,
+        audience: SessionAudience,
+        org: OrganizationId,
+    ) -> Result<Option<OrganizationSummary>, RepoError> {
+        let digest = match token_digest(token) {
+            Ok(digest) => digest,
+            Err(AuthError::InvalidSession) => return Ok(None),
+            Err(_) => return Err(RepoError::Unavailable),
+        };
+        self.get_with_lookup(SummarySubject::Session(digest, audience), org, |key| async move {
             self.cache.get(&key).await.ok().flatten()
         })
         .await
@@ -310,7 +355,7 @@ impl PgOrganizationSummaryReader {
 
     async fn get_with_lookup<F, Fut>(
         &self,
-        principal: PrincipalId,
+        subject: SummarySubject,
         org: OrganizationId,
         lookup: F,
     ) -> Result<Option<OrganizationSummary>, RepoError>
@@ -318,7 +363,7 @@ impl PgOrganizationSummaryReader {
         F: FnOnce(CacheKey) -> Fut,
         Fut: std::future::Future<Output = Option<CachePayload>>,
     {
-        let Some(revision) = self.authorized_revision(principal, org).await? else {
+        let Some(revision) = self.authorized_revision(&subject, org).await? else {
             return Ok(None);
         };
         let key = summary_key(org, revision)?;
@@ -326,7 +371,7 @@ impl PgOrganizationSummaryReader {
             if let Some(summary) = OrganizationSummary::decode(&payload, org, revision) {
                 // The authorization/revision snapshot may have changed during
                 // cache I/O. Never serve a hit after observed denial or DB error.
-                match self.authorized_revision(principal, org).await? {
+                match self.authorized_revision(&subject, org).await? {
                     None => return Ok(None),
                     Some(current) if current == revision => return Ok(Some(summary)),
                     Some(_) => {}
@@ -336,9 +381,12 @@ impl PgOrganizationSummaryReader {
 
         // Reauthorize and read payload and revision in ONE authoritative snapshot.
         // Never label metadata obtained later with the revision from the first query.
-        let statement = format!("SELECT o.summary_revision,o.slug,o.display_name {SELECTABLE} AND m.organization_id=$2::uuid");
+        let statement = summary_statement("o.summary_revision,o.slug,o.display_name");
+        let (digest, audience, principal) = subject.bindings();
         let row: Option<(i64, String, String)> = sqlx::query_as(&statement)
-            .bind(principal.to_string())
+            .bind(digest)
+            .bind(audience)
+            .bind(principal)
             .bind(org.to_string())
             .fetch_optional(&self.pool)
             .await
@@ -359,13 +407,15 @@ impl PgOrganizationSummaryReader {
 
     async fn authorized_revision(
         &self,
-        principal: PrincipalId,
+        subject: &SummarySubject,
         org: OrganizationId,
     ) -> Result<Option<CacheRevision>, RepoError> {
-        let statement =
-            format!("SELECT o.summary_revision {SELECTABLE} AND m.organization_id=$2::uuid");
+        let statement = summary_statement("o.summary_revision");
+        let (digest, audience, principal) = subject.bindings();
         let revision: Option<i64> = sqlx::query_scalar(&statement)
-            .bind(principal.to_string())
+            .bind(digest)
+            .bind(audience)
+            .bind(principal)
             .bind(org.to_string())
             .fetch_optional(&self.pool)
             .await
@@ -431,7 +481,7 @@ mod summary_race_contract {
         let runtime = &runtime;
         // The real cache hit has already occurred when the concurrent change commits.
         let result = reader
-            .get_with_lookup(member, org, |key| async move {
+            .get_with_lookup(SummarySubject::Principal(member), org, |key| async move {
                 let payload = cache.get(&key).await.unwrap().unwrap();
                 sqlx::query(
                     "UPDATE identity.organizations SET display_name='After' WHERE id=$1::uuid",
@@ -448,7 +498,7 @@ mod summary_race_contract {
         assert_eq!(result.display_name(), "After");
 
         let result = reader
-            .get_with_lookup(member, org, |key| async move {
+            .get_with_lookup(SummarySubject::Principal(member), org, |key| async move {
                 let payload = cache.get(&key).await.unwrap().unwrap();
                 sqlx::query("UPDATE identity.memberships SET status='disabled' WHERE principal_id=$1::uuid AND organization_id=$2::uuid")
                     .bind(member.to_string()).bind(org.to_string()).execute(owner.pool()).await.unwrap();
@@ -461,7 +511,7 @@ mod summary_race_contract {
             .bind(member.to_string()).bind(org.to_string()).execute(owner.pool()).await.unwrap();
 
         let result = reader
-            .get_with_lookup(member, org, |key| async move {
+            .get_with_lookup(SummarySubject::Principal(member), org, |key| async move {
                 let payload = cache.get(&key).await.unwrap().unwrap();
                 sqlx::query("UPDATE identity.principals SET status='disabled' WHERE id=$1::uuid")
                     .bind(member.to_string())
@@ -480,7 +530,7 @@ mod summary_race_contract {
             .unwrap();
 
         let result = reader
-            .get_with_lookup(member, org, |key| async move {
+            .get_with_lookup(SummarySubject::Principal(member), org, |key| async move {
                 let payload = cache.get(&key).await.unwrap().unwrap();
                 sqlx::query("UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id=$1::uuid")
                     .bind(org.to_string()).execute(owner.pool()).await.unwrap();
@@ -496,7 +546,7 @@ mod summary_race_contract {
             .unwrap();
 
         let result = reader
-            .get_with_lookup(member, org, |key| async move {
+            .get_with_lookup(SummarySubject::Principal(member), org, |key| async move {
                 let payload = cache.get(&key).await.unwrap().unwrap();
                 runtime.pool().close().await;
                 Some(payload)
