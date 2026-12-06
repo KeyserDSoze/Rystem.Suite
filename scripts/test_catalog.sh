@@ -572,6 +572,37 @@ stop_worker
 echo "Standalone cache worker configuration, outage recovery and graceful SIGTERM verified."
 
 
+# Authoritative revision changes with display metadata, not with cache delivery.
+revision_org="00000000-0000-4000-8000-00000000f165"
+revision_other="00000000-0000-4000-8000-00000000f166"
+test "$(catalog_sql "SELECT count(*) FROM identity.organizations WHERE summary_revision<=0 OR summary_revision IS NULL")" = 0
+catalog_sql "INSERT INTO identity.organizations(id,slug,display_name) VALUES('$revision_org','cache-revision-fixture','Before'),('$revision_other','cache-revision-other','Other')"
+revision() {
+  catalog_sql "SELECT summary_revision FROM identity.organizations WHERE id='$1'"
+}
+original="$(revision "$revision_org")"
+other="$(revision "$revision_other")"
+test "$original" -gt 1
+test "$other" -gt 1
+test "$original" != "$other"
+catalog_sql "UPDATE identity.organizations SET display_name=display_name,updated_at=clock_timestamp() WHERE id='$revision_org'"
+test "$(revision "$revision_org")" = "$original"
+catalog_sql "BEGIN; UPDATE identity.organizations SET display_name='Rollback' WHERE id='$revision_org'; ROLLBACK"
+test "$(revision "$revision_org")" = "$original"
+catalog_sql "UPDATE identity.organizations SET display_name='Changed' WHERE id='$revision_org'"
+changed="$(revision "$revision_org")"
+test "$changed" -gt "$original"
+catalog_sql "UPDATE identity.organizations SET slug='cache-revision-renamed' WHERE id='$revision_org'"
+renamed="$(revision "$revision_org")"
+test "$renamed" -gt "$changed"
+test "$(revision "$revision_other")" = "$other"
+if catalog_sql "UPDATE identity.organizations SET summary_revision=1 WHERE id='$revision_org'"; then exit 1; fi
+if catalog_sql "SELECT nextval('identity.organization_summary_revision_seq')"; then exit 1; fi
+test "$(revision "$revision_org")" = "$renamed"
+# The fixture has no cache reader; complete only its own events before backlog tests.
+lifecycle_owner_sql "UPDATE identity.cache_invalidation_outbox SET delivered_at=clock_timestamp(),lease_until=NULL WHERE organization_id IN ('$revision_org','$revision_other')"
+echo "Authoritative organization summary revision fence verified."
+
 # Retry policy uses claim generation, including recovered expired leases.
 # Owner-only fixture time travel avoids waiting minutes for capped retries.
 retry_org="00000000-0000-4000-8000-00000000f163"
