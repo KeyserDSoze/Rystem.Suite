@@ -151,6 +151,9 @@ async fn member_summary_reads_are_revision_scoped_and_fail_closed() {
         .await
         .unwrap();
     let token = session.token();
+    auth.set_password(stranger, password, stranger).await.unwrap();
+    let stranger_session = auth.login_for("summary-reader-stranger", password, 600, SessionAudience::Native).await.unwrap();
+    assert!(reader.get_for_session(stranger_session.token(), SessionAudience::Native, org).await.unwrap().is_none());
     assert!(reader.get_for_session(token, SessionAudience::Native, org).await.unwrap().is_some());
     assert!(reader.get_for_session(token, SessionAudience::Web, org).await.unwrap().is_none());
     assert!(reader.get_for_session("invalid", SessionAudience::Native, org).await.unwrap().is_none());
