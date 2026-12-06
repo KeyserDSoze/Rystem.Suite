@@ -383,7 +383,6 @@ fn summary_key(org: OrganizationId, revision: CacheRevision) -> Result<CacheKey,
         .map_err(|_| RepoError::CorruptData)
 }
 
-
 #[cfg(test)]
 mod summary_race_contract {
     use super::*;
@@ -392,9 +391,10 @@ mod summary_race_contract {
     #[tokio::test]
     #[ignore = "requires isolated catalog and data Valkey"]
     async fn cache_hit_rechecks_committed_changes() {
-        let owner = OwnerCatalogPool::connect(&std::env::var("R_SUITE_TEST_MIGRATION_URL").unwrap())
-            .await
-            .unwrap();
+        let owner =
+            OwnerCatalogPool::connect(&std::env::var("R_SUITE_TEST_MIGRATION_URL").unwrap())
+                .await
+                .unwrap();
         let runtime = CatalogPool::connect(
             &std::env::var("R_SUITE_TEST_CATALOG_URL").unwrap(),
             PoolConfig::new(1).unwrap(),
@@ -427,8 +427,13 @@ mod summary_race_contract {
         let result = reader
             .get_with_lookup(member, org, |key| async move {
                 let payload = cache.get(&key).await.unwrap().unwrap();
-                sqlx::query("UPDATE identity.organizations SET display_name='After' WHERE id=$1::uuid")
-                    .bind(org.to_string()).execute(owner.pool()).await.unwrap();
+                sqlx::query(
+                    "UPDATE identity.organizations SET display_name='After' WHERE id=$1::uuid",
+                )
+                .bind(org.to_string())
+                .execute(owner.pool())
+                .await
+                .unwrap();
                 Some(payload)
             })
             .await
@@ -453,7 +458,10 @@ mod summary_race_contract {
             .get_with_lookup(member, org, |key| async move {
                 let payload = cache.get(&key).await.unwrap().unwrap();
                 sqlx::query("UPDATE identity.principals SET status='disabled' WHERE id=$1::uuid")
-                    .bind(member.to_string()).execute(owner.pool()).await.unwrap();
+                    .bind(member.to_string())
+                    .execute(owner.pool())
+                    .await
+                    .unwrap();
                 Some(payload)
             })
             .await
