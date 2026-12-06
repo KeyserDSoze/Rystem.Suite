@@ -662,6 +662,25 @@ test "$(worker_sql "SELECT event_id,generation FROM identity.claim_cache_invalid
 test "$(worker_sql "SELECT identity.finish_cache_invalidation($remedy_event,7,true)")" = f
 test "$(worker_sql "SELECT identity.finish_cache_invalidation($remedy_event,8,true)")" = t
 test "$(retry_now "$remedy_event" 8)" = f
+# Successful acceleration is recorded transactionally, including the observed fence.
+audit_table=identity.cache_invalidation_remediation_audit
+test "$(lifecycle_owner_sql "SELECT count(*) FROM $audit_table WHERE event_id=$remedy_event AND generation=7 AND previous_available_at>expedited_at AND actor_role=session_user")" = 1
+test "$(lifecycle_owner_sql "SELECT count(*) FROM $audit_table")" = 1
+other_before="$(lifecycle_owner_sql "SELECT available_at FROM identity.cache_invalidation_outbox WHERE event_id=$other_event")"
+lifecycle_owner_sql "BEGIN; SELECT identity.expedite_cache_invalidation($other_event,7); ROLLBACK"
+test "$(lifecycle_owner_sql "SELECT available_at FROM identity.cache_invalidation_outbox WHERE event_id=$other_event")" = "$other_before"
+test "$(lifecycle_owner_sql "SELECT count(*) FROM $audit_table")" = 1
+for role in rsuite_catalog_runtime rsuite_catalog_worker rsuite_catalog_admin rsuite_catalog_issuer rsuite_catalog_grantor; do
+  test "$(lifecycle_owner_sql "SELECT has_table_privilege('$role','$audit_table','SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') OR has_sequence_privilege('$role','identity.cache_invalidation_remediation_audit_audit_id_seq','USAGE,SELECT,UPDATE')")" = f
+done
+if worker_sql "SELECT count(*) FROM $audit_table"; then exit 1; fi
+if catalog_sql "SELECT count(*) FROM $audit_table"; then exit 1; fi
+# Age the already delivered fixture, then prove retention leaves its audit intact.
+lifecycle_owner_sql "UPDATE identity.cache_invalidation_outbox SET delivered_at=clock_timestamp()-interval '8 days' WHERE event_id=$remedy_event"
+test "$(lifecycle_owner_sql "SELECT identity.prune_delivered_cache_invalidations()")" -ge 1
+test "$(worker_sql "SELECT count(*) FROM identity.cache_invalidation_outbox WHERE event_id=$remedy_event")" = 0
+test "$(lifecycle_owner_sql "SELECT count(*) FROM $audit_table WHERE event_id=$remedy_event")" = 1
+echo "Transactional cache remediation audit and retention independence verified."
 lifecycle_owner_sql "UPDATE identity.cache_invalidation_outbox SET delivered_at=clock_timestamp() WHERE event_id=$other_event"
 echo "Fenced targeted cache invalidation recovery verified."
 
