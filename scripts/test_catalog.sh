@@ -574,7 +574,7 @@ echo "Standalone cache worker configuration, outage recovery and graceful SIGTER
 
 # Retry policy uses claim generation, including recovered expired leases.
 # Owner-only fixture time travel avoids waiting minutes for capped retries.
-retry_org="c1c1c1c1-c1c1-c1c1-c1c1-c1c1c1c1c1c1"
+retry_org="00000000-0000-4000-8000-00000000f163"
 catalog_sql "INSERT INTO identity.organizations(id,slug,display_name) VALUES('$retry_org','cache-retry-policy-fixture','Retry')"
 retry_event="$(worker_sql "SELECT event_id FROM identity.cache_invalidation_outbox WHERE organization_id='$retry_org'")"
 for pair in 1:5 2:10 3:20 6:160 7:300 9223372036854775807:300; do
@@ -583,7 +583,10 @@ for pair in 1:5 2:10 3:20 6:160 7:300 9223372036854775807:300; do
   lifecycle_owner_sql "UPDATE identity.cache_invalidation_outbox SET generation=$generation,available_at=clock_timestamp(),lease_until=clock_timestamp()+interval '30 seconds' WHERE event_id=$retry_event"
   test "$(worker_sql "SELECT identity.finish_cache_invalidation($retry_event,$generation,false)")" = t
   # Database clock only; allow small elapsed command overhead.
-  test "$(worker_sql "SELECT delivered_at IS NULL AND lease_until IS NULL AND available_at BETWEEN clock_timestamp()+make_interval(secs=>$seconds-2) AND clock_timestamp()+make_interval(secs=>$seconds) FROM identity.cache_invalidation_outbox WHERE event_id=$retry_event")" = t
+  if [ "$(worker_sql "SELECT delivered_at IS NULL AND lease_until IS NULL AND available_at BETWEEN clock_timestamp()+make_interval(secs=>$seconds-2) AND clock_timestamp()+make_interval(secs=>$seconds) FROM identity.cache_invalidation_outbox WHERE event_id=$retry_event")" != t ]; then
+    echo "Unexpected retry schedule for generation $generation (expected $seconds seconds)" >&2
+    exit 1
+  fi
   test "$(worker_sql "SELECT identity.finish_cache_invalidation($retry_event,$generation,true)")" = f
 done
 # Restore a normal generation for fixture completion; no production reset.
@@ -598,13 +601,17 @@ echo "Bounded exponential cache invalidation retry policy verified."
 # Earlier fixtures have completed all events; verify empty pending state first.
 backlog_sql="SELECT pending_count,ready_count,delayed_count,active_lease_count,expired_lease_count,high_generation_count,oldest_pending_age_seconds IS NULL,max_generation FROM identity.cache_invalidation_backlog()"
 test "$(lifecycle_owner_sql "$backlog_sql")" = '0|0|0|0|0|0|t|0'
-backlog_org="d1d1d1d1-d1d1-d1d1-d1d1-d1d1d1d1d1d1"
+backlog_org="00000000-0000-4000-8000-00000000f164"
 catalog_sql "INSERT INTO identity.organizations(id,slug,display_name) VALUES('$backlog_org','cache-backlog-fixture','Backlog')"
 lifecycle_owner_sql "UPDATE identity.cache_invalidation_outbox SET occurred_at=clock_timestamp()-interval '10 minutes' WHERE organization_id='$backlog_org'"
 lifecycle_owner_sql "INSERT INTO identity.cache_invalidation_outbox(organization_id,application,namespace,resource_id,generation,available_at,lease_until,delivered_at)
 SELECT '$backlog_org','identity','organization-summary','$backlog_org',v.generation,clock_timestamp()+v.delay,CASE WHEN v.lease IS NOT NULL THEN clock_timestamp()+v.lease END,CASE WHEN v.done THEN clock_timestamp() END
 FROM (VALUES (7,interval '5 minutes',NULL::interval,false),(2,interval '0',interval '5 minutes',false),(8,interval '0',interval '-1 minute',false),(99,interval '0',NULL::interval,true)) v(generation,delay,lease,done)"
-test "$(lifecycle_owner_sql "$backlog_sql")" = '4|2|1|1|1|2|f|8'
+backlog_snapshot="$(lifecycle_owner_sql "$backlog_sql")"
+if [ "$backlog_snapshot" != '4|2|1|1|1|2|f|8' ]; then
+  echo "Unexpected aggregate backlog snapshot: $backlog_snapshot" >&2
+  exit 1
+fi
 test "$(lifecycle_owner_sql "SELECT oldest_pending_age_seconds BETWEEN 599 AND 610 FROM identity.cache_invalidation_backlog()")" = t
 # Snapshot must be read-only and role-restricted.
 test "$(lifecycle_owner_sql "SELECT count(*) FROM identity.cache_invalidation_outbox WHERE organization_id='$backlog_org' AND delivered_at IS NULL")" = 4
