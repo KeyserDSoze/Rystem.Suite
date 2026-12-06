@@ -48,10 +48,12 @@ CREATE ROLE rsuite_catalog_worker LOGIN PASSWORD 'fixture-worker-only' NOSUPERUS
 CREATE ROLE rsuite_catalog_admin LOGIN PASSWORD 'fixture-admin-only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT;
 CREATE ROLE rsuite_catalog_issuer LOGIN PASSWORD 'fixture-issuer-only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT;
 CREATE ROLE rsuite_catalog_grantor LOGIN PASSWORD 'fixture-grantor-only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT;
+CREATE ROLE rsuite_catalog_maintenance LOGIN PASSWORD 'fixture-maintenance-only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT;
 CREATE ROLE rsuite_provisioner LOGIN PASSWORD 'fixture-provisioner-only' NOSUPERUSER CREATEDB CREATEROLE NOREPLICATION NOBYPASSRLS;
 CREATE DATABASE r_suite_shared OWNER rsuite_catalog_owner;
 REVOKE ALL ON DATABASE r_suite_shared FROM PUBLIC;
 GRANT CONNECT ON DATABASE r_suite_shared TO rsuite_catalog_runtime, rsuite_catalog_worker, rsuite_catalog_admin, rsuite_catalog_issuer, rsuite_catalog_grantor;
+GRANT CONNECT ON DATABASE r_suite_shared TO rsuite_catalog_maintenance;
 REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;
 GRANT CONNECT ON DATABASE postgres TO rsuite_provisioner;
 REVOKE CONNECT ON DATABASE template1 FROM PUBLIC;
@@ -686,6 +688,34 @@ test "$(lifecycle_owner_sql "SELECT count(*) FROM $audit_table WHERE event_id=$r
 echo "Transactional cache remediation audit and retention independence verified."
 lifecycle_owner_sql "UPDATE identity.cache_invalidation_outbox SET delivered_at=clock_timestamp() WHERE event_id=$other_event"
 echo "Fenced targeted cache invalidation recovery verified."
+
+# Isolated optional maintenance identity, provisioned only by the fixture bootstrap.
+# No role creation occurs in owner migrations.
+maintenance_sql() {
+  docker exec -e PGPASSWORD=fixture-maintenance-only "$cid" psql -h 127.0.0.1 \
+    -U rsuite_catalog_maintenance -d r_suite_shared -v ON_ERROR_STOP=1 -Atqc "$1"
+}
+lifecycle_owner_sql "GRANT USAGE ON SCHEMA identity TO rsuite_catalog_maintenance; GRANT EXECUTE ON FUNCTION identity.prune_delivered_cache_invalidations() TO rsuite_catalog_maintenance"
+maintenance_scope="$(lifecycle_owner_sql "SELECT gen_random_uuid()")"
+catalog_sql "INSERT INTO identity.organizations(id,slug,display_name) VALUES('$maintenance_scope','retention-capability-fixture','Capability')"
+lifecycle_owner_sql "INSERT INTO identity.cache_invalidation_outbox(organization_id,application,namespace,resource_id,generation,delivered_at)
+VALUES('$maintenance_scope','identity','organization-summary','$maintenance_scope',1,clock_timestamp()-interval '8 days'),
+('$maintenance_scope','identity','organization-summary','$maintenance_scope',1,clock_timestamp())"
+test "$(maintenance_sql "SELECT identity.prune_delivered_cache_invalidations()")" = 1
+test "$(maintenance_sql "SELECT identity.prune_delivered_cache_invalidations()")" = 0
+test "$(worker_sql "SELECT count(*) FILTER(WHERE delivered_at IS NULL),count(*) FILTER(WHERE delivered_at IS NOT NULL) FROM identity.cache_invalidation_outbox WHERE organization_id='$maintenance_scope'")" = '1|1'
+# Check all ordinary tables and sequences in identity, not only known examples.
+test "$(lifecycle_owner_sql "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='identity' AND ((c.relkind IN ('r','p','v','m','f') AND has_table_privilege('rsuite_catalog_maintenance',c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')) OR (c.relkind='S' AND has_sequence_privilege('rsuite_catalog_maintenance',c.oid,'USAGE,SELECT,UPDATE')))")" = 0
+# No identity routine except the fixed-bound retention entry point is executable.
+test "$(lifecycle_owner_sql "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='identity' AND p.oid<>'identity.prune_delivered_cache_invalidations()'::regprocedure AND has_function_privilege('rsuite_catalog_maintenance',p.oid,'EXECUTE')")" = 0
+for statement in "SELECT count(*) FROM identity.cache_invalidation_outbox" "DELETE FROM identity.cache_invalidation_outbox" "SELECT count(*) FROM identity.cache_invalidation_remediation_audit" "SELECT count(*) FROM identity.organizations" "SELECT count(*) FROM identity.sessions" "SELECT nextval('identity.cache_invalidation_outbox_event_id_seq')" "SELECT identity.claim_cache_invalidation()" "SELECT identity.finish_cache_invalidation(1,1,true)" "SELECT identity.expedite_cache_invalidation(1,7)" "SELECT identity.cache_invalidation_backlog()"; do
+  if maintenance_sql "$statement"; then exit 1; fi
+done
+for role in rsuite_catalog_runtime rsuite_catalog_worker rsuite_catalog_admin rsuite_catalog_issuer rsuite_catalog_grantor; do
+  test "$(lifecycle_owner_sql "SELECT has_function_privilege('$role','identity.prune_delivered_cache_invalidations()','EXECUTE')")" = f
+done
+lifecycle_owner_sql "UPDATE identity.cache_invalidation_outbox SET delivered_at=clock_timestamp() WHERE organization_id='$maintenance_scope' AND delivered_at IS NULL"
+echo "Least-privilege cache retention capability verified."
 
 # Standalone offline maintenance command, never run in the API/worker.
 cargo build --locked -p r-suite-postgres --bin r-suite-cache-maintenance
