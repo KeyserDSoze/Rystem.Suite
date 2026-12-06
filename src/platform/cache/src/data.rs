@@ -6,6 +6,7 @@ pub enum CacheError {
     InvalidScope,
     InvalidKey,
     InvalidTtl,
+    InvalidRevision,
     PayloadTooLarge,
 }
 
@@ -47,6 +48,23 @@ impl CacheScope {
     }
 }
 
+/// Positive authoritative revision from the same committed snapshot as the payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CacheRevision(i64);
+
+impl CacheRevision {
+    pub fn new(value: i64) -> Result<Self, CacheError> {
+        if value <= 0 {
+            return Err(CacheError::InvalidRevision);
+        }
+        Ok(Self(value))
+    }
+
+    pub fn value(self) -> i64 {
+        self.0
+    }
+}
+
 /// Versioned and unambiguous. IDs are opaque, not secret; do not log keys.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey(String);
@@ -79,6 +97,19 @@ impl CacheKey {
             write!(&mut key, "{byte:02x}").expect("writing to String cannot fail");
         }
         Ok(Self(key))
+    }
+
+    /// A late fill can affect only its own revision, never another revision.
+    /// Use the revision of the authoritative payload, not a local counter.
+    pub fn for_revision(
+        scope: CacheScope,
+        namespace: &str,
+        resource: [u8; 16],
+        revision: CacheRevision,
+    ) -> Result<Self, CacheError> {
+        let mut key = Self::new(scope, namespace, resource)?;
+        write!(&mut key.0, ":rev:{}", revision.value()).expect("writing to String cannot fail");
+        Ok(key)
     }
 
     pub fn as_str(&self) -> &str {
