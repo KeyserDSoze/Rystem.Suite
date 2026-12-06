@@ -217,3 +217,114 @@ async fn audit(
         .execute(&mut **tx).await.map_err(unavailable)?;
     Ok(())
 }
+
+
+/// Display metadata only: no membership, lifecycle, license or credential data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrganizationSummary {
+    slug: r_i_domain::OrganizationSlug,
+    name: r_i_domain::OrganizationName,
+}
+
+impl OrganizationSummary {
+    fn parse(slug: &str, name: &str) -> Result<Self, RepoError> {
+        let slug = r_i_domain::OrganizationSlug::parse(slug).map_err(|_| RepoError::CorruptData)?;
+        let parsed = r_i_domain::OrganizationName::parse(name).map_err(|_| RepoError::CorruptData)?;
+        if parsed.as_str() != name {
+            return Err(RepoError::CorruptData);
+        }
+        Ok(Self { slug, name: parsed })
+    }
+
+    pub fn slug(&self) -> &str {
+        self.slug.as_str()
+    }
+
+    pub fn display_name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    fn encode(&self, org: OrganizationId, revision: CacheRevision) -> Result<CachePayload, RepoError> {
+        let mut bytes = vec![1];
+        bytes.extend_from_slice(org.as_bytes());
+        bytes.extend_from_slice(&revision.value().to_be_bytes());
+        bytes.push(self.slug().len() as u8);
+        bytes.extend_from_slice(self.slug().as_bytes());
+        bytes.extend_from_slice(self.display_name().as_bytes());
+        CachePayload::new(&bytes).map_err(|_| RepoError::CorruptData)
+    }
+
+    fn decode(payload: &CachePayload, org: OrganizationId, revision: CacheRevision) -> Option<Self> {
+        let bytes = payload.as_bytes();
+        if bytes.len() < 26 || bytes[0] != 1 || &bytes[1..17] != org.as_bytes()
+            || bytes[17..25] != revision.value().to_be_bytes()
+        {
+            return None;
+        }
+        let end = 26 + usize::from(bytes[25]);
+        let slug = std::str::from_utf8(bytes.get(26..end)?).ok()?;
+        let name = std::str::from_utf8(bytes.get(end..)?).ok()?;
+        Self::parse(slug, name).ok()
+    }
+}
+
+use r_suite_cache::data::{CacheApplication, CacheKey, CachePayload, CacheRevision, CacheScope, CacheTtl, DataCache};
+
+/// Internal display-only reader. Caller MUST authenticate the principal first.
+/// This establishes membership selection, not application/license authorization.
+pub struct PgOrganizationSummaryReader {
+    pool: PgPool,
+    cache: DataCache,
+}
+
+impl PgOrganizationSummaryReader {
+    pub fn new(catalog: &CatalogPool, cache: DataCache) -> Self {
+        Self { pool: catalog.pool().clone(), cache }
+    }
+
+    pub async fn get(
+        &self,
+        principal: PrincipalId,
+        org: OrganizationId,
+    ) -> Result<Option<OrganizationSummary>, RepoError> {
+        let statement = format!("SELECT o.summary_revision {SELECTABLE} AND m.organization_id=$2::uuid");
+        let revision: Option<i64> = sqlx::query_scalar(&statement)
+            .bind(principal.to_string())
+            .bind(org.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(unavailable)?;
+        let Some(revision) = revision else { return Ok(None); };
+        let revision = CacheRevision::new(revision).map_err(|_| RepoError::CorruptData)?;
+        let key = summary_key(org, revision)?;
+        if let Ok(Some(payload)) = self.cache.get(&key).await {
+            if let Some(summary) = OrganizationSummary::decode(&payload, org, revision) {
+                return Ok(Some(summary));
+            }
+        }
+
+        // Reauthorize and read payload and revision in ONE authoritative snapshot.
+        // Never label metadata obtained later with the revision from the first query.
+        let statement = format!("SELECT o.summary_revision,o.slug,o.display_name {SELECTABLE} AND m.organization_id=$2::uuid");
+        let row: Option<(i64, String, String)> = sqlx::query_as(&statement)
+            .bind(principal.to_string())
+            .bind(org.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(unavailable)?;
+        let Some((revision, slug, name)) = row else { return Ok(None); };
+        let revision = CacheRevision::new(revision).map_err(|_| RepoError::CorruptData)?;
+        let summary = OrganizationSummary::parse(&slug, &name)?;
+        let payload = summary.encode(org, revision)?;
+        let ttl = CacheTtl::new(60).map_err(|_| RepoError::CorruptData)?;
+        let _ = self.cache.put(&summary_key(org, revision)?, &payload, ttl).await;
+        Ok(Some(summary))
+    }
+}
+
+fn summary_key(org: OrganizationId, revision: CacheRevision) -> Result<CacheKey, RepoError> {
+    let scope = CacheScope::new(*org.as_bytes(), CacheApplication::Identity)
+        .map_err(|_| RepoError::CorruptData)?;
+    CacheKey::for_revision(scope, "organization-summary", *org.as_bytes(), revision)
+        .map_err(|_| RepoError::CorruptData)
+}
