@@ -58,6 +58,19 @@ async fn organization_summary_changes_enqueue_transactionally() {
         .unwrap();
     assert_eq!(count(a).await.unwrap(), 2);
     assert_eq!(count(b).await.unwrap(), 1);
+    sqlx::query("UPDATE identity.organizations SET updated_at=clock_timestamp() WHERE id=$1::uuid")
+        .bind(a)
+        .execute(runtime.pool())
+        .await
+        .unwrap();
+    assert_eq!(count(a).await.unwrap(), 2);
+    sqlx::query("UPDATE identity.organizations SET slug='cache-outbox-renamed' WHERE id=$1::uuid")
+        .bind(a)
+        .execute(runtime.pool())
+        .await
+        .unwrap();
+    assert_eq!(count(a).await.unwrap(), 3);
+    assert_eq!(count(b).await.unwrap(), 1);
     let scoped: bool = sqlx::query_scalar(
         "SELECT bool_and(application='identity' AND namespace='organization-summary'
          AND resource_id=organization_id) FROM identity.cache_invalidation_outbox
