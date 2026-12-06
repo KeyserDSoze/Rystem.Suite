@@ -592,3 +592,25 @@ test "$(worker_sql "SELECT identity.finish_cache_invalidation($retry_event,9,tru
 test "$(worker_sql "SELECT identity.finish_cache_invalidation($retry_event,10,true)")" = t
 test "$(worker_sql "SELECT delivered_at IS NOT NULL AND lease_until IS NULL FROM identity.cache_invalidation_outbox WHERE event_id=$retry_event")" = t
 echo "Bounded exponential cache invalidation retry policy verified."
+
+
+# Aggregate diagnostics are offline owner-only, never tenant-facing.
+# Earlier fixtures have completed all events; verify empty pending state first.
+backlog_sql="SELECT pending_count,ready_count,delayed_count,active_lease_count,expired_lease_count,high_generation_count,oldest_pending_age_seconds IS NULL,max_generation FROM identity.cache_invalidation_backlog()"
+test "$(lifecycle_owner_sql "$backlog_sql")" = '0|0|0|0|0|0|t|0'
+backlog_org="d1d1d1d1-d1d1-d1d1-d1d1-d1d1d1d1d1d1"
+catalog_sql "INSERT INTO identity.organizations(id,slug,display_name) VALUES('$backlog_org','cache-backlog-fixture','Backlog')"
+lifecycle_owner_sql "UPDATE identity.cache_invalidation_outbox SET occurred_at=clock_timestamp()-interval '10 minutes' WHERE organization_id='$backlog_org'"
+lifecycle_owner_sql "INSERT INTO identity.cache_invalidation_outbox(organization_id,application,namespace,resource_id,generation,available_at,lease_until,delivered_at)
+SELECT '$backlog_org','identity','organization-summary','$backlog_org',v.generation,clock_timestamp()+v.delay,CASE WHEN v.lease IS NOT NULL THEN clock_timestamp()+v.lease END,CASE WHEN v.done THEN clock_timestamp() END
+FROM (VALUES (7,interval '5 minutes',NULL::interval,false),(2,interval '0',interval '5 minutes',false),(8,interval '0',interval '-1 minute',false),(99,interval '0',NULL::interval,true)) v(generation,delay,lease,done)"
+test "$(lifecycle_owner_sql "$backlog_sql")" = '4|2|1|1|1|2|f|8'
+test "$(lifecycle_owner_sql "SELECT oldest_pending_age_seconds BETWEEN 599 AND 610 FROM identity.cache_invalidation_backlog()")" = t
+# Snapshot must be read-only and role-restricted.
+test "$(lifecycle_owner_sql "SELECT count(*) FROM identity.cache_invalidation_outbox WHERE organization_id='$backlog_org' AND delivered_at IS NULL")" = 4
+for role in rsuite_catalog_runtime rsuite_catalog_worker rsuite_catalog_admin rsuite_catalog_issuer rsuite_catalog_grantor; do
+  test "$(lifecycle_owner_sql "SELECT has_function_privilege('$role','identity.cache_invalidation_backlog()','EXECUTE')")" = f
+done
+if worker_sql "$backlog_sql"; then exit 1; fi
+if catalog_sql "$backlog_sql"; then exit 1; fi
+echo "Aggregate cache backlog diagnostics and role isolation verified."
