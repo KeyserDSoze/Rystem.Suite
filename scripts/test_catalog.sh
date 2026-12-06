@@ -695,6 +695,7 @@ maintenance_sql() {
   docker exec -e PGPASSWORD=fixture-maintenance-only "$cid" psql -h 127.0.0.1 \
     -U rsuite_catalog_maintenance -d r_suite_shared -v ON_ERROR_STOP=1 -Atqc "$1"
 }
+if maintenance_sql "SELECT identity.prune_delivered_cache_invalidations()"; then exit 1; fi
 lifecycle_owner_sql "GRANT USAGE ON SCHEMA identity TO rsuite_catalog_maintenance; GRANT EXECUTE ON FUNCTION identity.prune_delivered_cache_invalidations() TO rsuite_catalog_maintenance"
 maintenance_scope="$(lifecycle_owner_sql "SELECT gen_random_uuid()")"
 catalog_sql "INSERT INTO identity.organizations(id,slug,display_name) VALUES('$maintenance_scope','retention-capability-fixture','Capability')"
@@ -705,7 +706,7 @@ test "$(maintenance_sql "SELECT identity.prune_delivered_cache_invalidations()")
 test "$(maintenance_sql "SELECT identity.prune_delivered_cache_invalidations()")" = 0
 test "$(worker_sql "SELECT count(*) FILTER(WHERE delivered_at IS NULL),count(*) FILTER(WHERE delivered_at IS NOT NULL) FROM identity.cache_invalidation_outbox WHERE organization_id='$maintenance_scope'")" = '1|1'
 # Check all ordinary tables and sequences in identity, not only known examples.
-test "$(lifecycle_owner_sql "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='identity' AND ((c.relkind IN ('r','p','v','m','f') AND has_table_privilege('rsuite_catalog_maintenance',c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')) OR (c.relkind='S' AND has_sequence_privilege('rsuite_catalog_maintenance',c.oid,'USAGE,SELECT,UPDATE')))")" = 0
+test "$(lifecycle_owner_sql "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='identity' AND ((c.relkind IN ('r','p','v','m','f') AND (has_table_privilege('rsuite_catalog_maintenance',c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') OR has_any_column_privilege('rsuite_catalog_maintenance',c.oid,'SELECT,INSERT,UPDATE,REFERENCES'))) OR (c.relkind='S' AND has_sequence_privilege('rsuite_catalog_maintenance',c.oid,'USAGE,SELECT,UPDATE')))")" = 0
 # No identity routine except the fixed-bound retention entry point is executable.
 test "$(lifecycle_owner_sql "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='identity' AND p.oid<>'identity.prune_delivered_cache_invalidations()'::regprocedure AND has_function_privilege('rsuite_catalog_maintenance',p.oid,'EXECUTE')")" = 0
 for statement in "SELECT count(*) FROM identity.cache_invalidation_outbox" "DELETE FROM identity.cache_invalidation_outbox" "SELECT count(*) FROM identity.cache_invalidation_remediation_audit" "SELECT count(*) FROM identity.organizations" "SELECT count(*) FROM identity.sessions" "SELECT nextval('identity.cache_invalidation_outbox_event_id_seq')" "SELECT identity.claim_cache_invalidation()" "SELECT identity.finish_cache_invalidation(1,1,true)" "SELECT identity.expedite_cache_invalidation(1,7)" "SELECT identity.cache_invalidation_backlog()"; do
