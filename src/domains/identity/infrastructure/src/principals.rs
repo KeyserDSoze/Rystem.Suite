@@ -318,22 +318,19 @@ impl PgOrganizationSummaryReader {
         F: FnOnce(CacheKey) -> Fut,
         Fut: std::future::Future<Output = Option<CachePayload>>,
     {
-        let statement =
-            format!("SELECT o.summary_revision {SELECTABLE} AND m.organization_id=$2::uuid");
-        let revision: Option<i64> = sqlx::query_scalar(&statement)
-            .bind(principal.to_string())
-            .bind(org.to_string())
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(unavailable)?;
-        let Some(revision) = revision else {
+        let Some(revision) = self.authorized_revision(principal, org).await? else {
             return Ok(None);
         };
-        let revision = CacheRevision::new(revision).map_err(|_| RepoError::CorruptData)?;
         let key = summary_key(org, revision)?;
         if let Some(payload) = lookup(key).await {
             if let Some(summary) = OrganizationSummary::decode(&payload, org, revision) {
-                return Ok(Some(summary));
+                // The authorization/revision snapshot may have changed during
+                // cache I/O. Never serve a hit after observed denial or DB error.
+                match self.authorized_revision(principal, org).await? {
+                    None => return Ok(None),
+                    Some(current) if current == revision => return Ok(Some(summary)),
+                    Some(_) => {}
+                }
             }
         }
 
@@ -358,6 +355,24 @@ impl PgOrganizationSummaryReader {
             .put(&summary_key(org, revision)?, &payload, ttl)
             .await;
         Ok(Some(summary))
+    }
+
+    async fn authorized_revision(
+        &self,
+        principal: PrincipalId,
+        org: OrganizationId,
+    ) -> Result<Option<CacheRevision>, RepoError> {
+        let statement =
+            format!("SELECT o.summary_revision {SELECTABLE} AND m.organization_id=$2::uuid");
+        let revision: Option<i64> = sqlx::query_scalar(&statement)
+            .bind(principal.to_string())
+            .bind(org.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(unavailable)?;
+        revision
+            .map(|value| CacheRevision::new(value).map_err(|_| RepoError::CorruptData))
+            .transpose()
     }
 }
 
