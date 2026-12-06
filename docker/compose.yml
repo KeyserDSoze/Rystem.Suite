@@ -64,6 +64,28 @@ services:
       retries: 24
     stop_grace_period: 30s
 
+  valkey-data-cache:
+    image: valkey/valkey:8.1.12-alpine
+    user: "999:1000"
+    environment:
+      DATA_CACHE_PASSWORD: "${DATA_CACHE_PASSWORD:?Set a dedicated local data-cache password}"
+    entrypoint: ["tini", "--", "sh", "/usr/local/bin/start-data-cache.sh"]
+    command: []
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./start-data-cache.sh:/usr/local/bin/start-data-cache.sh:ro
+    tmpfs:
+      - /data:rw,noexec,nosuid,nodev,size=16m,uid=999,gid=1000,mode=0700
+    networks: [data-cache]
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=$DATA_CACHE_PASSWORD valkey-cli --user rsuite_data_cache PING | grep -qx PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+    stop_grace_period: 30s
+
   object-storage:
     image: chrislusf/seaweedfs:4.56
     command: ["mini", "-dir=/data"]
@@ -85,3 +107,7 @@ volumes:
   nats-data:
   valkey-data:
   object-data:
+
+networks:
+  data-cache:
+    internal: true
