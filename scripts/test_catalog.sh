@@ -628,6 +628,43 @@ test "$(worker_sql "SELECT delivered_at IS NOT NULL AND lease_until IS NULL FROM
 echo "Bounded exponential cache invalidation retry policy verified."
 
 
+# Offline targeted recovery, no resets or acknowledgement by the operator.
+remedy_org="$(lifecycle_owner_sql "SELECT gen_random_uuid()")"
+remedy_other="$(lifecycle_owner_sql "SELECT gen_random_uuid()")"
+catalog_sql "INSERT INTO identity.organizations(id,slug,display_name) VALUES('$remedy_org','cache-remedy-fixture','Recovery'),('$remedy_other','cache-remedy-other','Other')"
+remedy_event="$(worker_sql "SELECT event_id FROM identity.cache_invalidation_outbox WHERE organization_id='$remedy_org'")"
+other_event="$(worker_sql "SELECT event_id FROM identity.cache_invalidation_outbox WHERE organization_id='$remedy_other'")"
+lifecycle_owner_sql "UPDATE identity.cache_invalidation_outbox SET generation=7,available_at=clock_timestamp()+interval '5 minutes' WHERE event_id IN ($remedy_event,$other_event)"
+retry_now() {
+  lifecycle_owner_sql "SELECT identity.expedite_cache_invalidation($1,$2)"
+}
+for pair in "$remedy_event:6" "$remedy_event:8" "$remedy_event:NULL" "-1:7" "NULL:7"; do
+  test "$(retry_now "${pair%:*}" "${pair#*:}")" = f
+done
+# Deny a low generation, both active and expired leases, and delivered events.
+for state in "generation=6" "generation=7,lease_until=clock_timestamp()+interval '1 minute'" "lease_until=clock_timestamp()-interval '1 second'" "lease_until=NULL,delivered_at=clock_timestamp()" "delivered_at=NULL,generation=9223372036854775807"; do
+  lifecycle_owner_sql "UPDATE identity.cache_invalidation_outbox SET $state WHERE event_id=$remedy_event"
+  observed="$(worker_sql "SELECT generation FROM identity.cache_invalidation_outbox WHERE event_id=$remedy_event")"
+  test "$(retry_now "$remedy_event" "$observed")" = f
+done
+# Fixture reset only: production function never resets or increments generation.
+lifecycle_owner_sql "UPDATE identity.cache_invalidation_outbox SET generation=7,available_at=clock_timestamp()+interval '5 minutes' WHERE event_id=$remedy_event"
+for role in rsuite_catalog_runtime rsuite_catalog_worker rsuite_catalog_admin rsuite_catalog_issuer rsuite_catalog_grantor; do
+  test "$(lifecycle_owner_sql "SELECT has_function_privilege('$role','identity.expedite_cache_invalidation(bigint,bigint)','EXECUTE')")" = f
+done
+if worker_sql "SELECT identity.expedite_cache_invalidation($remedy_event,7)"; then exit 1; fi
+if catalog_sql "SELECT identity.expedite_cache_invalidation($remedy_event,7)"; then exit 1; fi
+test "$(retry_now "$remedy_event" 7)" = t
+test "$(retry_now "$remedy_event" 7)" = f
+test "$(worker_sql "SELECT generation=7 AND delivered_at IS NULL AND lease_until IS NULL AND available_at<=clock_timestamp() FROM identity.cache_invalidation_outbox WHERE event_id=$remedy_event")" = t
+test "$(worker_sql "SELECT generation=7 AND delivered_at IS NULL AND lease_until IS NULL AND available_at>clock_timestamp() FROM identity.cache_invalidation_outbox WHERE event_id=$other_event")" = t
+test "$(worker_sql "SELECT event_id,generation FROM identity.claim_cache_invalidation()")" = "$remedy_event|8"
+test "$(worker_sql "SELECT identity.finish_cache_invalidation($remedy_event,7,true)")" = f
+test "$(worker_sql "SELECT identity.finish_cache_invalidation($remedy_event,8,true)")" = t
+test "$(retry_now "$remedy_event" 8)" = f
+lifecycle_owner_sql "UPDATE identity.cache_invalidation_outbox SET delivered_at=clock_timestamp() WHERE event_id=$other_event"
+echo "Fenced targeted cache invalidation recovery verified."
+
 # Aggregate diagnostics are offline owner-only, never tenant-facing.
 # Earlier fixtures have completed all events; verify empty pending state first.
 backlog_sql="SELECT pending_count,ready_count,delayed_count,active_lease_count,expired_lease_count,high_generation_count,oldest_pending_age_seconds IS NULL,max_generation FROM identity.cache_invalidation_backlog()"
