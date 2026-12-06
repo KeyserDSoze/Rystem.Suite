@@ -81,7 +81,10 @@ async fn cache_delivery_leases_are_fenced_and_recoverable() {
     assert!(finish(id, last, true).await.unwrap());
     assert!(!finish(id, last, true).await.unwrap());
     assert!(claim().await.unwrap().is_none());
-    assert!(sqlx::query(CLAIM).fetch_optional(runtime.pool()).await.is_err());
+    assert!(sqlx::query(CLAIM)
+        .fetch_optional(runtime.pool())
+        .await
+        .is_err());
     assert!(sqlx::query(ACK)
         .bind(id)
         .bind(last)
@@ -89,9 +92,11 @@ async fn cache_delivery_leases_are_fenced_and_recoverable() {
         .execute(runtime.pool())
         .await
         .is_err());
-    assert!(sqlx::query("UPDATE identity.cache_invalidation_outbox SET delivered_at=NULL WHERE event_id=$1")
-        .bind(id)
-        .execute(worker.pool())
-        .await
-        .is_err());
+    assert!(sqlx::query(
+        "UPDATE identity.cache_invalidation_outbox SET delivered_at=NULL WHERE event_id=$1"
+    )
+    .bind(id)
+    .execute(worker.pool())
+    .await
+    .is_err());
 }
