@@ -2,6 +2,7 @@
 # Run only against a fresh, isolated test project. Never delete a user's development volumes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/assert_valkey_denial.sh
 project="rsuite-ci-${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}"
 export COMPOSE_PROJECT_NAME="$project"
 export R_SUITE_HTTP_PORT=0 POSTGRES_PASSWORD=rsuite-dev-postgres-secret NATS_TOKEN=rsuite-dev-nats-token VALKEY_PASSWORD=rsuite-dev-valkey-secret DATA_CACHE_PASSWORD=rsuite-dev-data-cache-secret S3_ACCESS_KEY=rsuite-dev-access S3_SECRET_KEY=rsuite-dev-object-secret
@@ -69,20 +70,23 @@ test "$(vk SET rsuite:smoke persisted)" = OK
 test "$(dc SET "$cache_key" disposable EX 60)" = OK
 test "$(dc GETRANGE "$cache_key" 0 65536)" = disposable
 test "$(vk EXISTS "$cache_key")" = 0
-dc GETRANGE rsuite:security:v1:login:global 0 1 | grep -q NOPERM
-dc SET rsuite:security:v1:login:global forbidden | grep -q NOPERM
-dc CONFIG GET maxmemory-policy | grep -q NOPERM
-"${test_compose[@]}" exec -T valkey-data-cache valkey-cli PING 2>&1 | grep -q NOAUTH
-"${test_compose[@]}" exec -T valkey-data-cache sh -ec 'REDISCLI_AUTH="$DATA_CACHE_PASSWORD" valkey-cli PING' 2>&1 | grep -q WRONGPASS
-"${test_compose[@]}" exec -T -e REDISCLI_AUTH="$VALKEY_PASSWORD" valkey-data-cache valkey-cli --user rsuite_data_cache PING 2>&1 | grep -q WRONGPASS
+echo "Checking data-cache ACL denials"
+expect_valkey_denial NOPERM dc GETRANGE rsuite:security:v1:login:global 0 1
+expect_valkey_denial NOPERM dc SET rsuite:security:v1:login:global forbidden
+expect_valkey_denial NOPERM dc CONFIG GET maxmemory-policy
+echo "Checking disabled default user and distinct credentials"
+expect_valkey_denial NOAUTH "${test_compose[@]}" exec -T valkey-data-cache valkey-cli PING
+expect_valkey_denial WRONGPASS "${test_compose[@]}" exec -T valkey-data-cache sh -ec 'REDISCLI_AUTH="$DATA_CACHE_PASSWORD" valkey-cli PING'
+expect_valkey_denial WRONGPASS "${test_compose[@]}" exec -T valkey-data-cache sh -ec 'REDISCLI_AUTH=rsuite-dev-valkey-secret valkey-cli --user rsuite_data_cache PING'
 # Data cache is intentionally disposable; security state is independent.
+echo "Checking disposable cache recreation"
 "${test_compose[@]}" up -d --force-recreate --no-deps --wait --wait-timeout 60 valkey-data-cache
 test "$(dc EXISTS "$cache_key")" = 0
 test "$(vk GET rsuite:smoke)" = persisted
 if "${test_compose[@]}" exec -T postgres sh -ec 'PGPASSWORD=incorrect psql -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "select 1"' >/dev/null 2>&1; then
   echo "unexpected PostgreSQL authentication success"; exit 1
 fi
-"${test_compose[@]}" exec -T valkey valkey-cli PING 2>&1 | grep -q NOAUTH
+expect_valkey_denial NOAUTH "${test_compose[@]}" exec -T valkey valkey-cli PING
 echo "Checking authenticated JetStream"
 python3 scripts/nats_smoke.py "$nats_port" write
 export AWS_ACCESS_KEY_ID=rsuite-dev-access AWS_SECRET_ACCESS_KEY=rsuite-dev-object-secret AWS_DEFAULT_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true AWS_PAGER="" AWS_REQUEST_CHECKSUM_CALCULATION=when_required AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
