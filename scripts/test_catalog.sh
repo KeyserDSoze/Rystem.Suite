@@ -21,7 +21,10 @@ cleanup() {
   fi
   if [ "$status" -ne 0 ]; then docker logs "$cid" >&2 || true; fi
   docker rm -f "$cid" >/dev/null 2>&1 || true
-  if [ -n "${valkey_cid:-}" ]; then docker rm -f "$valkey_cid" >/dev/null 2>&1 || true; fi
+  if [ -n "${valkey_cid:-}" ]; then
+    docker unpause "$valkey_cid" >/dev/null 2>&1 || true
+    docker rm -f "$valkey_cid" >/dev/null 2>&1 || true
+  fi
   if [ -n "${secret_dir:-}" ]; then rm -rf "$secret_dir"; fi
   if [ -n "${tls_dir:-}" ]; then rm -rf "$tls_dir"; fi
   return "$status"
@@ -497,3 +500,71 @@ valkey_port="$(docker port "$valkey_cid" 6379/tcp | sed 's/.*://')"
 export R_SUITE_TEST_DATA_CACHE_URL="redis://rsuite_data_cache:dispatch-data-fixture-only@127.0.0.1:$valkey_port/0"
 export R_SUITE_TEST_DATA_ADMIN_URL="redis://:dispatch-admin-fixture-only@127.0.0.1:$valkey_port/0"
 cargo test --locked -p r-i-infrastructure --test cache_dispatch_contract dispatch_invalidates_exact_scope_and_recovers_after_failure -- --ignored --exact
+
+# Real standalone cache worker: separate instance, credentials and process.
+cargo build --locked -p r-i-infrastructure --bin r-suite-cache-worker
+docker rm -f "$valkey_cid" >/dev/null 2>&1 || true
+valkey_cid="$(docker run -d -p 127.0.0.1::6379 valkey/valkey:8.1.12-alpine valkey-server --requirepass worker-cache-admin-fixture --maxmemory 64mb --maxmemory-policy allkeys-lru --save "" --appendonly no)"
+for i in {1..30}; do
+  if docker exec -e REDISCLI_AUTH=worker-cache-admin-fixture "$valkey_cid" valkey-cli PING | grep -qx PONG; then break; fi
+  sleep 1
+done
+docker exec -e REDISCLI_AUTH=worker-cache-admin-fixture "$valkey_cid" valkey-cli PING | grep -qx PONG
+docker exec -e REDISCLI_AUTH=worker-cache-admin-fixture "$valkey_cid" valkey-cli ACL SETUSER \
+  rsuite_data_cache reset on '>worker-cache-data-fixture' '~rsuite:data:v1:*' \
+  +ping +eval +exists +getrange +set +del '+client|setinfo' | grep -qx OK
+valkey_port="$(docker port "$valkey_cid" 6379/tcp | sed 's/.*://')"
+export R_SUITE_CACHE_WORKER_CATALOG_URL="$R_SUITE_TEST_WORKER_CATALOG_URL"
+export R_SUITE_CACHE_WORKER_VALKEY_URL="redis://rsuite_data_cache:worker-cache-data-fixture@127.0.0.1:$valkey_port/0"
+export R_SUITE_CACHE_WORKER_MODE=development
+cache_worker=target/debug/r-suite-cache-worker
+reject_start env -u R_SUITE_CACHE_WORKER_CATALOG_URL "$cache_worker"
+reject_start env R_SUITE_CACHE_WORKER_MODE=invalid "$cache_worker"
+reject_start env R_SUITE_CACHE_WORKER_MODE=tls "$cache_worker"
+reject_start env R_SUITE_CACHE_WORKER_CATALOG_URL="$R_SUITE_TEST_CATALOG_URL" "$cache_worker"
+reject_start env R_SUITE_CACHE_WORKER_VALKEY_URL="redis://:worker-cache-admin-fixture@127.0.0.1:$valkey_port/0" "$cache_worker"
+lifecycle_owner_sql "UPDATE identity.cache_invalidation_outbox SET delivered_at=clock_timestamp(),lease_until=NULL"
+cache_org="b1b1b1b1-b1b1-b1b1-b1b1-b1b1b1b1b1b1"
+cache_hex="${cache_org//-/}"
+cache_key="rsuite:data:v1:$cache_hex:identity:organization-summary:$cache_hex"
+cache_cli() {
+  docker exec -e REDISCLI_AUTH=worker-cache-data-fixture "$valkey_cid" valkey-cli --user rsuite_data_cache "$@"
+}
+test "$(cache_cli SET "$cache_key" stale EX 120)" = OK
+catalog_sql "INSERT INTO identity.organizations(id,slug,display_name) VALUES('$cache_org','cache-worker-fixture','Initial')"
+"$cache_worker" &
+worker_pid=$!
+wait_cache_delivery() {
+  local expected="$1"
+  for i in {1..30}; do
+    kill -0 "$worker_pid" || return 1
+    if [ "$(worker_sql "SELECT count(*) FROM identity.cache_invalidation_outbox WHERE organization_id='$cache_org' AND delivered_at IS NOT NULL")" = "$expected" ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+wait_cache_delivery 1
+test "$(cache_cli EXISTS "$cache_key")" = 0
+test "$(cache_cli SET "$cache_key" stale-again EX 120)" = OK
+docker pause "$valkey_cid" >/dev/null
+catalog_sql "UPDATE identity.organizations SET display_name='Changed' WHERE id='$cache_org'"
+retry_seen=0
+for i in {1..20}; do
+  kill -0 "$worker_pid"
+  if [ "$(worker_sql "SELECT count(*) FROM identity.cache_invalidation_outbox WHERE organization_id='$cache_org' AND delivered_at IS NULL AND generation>0 AND lease_until IS NULL AND available_at>occurred_at")" = 1 ]; then
+    retry_seen=1
+    break
+  fi
+  sleep 1
+done
+test "$retry_seen" = 1
+# Do not claim while the cache connection is unavailable.
+sleep 6
+test "$(worker_sql "SELECT generation FROM identity.cache_invalidation_outbox WHERE organization_id='$cache_org' AND delivered_at IS NULL")" = 1
+docker unpause "$valkey_cid" >/dev/null
+wait_cache_delivery 2
+test "$(cache_cli EXISTS "$cache_key")" = 0
+stop_worker
+echo "Standalone cache worker configuration, outage recovery and graceful SIGTERM verified."
