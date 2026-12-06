@@ -1,6 +1,8 @@
 use r_i_domain::{principals::PrincipalId, OrganizationId};
 use r_i_infrastructure::principals::PgOrganizationSummaryReader;
-use r_suite_cache::data::{CacheApplication, CacheKey, CachePayload, CacheRevision, CacheScope, CacheTtl, DataCache};
+use r_suite_cache::data::{
+    CacheApplication, CacheKey, CachePayload, CacheRevision, CacheScope, CacheTtl, DataCache,
+};
 use r_suite_postgres::{CatalogPool, OwnerCatalogPool, PoolConfig};
 
 #[tokio::test]
@@ -15,9 +17,12 @@ async fn member_summary_reads_are_revision_scoped_and_fail_closed() {
     )
     .await
     .unwrap();
-    let cache = DataCache::connect(&std::env::var("R_SUITE_CACHE_WORKER_VALKEY_URL").unwrap(), true)
-        .await
-        .unwrap();
+    let cache = DataCache::connect(
+        &std::env::var("R_SUITE_CACHE_WORKER_VALKEY_URL").unwrap(),
+        true,
+    )
+    .await
+    .unwrap();
     let org = OrganizationId::from_bytes([167; 16]).unwrap();
     let member = PrincipalId::from_bytes([168; 16]).unwrap();
     let stranger = PrincipalId::from_bytes([169; 16]).unwrap();
@@ -25,45 +30,132 @@ async fn member_summary_reads_are_revision_scoped_and_fail_closed() {
         .bind(org.to_string()).execute(runtime.pool()).await.unwrap();
     sqlx::query("UPDATE identity.organizations SET provisioning_state='ready',lifecycle_state='active' WHERE id=$1::uuid")
         .bind(org.to_string()).execute(owner.pool()).await.unwrap();
-    for (id, handle) in [(member, "summary-reader-member"), (stranger, "summary-reader-stranger")] {
+    for (id, handle) in [
+        (member, "summary-reader-member"),
+        (stranger, "summary-reader-stranger"),
+    ] {
         sqlx::query("INSERT INTO identity.principals(id,login_handle,display_name) VALUES($1::uuid,$2,'Reader')")
             .bind(id.to_string()).bind(handle).execute(runtime.pool()).await.unwrap();
     }
-    sqlx::query("INSERT INTO identity.memberships(principal_id,organization_id) VALUES($1::uuid,$2::uuid)")
-        .bind(member.to_string()).bind(org.to_string()).execute(runtime.pool()).await.unwrap();
+    sqlx::query(
+        "INSERT INTO identity.memberships(principal_id,organization_id) VALUES($1::uuid,$2::uuid)",
+    )
+    .bind(member.to_string())
+    .bind(org.to_string())
+    .execute(runtime.pool())
+    .await
+    .unwrap();
     let reader = PgOrganizationSummaryReader::new(&runtime, cache.clone());
-    let revision = || sqlx::query_scalar::<_, i64>("SELECT summary_revision FROM identity.organizations WHERE id=$1::uuid")
-        .bind(org.to_string()).fetch_one(runtime.pool());
-    let key = |value| CacheKey::for_revision(
-        CacheScope::new(*org.as_bytes(), CacheApplication::Identity).unwrap(),
-        "organization-summary", *org.as_bytes(), CacheRevision::new(value).unwrap(),
-    ).unwrap();
+    let revision = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT summary_revision FROM identity.organizations WHERE id=$1::uuid",
+        )
+        .bind(org.to_string())
+        .fetch_one(runtime.pool())
+    };
+    let key = |value| {
+        CacheKey::for_revision(
+            CacheScope::new(*org.as_bytes(), CacheApplication::Identity).unwrap(),
+            "organization-summary",
+            *org.as_bytes(),
+            CacheRevision::new(value).unwrap(),
+        )
+        .unwrap()
+    };
     let old = key(revision().await.unwrap());
-    assert_eq!(reader.get(member, org).await.unwrap().unwrap().display_name(), "Before");
+    assert_eq!(
+        reader
+            .get(member, org)
+            .await
+            .unwrap()
+            .unwrap()
+            .display_name(),
+        "Before"
+    );
     let payload = cache.get(&old).await.unwrap().unwrap();
     assert!(reader.get(stranger, org).await.unwrap().is_none());
     sqlx::query("UPDATE identity.organizations SET display_name='After' WHERE id=$1::uuid")
-        .bind(org.to_string()).execute(runtime.pool()).await.unwrap();
+        .bind(org.to_string())
+        .execute(runtime.pool())
+        .await
+        .unwrap();
     let current = key(revision().await.unwrap());
-    cache.put(&old, &payload, CacheTtl::new(60).unwrap()).await.unwrap();
-    assert_eq!(reader.get(member, org).await.unwrap().unwrap().display_name(), "After");
-    cache.put(&current, &payload, CacheTtl::new(60).unwrap()).await.unwrap();
-    assert_eq!(reader.get(member, org).await.unwrap().unwrap().display_name(), "After");
-    cache.put(&current, &CachePayload::new(b"invalid").unwrap(), CacheTtl::new(60).unwrap()).await.unwrap();
-    assert_eq!(reader.get(member, org).await.unwrap().unwrap().display_name(), "After");
+    cache
+        .put(&old, &payload, CacheTtl::new(60).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        reader
+            .get(member, org)
+            .await
+            .unwrap()
+            .unwrap()
+            .display_name(),
+        "After"
+    );
+    cache
+        .put(&current, &payload, CacheTtl::new(60).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        reader
+            .get(member, org)
+            .await
+            .unwrap()
+            .unwrap()
+            .display_name(),
+        "After"
+    );
+    cache
+        .put(
+            &current,
+            &CachePayload::new(b"invalid").unwrap(),
+            CacheTtl::new(60).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reader
+            .get(member, org)
+            .await
+            .unwrap()
+            .unwrap()
+            .display_name(),
+        "After"
+    );
     sqlx::query("UPDATE identity.memberships SET status='disabled' WHERE principal_id=$1::uuid AND organization_id=$2::uuid")
         .bind(member.to_string()).bind(org.to_string()).execute(runtime.pool()).await.unwrap();
     assert!(reader.get(member, org).await.unwrap().is_none());
     sqlx::query("UPDATE identity.memberships SET status='active' WHERE principal_id=$1::uuid AND organization_id=$2::uuid")
         .bind(member.to_string()).bind(org.to_string()).execute(owner.pool()).await.unwrap();
     sqlx::query("UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id=$1::uuid")
-        .bind(org.to_string()).execute(owner.pool()).await.unwrap();
+        .bind(org.to_string())
+        .execute(owner.pool())
+        .await
+        .unwrap();
     assert!(reader.get(member, org).await.unwrap().is_none());
     sqlx::query("UPDATE identity.organizations SET lifecycle_state='active' WHERE id=$1::uuid")
-        .bind(org.to_string()).execute(owner.pool()).await.unwrap();
+        .bind(org.to_string())
+        .execute(owner.pool())
+        .await
+        .unwrap();
     let mut conn = redis::Client::open(std::env::var("R_SUITE_SUMMARY_TEST_ADMIN_URL").unwrap())
-        .unwrap().get_multiplexed_async_connection().await.unwrap();
-    let _: Result<(), _> = redis::cmd("SHUTDOWN").arg("NOSAVE").query_async(&mut conn).await;
-    assert_eq!(reader.get(member, org).await.unwrap().unwrap().display_name(), "After");
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let _: Result<(), _> = redis::cmd("SHUTDOWN")
+        .arg("NOSAVE")
+        .query_async(&mut conn)
+        .await;
+    assert_eq!(
+        reader
+            .get(member, org)
+            .await
+            .unwrap()
+            .unwrap()
+            .display_name(),
+        "After"
+    );
     assert!(reader.get(stranger, org).await.unwrap().is_none());
 }
