@@ -545,6 +545,27 @@ mod summary_race_contract {
             .await
             .unwrap();
 
+        // Revoke the authenticated session after the real cache hit, before revalidation.
+        let auth = crate::authentication::AuthService::new(
+            runtime,
+            crate::authentication::PasswordEngine::new(1).unwrap(),
+        );
+        let password = "fixture-only-race-password";
+        auth.set_password(member, password, member).await.unwrap();
+        let session = auth.login_for("summary-race-member", password, 600, SessionAudience::Native)
+            .await.unwrap();
+        let token = session.token();
+        let subject = SummarySubject::Session(token_digest(token).unwrap(), SessionAudience::Native);
+        let auth = &auth;
+        let result = reader
+            .get_with_lookup(subject, org, |key| async move {
+                let payload = cache.get(&key).await.unwrap().unwrap();
+                assert!(auth.logout_for(token, SessionAudience::Native).await.unwrap());
+                Some(payload)
+            })
+            .await.unwrap();
+        assert!(result.is_none());
+
         let result = reader
             .get_with_lookup(SummarySubject::Principal(member), org, |key| async move {
                 let payload = cache.get(&key).await.unwrap().unwrap();
