@@ -1,0 +1,16 @@
+# Rendering and scheduling are separate opt-ins. Never activate before review.
+enabled: false
+suspend: true
+activationApproved: false
+image:
+  repository: ""
+  digest: ""
+# Existing dedicated Secret, containing maintenance.url and ca.pem only.
+secretName: ""
+# Exact namespace and nonempty pod labels, supplied by the deployment owner.
+postgres:
+  namespace: ""
+  podLabels: {}
+dns:
+  namespace: ""
+  podLabels: {}
