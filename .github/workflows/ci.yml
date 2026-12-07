@@ -86,3 +86,12 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Real isolated Valkey data cache contracts
         run: bash scripts/test_data_cache.sh
+
+
+  maintenance-kubernetes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Real isolated Kubernetes maintenance job
+        run: bash scripts/test_maintenance_kubernetes.sh
