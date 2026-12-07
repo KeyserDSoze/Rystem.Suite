@@ -728,17 +728,20 @@ maintenance_bin=target/debug/r-suite-cache-maintenance
 maintenance_dir="$(mktemp -d)"
 chmod 700 "$maintenance_dir"
 owner_secret="$maintenance_dir/owner-url"
+maintenance_secret="$maintenance_dir/maintenance-url"
 runtime_secret="$maintenance_dir/runtime-url"
 worker_secret="$maintenance_dir/worker-url"
-(umask 077; printf '%s\n' "$R_SUITE_TEST_MIGRATION_URL" > "$owner_secret"; printf '%s\n' "$R_SUITE_TEST_CATALOG_URL" > "$runtime_secret"; printf '%s\n' "$R_SUITE_TEST_WORKER_CATALOG_URL" > "$worker_secret")
-reject_start env -u R_SUITE_CACHE_MAINTENANCE_OWNER_URL_FILE "$maintenance_bin"
-reject_start env R_SUITE_CACHE_MAINTENANCE_OWNER_URL_FILE="$maintenance_dir" "$maintenance_bin"
-reject_start env R_SUITE_CACHE_MAINTENANCE_OWNER_URL_FILE="$runtime_secret" "$maintenance_bin"
-reject_start env R_SUITE_CACHE_MAINTENANCE_OWNER_URL_FILE="$worker_secret" "$maintenance_bin"
-chmod 644 "$owner_secret"
-reject_start env R_SUITE_CACHE_MAINTENANCE_OWNER_URL_FILE="$owner_secret" "$maintenance_bin"
-chmod 600 "$owner_secret"
-reject_start env R_SUITE_CACHE_MAINTENANCE_OWNER_URL_FILE="$owner_secret" "$maintenance_bin" unexpected
+(umask 077; printf '%s\n' "$R_SUITE_TEST_MIGRATION_URL" > "$owner_secret"; printf '%s\n' "$R_SUITE_TEST_CATALOG_URL" > "$runtime_secret"; printf '%s\n' "$R_SUITE_TEST_WORKER_CATALOG_URL" > "$worker_secret"; printf '%s\n' "postgres://rsuite_catalog_maintenance:fixture-maintenance-only@127.0.0.1:$port/r_suite_shared?sslmode=disable" > "$maintenance_secret")
+reject_start env -u R_SUITE_CACHE_MAINTENANCE_URL_FILE "$maintenance_bin"
+reject_start env R_SUITE_CACHE_MAINTENANCE_URL_FILE="$maintenance_dir" "$maintenance_bin"
+reject_start env R_SUITE_CACHE_MAINTENANCE_URL_FILE="$runtime_secret" "$maintenance_bin"
+reject_start env R_SUITE_CACHE_MAINTENANCE_URL_FILE="$worker_secret" "$maintenance_bin"
+reject_start env R_SUITE_CACHE_MAINTENANCE_URL_FILE="$owner_secret" "$maintenance_bin"
+reject_start env -u R_SUITE_CACHE_MAINTENANCE_URL_FILE R_SUITE_CACHE_MAINTENANCE_OWNER_URL_FILE="$owner_secret" "$maintenance_bin"
+chmod 644 "$maintenance_secret"
+reject_start env R_SUITE_CACHE_MAINTENANCE_URL_FILE="$maintenance_secret" "$maintenance_bin"
+chmod 600 "$maintenance_secret"
+reject_start env R_SUITE_CACHE_MAINTENANCE_URL_FILE="$maintenance_secret" "$maintenance_bin" unexpected
 maintenance_org="$(lifecycle_owner_sql "SELECT gen_random_uuid()")"
 catalog_sql "INSERT INTO identity.organizations(id,slug,display_name) VALUES('$maintenance_org','cache-maintenance-fixture','Maintenance')"
 lifecycle_owner_sql "INSERT INTO identity.cache_invalidation_outbox(organization_id,application,namespace,resource_id,generation,delivered_at)
@@ -746,8 +749,18 @@ SELECT '$maintenance_org','identity','organization-summary','$maintenance_org',1
 lifecycle_owner_sql "INSERT INTO identity.cache_invalidation_outbox(organization_id,application,namespace,resource_id,generation,delivered_at)
 VALUES('$maintenance_org','identity','organization-summary','$maintenance_org',1,clock_timestamp())"
 maintenance_run() {
-  timeout 25 env R_SUITE_CACHE_MAINTENANCE_OWNER_URL_FILE="$owner_secret" "$maintenance_bin"
+  timeout 25 env R_SUITE_CACHE_MAINTENANCE_URL_FILE="$maintenance_secret" "$maintenance_bin"
 }
+# The command must fail before pruning when the capability is revoked or broadened.
+lifecycle_owner_sql "REVOKE EXECUTE ON FUNCTION identity.prune_delivered_cache_invalidations() FROM rsuite_catalog_maintenance"
+reject_start env R_SUITE_CACHE_MAINTENANCE_URL_FILE="$maintenance_secret" "$maintenance_bin"
+lifecycle_owner_sql "GRANT EXECUTE ON FUNCTION identity.prune_delivered_cache_invalidations() TO rsuite_catalog_maintenance"
+for privilege in "SELECT ON identity.organizations" "SELECT (slug) ON identity.organizations" "USAGE ON SEQUENCE identity.organization_summary_revision_seq" "EXECUTE ON FUNCTION identity.cache_invalidation_backlog()"; do
+  lifecycle_owner_sql "GRANT $privilege TO rsuite_catalog_maintenance"
+  reject_start env R_SUITE_CACHE_MAINTENANCE_URL_FILE="$maintenance_secret" "$maintenance_bin"
+  lifecycle_owner_sql "REVOKE $privilege FROM rsuite_catalog_maintenance"
+done
+test "$(worker_sql "SELECT count(*) FROM identity.cache_invalidation_outbox WHERE organization_id='$maintenance_org'")" = 1003
 test "$(maintenance_run)" = 'cache invalidations pruned: 1000'
 test "$(worker_sql "SELECT count(*) FROM identity.cache_invalidation_outbox WHERE organization_id='$maintenance_org'")" = 3
 test "$(maintenance_run)" = 'cache invalidations pruned: 1'
