@@ -1,5 +1,5 @@
 //! Offline one-shot retention command. Dedicated retention-only login, never catalog owner.
-use r_suite_postgres::MaintenanceCatalogPool;
+use r_suite_postgres::{MaintenanceCatalogPool, MaintenanceTransport};
 use std::{env, fs, io::Read, path::Path, process::ExitCode, time::Duration};
 
 const MAX_URL_BYTES: usize = 4096;
@@ -56,7 +56,12 @@ async fn run() -> Result<i64, ()> {
     let path = env::var_os("R_SUITE_CACHE_MAINTENANCE_URL_FILE").ok_or(())?;
     // The secret path is trusted local deployment configuration, not request input.
     let url = read_url(Path::new(&path))?;
-    let maintenance = MaintenanceCatalogPool::connect(&url)
+    let transport = match env::var("R_SUITE_CACHE_MAINTENANCE_MODE").as_deref() {
+        Ok("tls") | Err(env::VarError::NotPresent) => MaintenanceTransport::VerifiedTls,
+        Ok("development") => MaintenanceTransport::DevelopmentLoopback,
+        _ => return Err(()),
+    };
+    let maintenance = MaintenanceCatalogPool::connect(&url, transport)
         .await
         .map_err(|_| ())?;
     let mut tx = maintenance.pool().begin().await.map_err(|_| ())?;
