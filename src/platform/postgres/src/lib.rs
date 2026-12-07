@@ -99,6 +99,54 @@ impl OwnerCatalogPool {
     }
 }
 
+/// Explicitly enrolled retention-only login; no owner or general catalog access.
+pub struct MaintenanceCatalogPool(PgPool);
+
+impl MaintenanceCatalogPool {
+    pub async fn connect(url: &str) -> Result<Self, CatalogError> {
+        let pool = connect_checked(url, PoolConfig::new(1)?, "rsuite_catalog_maintenance").await?;
+        // Check effective privileges, including implicit PUBLIC and column grants.
+        // This is a startup contract, not continuous ACL enforcement.
+        let allowed: Result<bool, _> = sqlx::query_scalar(
+            "SELECT has_schema_privilege(current_user,'identity','USAGE')
+             AND EXISTS (
+                 SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+                 WHERE n.nspname='identity'
+                 AND p.proname='prune_delivered_cache_invalidations' AND p.pronargs=0
+                 AND p.prosecdef AND pg_get_userbyid(p.proowner)='rsuite_catalog_owner'
+                 AND p.proconfig=ARRAY['search_path=pg_catalog']
+                 AND has_function_privilege(current_user,p.oid,'EXECUTE')
+                 AND NOT has_function_privilege(current_user,p.oid,'EXECUTE WITH GRANT OPTION'))
+             AND NOT EXISTS (
+                 SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                 WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema'
+                 AND CASE WHEN c.relkind IN ('r','p','v','m','f') THEN
+                     has_table_privilege(current_user,c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+                     OR has_any_column_privilege(current_user,c.oid,'SELECT,INSERT,UPDATE,REFERENCES')
+                 WHEN c.relkind='S' THEN
+                     has_sequence_privilege(current_user,c.oid,'USAGE,SELECT,UPDATE')
+                 ELSE false END)
+             AND NOT EXISTS (
+                 SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+                 WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema'
+                 AND NOT (n.nspname='identity'
+                     AND p.proname='prune_delivered_cache_invalidations' AND p.pronargs=0)
+                 AND has_function_privilege(current_user,p.oid,'EXECUTE'))",
+        )
+        .fetch_one(&pool)
+        .await;
+        if !matches!(allowed, Ok(true)) {
+            pool.close().await;
+            return Err(CatalogError::WrongIdentity);
+        }
+        Ok(Self(pool))
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.0
+    }
+}
+
 /// Dedicated offline issuance identity; no direct access to secret tables.
 pub struct IssuerCatalogPool(PgPool);
 
