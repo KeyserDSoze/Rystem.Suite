@@ -312,14 +312,24 @@ fn summary_statement(columns: &str) -> String {
 /// This establishes membership selection, not application/license authorization.
 pub struct PgOrganizationSummaryReader {
     pool: PgPool,
-    cache: DataCache,
+    cache: Option<DataCache>,
 }
 
 impl PgOrganizationSummaryReader {
     pub fn new(catalog: &CatalogPool, cache: DataCache) -> Self {
         Self {
             pool: catalog.pool().clone(),
-            cache,
+            cache: Some(cache),
+        }
+    }
+
+    /// Explicit catalog-only mode for optional display metadata. No cache I/O.
+    /// The caller decides whether an unavailable cache justifies this fallback;
+    /// invalid configuration must not silently select it.
+    pub fn without_cache(catalog: &CatalogPool) -> Self {
+        Self {
+            pool: catalog.pool().clone(),
+            cache: None,
         }
     }
 
@@ -328,12 +338,8 @@ impl PgOrganizationSummaryReader {
         principal: PrincipalId,
         org: OrganizationId,
     ) -> Result<Option<OrganizationSummary>, RepoError> {
-        self.get_with_lookup(
-            SummarySubject::Principal(principal),
-            org,
-            |key| async move { self.cache.get(&key).await.ok().flatten() },
-        )
-        .await
+        self.get_for_subject(SummarySubject::Principal(principal), org)
+            .await
     }
 
     /// The caller selects the audience from trusted transport configuration,
@@ -349,12 +355,24 @@ impl PgOrganizationSummaryReader {
             Err(AuthError::InvalidSession) => return Ok(None),
             Err(_) => return Err(RepoError::Unavailable),
         };
-        self.get_with_lookup(
-            SummarySubject::Session(digest, audience),
-            org,
-            |key| async move { self.cache.get(&key).await.ok().flatten() },
-        )
-        .await
+        self.get_for_subject(SummarySubject::Session(digest, audience), org)
+            .await
+    }
+
+    async fn get_for_subject(
+        &self,
+        subject: SummarySubject,
+        org: OrganizationId,
+    ) -> Result<Option<OrganizationSummary>, RepoError> {
+        match &self.cache {
+            Some(cache) => {
+                self.get_with_lookup(subject, org, |key| async move {
+                    cache.get(&key).await.ok().flatten()
+                })
+                .await
+            }
+            None => self.authoritative_summary(&subject, org).await,
+        }
     }
 
     async fn get_with_lookup<F, Fut>(
@@ -383,6 +401,14 @@ impl PgOrganizationSummaryReader {
             }
         }
 
+        self.authoritative_summary(&subject, org).await
+    }
+
+    async fn authoritative_summary(
+        &self,
+        subject: &SummarySubject,
+        org: OrganizationId,
+    ) -> Result<Option<OrganizationSummary>, RepoError> {
         // Reauthorize and read payload and revision in ONE authoritative snapshot.
         // Never label metadata obtained later with the revision from the first query.
         let statement = summary_statement("o.summary_revision,o.slug,o.display_name");
@@ -400,12 +426,11 @@ impl PgOrganizationSummaryReader {
         };
         let revision = CacheRevision::new(revision).map_err(|_| RepoError::CorruptData)?;
         let summary = OrganizationSummary::parse(&slug, &name)?;
-        let payload = summary.encode(org, revision)?;
-        let ttl = CacheTtl::new(60).map_err(|_| RepoError::CorruptData)?;
-        let _ = self
-            .cache
-            .put(&summary_key(org, revision)?, &payload, ttl)
-            .await;
+        if let Some(cache) = &self.cache {
+            let payload = summary.encode(org, revision)?;
+            let ttl = CacheTtl::new(60).map_err(|_| RepoError::CorruptData)?;
+            let _ = cache.put(&summary_key(org, revision)?, &payload, ttl).await;
+        }
         Ok(Some(summary))
     }
 
