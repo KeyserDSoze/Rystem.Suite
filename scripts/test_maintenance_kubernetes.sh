@@ -24,22 +24,24 @@ trap cleanup EXIT
 GOBIN="$tmp/bin" go install sigs.k8s.io/kind@v0.29.0
 kind create cluster --name "$cluster" --image kindest/node:v1.33.1 --kubeconfig "$KUBECONFIG" --wait 120s
 
-# Loopback-only disposable registry: use a real manifest digest, not a tag.
-# Containerd node alias follows the official kind local-registry pattern.
+# Loopback-only host registry, reachable from the node over its private
+# Docker network. Avoid relying on containerd's localhost mirror discovery.
 docker run -d --name "$registry" --network kind -p 127.0.0.1::5000 registry:2.8.3 >/dev/null
 reg_port="$(docker port "$registry" 5000/tcp | sed 's/.*://')"
-registry_dir="/etc/containerd/certs.d/localhost:$reg_port"
+registry_ip="$(docker inspect --format '{{(index .NetworkSettings.Networks "kind").IPAddress}}' "$registry")"
+test -n "$registry_ip"
 node="$cluster-control-plane"
-docker exec "$node" mkdir -p "$registry_dir"
-printf '[host."http://%s:5000"]\n' "$registry" | docker exec -i "$node" cp /dev/stdin "$registry_dir/hosts.toml"
 image_repo="localhost:$reg_port/rsuite/cache-maintenance"
+cluster_image_repo="$registry_ip:5000/rsuite/cache-maintenance"
 docker build -f docker/Dockerfile.cache-maintenance -t "$image_repo:fixture" .
 docker push "$image_repo:fixture"
 image_ref="$(docker image inspect --format '{{index .RepoDigests 0}}' "$image_repo:fixture")"
 digest="${image_ref##*@}"
 [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-# Pre-pull so the actual job's 30-second budget measures startup and execution.
-docker exec "$node" crictl pull "$image_repo@$digest"
+# Pre-pull the exact manifest into the Kubernetes runtime namespace via the
+# private HTTP registry; this is fixture-only. The chart uses IfNotPresent.
+docker exec "$node" ctr --namespace k8s.io images pull --plain-http "$cluster_image_repo@$digest"
+docker exec "$node" crictl inspecti "$cluster_image_repo@$digest" >/dev/null
 
 kubectl create namespace database
 kubectl create namespace retention
@@ -121,7 +123,7 @@ test "$(bootstrap r_suite_shared -c 'SHOW ssl')" = on
 # disposable jobs in the isolated cluster.
 chart=infra/kubernetes/charts/cache-maintenance
 helm upgrade --install retention "$chart" --namespace retention \
-  --set enabled=true --set-string image.repository="$image_repo" --set-string image.digest="$digest" \
+  --set enabled=true --set-string image.repository="$cluster_image_repo" --set-string image.digest="$digest" \
   --set-string secretName=retention-credential --set-string postgres.namespace=database \
   --set-string postgres.podLabels.app=fixture-postgres --set-string dns.namespace=kube-system \
   --set-string dns.podLabels.k8s-app=kube-dns
