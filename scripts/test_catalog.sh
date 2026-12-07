@@ -809,3 +809,69 @@ cargo test --locked -p r-i-infrastructure --lib principals::summary_race_contrac
 # The read-through fixture stops the dedicated cache; keep it last.
 export R_SUITE_SUMMARY_TEST_ADMIN_URL="redis://:worker-cache-admin-fixture@127.0.0.1:$valkey_port/0"
 cargo test --locked -p r-i-infrastructure --test summary_cache_contract member_summary_reads_are_revision_scoped_and_fail_closed -- --ignored --exact
+
+
+# TLS trust matrix runs after all plaintext catalog and Valkey contracts.
+# The certificates, URLs and passwords are disposable fixture material only.
+tls_dir="$(mktemp -d)"
+chmod 700 "$tls_dir"
+for ca in trusted unrelated; do
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -sha256 \
+    -subj "/CN=R-Suite fixture $ca CA" \
+    -addext 'basicConstraints=critical,CA:TRUE' \
+    -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+    -keyout "$tls_dir/$ca.key" -out "$tls_dir/$ca.pem" 2>/dev/null
+done
+openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost \
+  -keyout "$tls_dir/server.key" -out "$tls_dir/server.csr" 2>/dev/null
+printf '%s\n' 'basicConstraints=critical,CA:FALSE' 'keyUsage=critical,digitalSignature,keyEncipherment' 'extendedKeyUsage=serverAuth' 'subjectAltName=DNS:localhost' > "$tls_dir/server.ext"
+openssl x509 -req -in "$tls_dir/server.csr" -CA "$tls_dir/trusted.pem" \
+  -CAkey "$tls_dir/trusted.key" -CAcreateserial -days 1 -sha256 \
+  -extfile "$tls_dir/server.ext" -out "$tls_dir/server.pem" 2>/dev/null
+docker cp "$tls_dir/server.pem" "$cid:/var/lib/postgresql/data/maintenance.crt"
+docker cp "$tls_dir/server.key" "$cid:/var/lib/postgresql/data/maintenance.key"
+docker exec -u 0 "$cid" chown postgres:postgres /var/lib/postgresql/data/maintenance.crt /var/lib/postgresql/data/maintenance.key
+docker exec -u 0 "$cid" chmod 600 /var/lib/postgresql/data/maintenance.key
+tls_bootstrap_sql() {
+  docker exec -e PGPASSWORD=fixture-bootstrap-only -e PGSSLMODE=disable "$cid" \
+    psql -h 127.0.0.1 -U postgres -d r_suite_shared -v ON_ERROR_STOP=1 -Atqc "$1"
+}
+tls_bootstrap_sql "ALTER SYSTEM SET ssl_cert_file = 'maintenance.crt'"
+tls_bootstrap_sql "ALTER SYSTEM SET ssl_key_file = 'maintenance.key'"
+tls_bootstrap_sql "ALTER SYSTEM SET ssl = 'on'"
+test "$(tls_bootstrap_sql 'SELECT pg_reload_conf()')" = t
+for i in {1..20}; do
+  if [ "$(tls_bootstrap_sql 'SHOW ssl')" = on ]; then break; fi
+  sleep 1
+done
+test "$(tls_bootstrap_sql 'SHOW ssl')" = on
+
+tls_org="$(lifecycle_owner_sql 'SELECT gen_random_uuid()')"
+catalog_sql "INSERT INTO identity.organizations(id,slug,display_name) VALUES('$tls_org','maintenance-tls-fixture','TLS')"
+lifecycle_owner_sql "INSERT INTO identity.cache_invalidation_outbox(organization_id,application,namespace,resource_id,generation,delivered_at)
+VALUES('$tls_org','identity','organization-summary','$tls_org',1,clock_timestamp()-interval '8 days'),
+('$tls_org','identity','organization-summary','$tls_org',1,clock_timestamp())"
+tls_fixture_url="postgres://rsuite_catalog_maintenance:fixture-maintenance-only"
+write_tls_url() {
+  local name="$1" host="$2" mode="$3" ca="$4"
+  (umask 077; printf '%s\n' "$tls_fixture_url@$host:$port/r_suite_shared?sslmode=$mode&sslrootcert=$ca" > "$tls_dir/$name.url")
+}
+write_tls_url valid localhost verify-full "$tls_dir/trusted.pem"
+write_tls_url wrong-host 127.0.0.1 verify-full "$tls_dir/trusted.pem"
+write_tls_url wrong-ca localhost verify-full "$tls_dir/unrelated.pem"
+write_tls_url missing-ca localhost verify-full "$tls_dir/missing.pem"
+write_tls_url plaintext localhost disable "$tls_dir/trusted.pem"
+for name in wrong-host wrong-ca missing-ca plaintext; do
+  reject_start env -u R_SUITE_CACHE_MAINTENANCE_MODE \
+    R_SUITE_CACHE_MAINTENANCE_URL_FILE="$tls_dir/$name.url" "$maintenance_bin"
+  test "$(worker_sql "SELECT count(*) FROM identity.cache_invalidation_outbox WHERE organization_id='$tls_org'")" = 3
+done
+tls_maintenance_run() {
+  timeout 25 env -u R_SUITE_CACHE_MAINTENANCE_MODE \
+    R_SUITE_CACHE_MAINTENANCE_URL_FILE="$tls_dir/valid.url" "$maintenance_bin"
+}
+test "$(tls_maintenance_run)" = 'cache invalidations pruned: 1'
+test "$(tls_maintenance_run)" = 'cache invalidations pruned: 0'
+test "$(worker_sql "SELECT count(*) FILTER(WHERE delivered_at IS NULL),count(*) FILTER(WHERE delivered_at IS NOT NULL) FROM identity.cache_invalidation_outbox WHERE organization_id='$tls_org'")" = '1|1'
+test "$(lifecycle_owner_sql "SELECT count(*) FROM $audit_table WHERE event_id=$remedy_event")" = 1
+echo "Real PostgreSQL verified TLS maintenance trust matrix passed."
