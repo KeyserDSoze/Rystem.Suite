@@ -56,7 +56,9 @@ async fn run() -> Result<i64, ()> {
     let path = env::var_os("R_SUITE_CACHE_MAINTENANCE_URL_FILE").ok_or(())?;
     // The secret path is trusted local deployment configuration, not request input.
     let url = read_url(Path::new(&path))?;
-    let maintenance = MaintenanceCatalogPool::connect(&url).await.map_err(|_| ())?;
+    let maintenance = MaintenanceCatalogPool::connect(&url)
+        .await
+        .map_err(|_| ())?;
     let mut tx = maintenance.pool().begin().await.map_err(|_| ())?;
     sqlx::query("SET LOCAL statement_timeout = '5s'")
         .execute(&mut *tx)
