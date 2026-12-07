@@ -1,5 +1,5 @@
-//! Offline one-shot retention command. Never share its credential with a host or worker.
-use r_suite_postgres::OwnerCatalogPool;
+//! Offline one-shot retention command. Dedicated retention-only login, never catalog owner.
+use r_suite_postgres::MaintenanceCatalogPool;
 use std::{env, fs, io::Read, path::Path, process::ExitCode, time::Duration};
 
 const MAX_URL_BYTES: usize = 4096;
@@ -53,11 +53,11 @@ fn read_url(path: &Path) -> Result<String, ()> {
 }
 
 async fn run() -> Result<i64, ()> {
-    let path = env::var_os("R_SUITE_CACHE_MAINTENANCE_OWNER_URL_FILE").ok_or(())?;
+    let path = env::var_os("R_SUITE_CACHE_MAINTENANCE_URL_FILE").ok_or(())?;
     // The secret path is trusted local deployment configuration, not request input.
     let url = read_url(Path::new(&path))?;
-    let owner = OwnerCatalogPool::connect(&url).await.map_err(|_| ())?;
-    let mut tx = owner.pool().begin().await.map_err(|_| ())?;
+    let maintenance = MaintenanceCatalogPool::connect(&url).await.map_err(|_| ())?;
+    let mut tx = maintenance.pool().begin().await.map_err(|_| ())?;
     sqlx::query("SET LOCAL statement_timeout = '5s'")
         .execute(&mut *tx)
         .await
@@ -70,6 +70,6 @@ async fn run() -> Result<i64, ()> {
         return Err(());
     }
     tx.commit().await.map_err(|_| ())?;
-    owner.pool().close().await;
+    maintenance.pool().close().await;
     Ok(count)
 }
