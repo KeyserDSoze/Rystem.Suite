@@ -76,10 +76,11 @@ operational alerting remain separate gates.
 The `maintenance-kubernetes` CI job invokes
 `bash scripts/test_maintenance_kubernetes.sh`. It creates a uniquely named
 kind v0.29.0 cluster with Kubernetes v1.33.1, a private temporary kubeconfig
-and a loopback-only fixture registry (the node alias follows the official
-kind local-registry pattern: https://kind.sigs.k8s.io/docs/user/local-registry/).
-It builds and pushes only to that disposable registry and pre-pulls the
-actual manifest digest before the bounded job runs. Go, Docker, kubectl,
+and a fixture registry published only on host loopback. It builds and
+pushes only to that disposable registry; the kind node pre-pulls the exact
+manifest digest using the registry's private Docker-network address and
+checks that CRI recognizes it before the bounded job runs. The local HTTP
+registry is fixture-only, not a production registry configuration. Go, Docker, kubectl,
 Helm and OpenSSL are runner prerequisites.
 
 A fixture PostgreSQL 17.12 pod applies the repository's immutable shared
@@ -100,3 +101,28 @@ network-policy enforcement or target AKS behavior. A CNI-specific network
 test, actual secret provider, signed/reviewed images and target-cluster
 activation remain separate deployment gates. No external registry push,
 cloud resource or production deployment is performed.
+
+
+## Actual NetworkPolicy enforcement fixture (#180)
+
+A separate `maintenance-network` CI job invokes
+`bash scripts/test_maintenance_network.sh`. It creates an isolated kind
+v0.29.0 / Kubernetes v1.33.1 cluster with the default CNI disabled and
+installs the Calico v3.30.3 release manifest pinned to commit
+`3302e8bfd48e6375013d1d79ccb2c693306400a9`. This is a privileged
+test-only CNI, not the selection of a production networking stack.
+The script renders only the chart NetworkPolicy (no CronJob, Secret,
+or real database), with explicit fixture namespaces and pod labels.
+
+Synthetic listeners are reachable on TCP 5432 and 8080 before policy.
+After convergence, selected maintenance-label pods must reach only the
+database-label peer on TCP 5432 and cluster DNS (resolution and TCP 53).
+The same peer's TCP 8080, wrong label, wrong namespace and ingress from
+an unrestricted control pod must be blocked. The control pod must still
+reach the denied egress targets. Deleting the policy must restore all
+baseline connections. Tests distinguish a socket result from a failed
+kubectl exec; no broken endpoint is accepted as evidence of denial.
+No cloud resources, real credentials or target-cluster configuration are
+used. This demonstrates behavior only on the tested CNI; production
+network-policy enforcement and additive policies still require separate
+review and target-cluster testing.
