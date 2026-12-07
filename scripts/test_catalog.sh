@@ -732,6 +732,7 @@ maintenance_secret="$maintenance_dir/maintenance-url"
 runtime_secret="$maintenance_dir/runtime-url"
 worker_secret="$maintenance_dir/worker-url"
 (umask 077; printf '%s\n' "$R_SUITE_TEST_MIGRATION_URL" > "$owner_secret"; printf '%s\n' "$R_SUITE_TEST_CATALOG_URL" > "$runtime_secret"; printf '%s\n' "$R_SUITE_TEST_WORKER_CATALOG_URL" > "$worker_secret"; printf '%s\n' "postgres://rsuite_catalog_maintenance:fixture-maintenance-only@127.0.0.1:$port/r_suite_shared?sslmode=disable" > "$maintenance_secret")
+export R_SUITE_CACHE_MAINTENANCE_MODE=development
 reject_start env -u R_SUITE_CACHE_MAINTENANCE_URL_FILE "$maintenance_bin"
 reject_start env R_SUITE_CACHE_MAINTENANCE_URL_FILE="$maintenance_dir" "$maintenance_bin"
 reject_start env R_SUITE_CACHE_MAINTENANCE_URL_FILE="$runtime_secret" "$maintenance_bin"
@@ -744,7 +745,10 @@ chmod 600 "$maintenance_secret"
 # Production is fail-closed; the disposable fixture explicitly opts into loopback plaintext.
 reject_start env -u R_SUITE_CACHE_MAINTENANCE_MODE R_SUITE_CACHE_MAINTENANCE_URL_FILE="$maintenance_secret" "$maintenance_bin"
 reject_start env R_SUITE_CACHE_MAINTENANCE_MODE=unknown R_SUITE_CACHE_MAINTENANCE_URL_FILE="$maintenance_secret" "$maintenance_bin"
-export R_SUITE_CACHE_MAINTENANCE_MODE=development
+# A verified TLS request must not downgrade to the fixture's plaintext server.
+tls_secret="$maintenance_dir/tls-url"
+(umask 077; sed 's/sslmode=disable/sslmode=verify-full/' "$maintenance_secret" > "$tls_secret")
+reject_start env R_SUITE_CACHE_MAINTENANCE_MODE=tls R_SUITE_CACHE_MAINTENANCE_URL_FILE="$tls_secret" "$maintenance_bin"
 reject_start env R_SUITE_CACHE_MAINTENANCE_URL_FILE="$maintenance_secret" "$maintenance_bin" unexpected
 maintenance_org="$(lifecycle_owner_sql "SELECT gen_random_uuid()")"
 catalog_sql "INSERT INTO identity.organizations(id,slug,display_name) VALUES('$maintenance_org','cache-maintenance-fixture','Maintenance')"
