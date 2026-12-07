@@ -1,0 +1,90 @@
+{{- if .Values.enabled }}
+{{- include "maintenance.validate" . }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "maintenance.name" . }}
+  labels:
+    {{- include "maintenance.labels" . | nindent 4 }}
+spec:
+  schedule: "17 2 * * *"
+  timeZone: Etc/UTC
+  suspend: {{ .Values.suspend }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 30
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            {{- include "maintenance.labels" . | nindent 12 }}
+        spec:
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          initContainers:
+            - name: stage-credentials
+              image: {{ printf "%s@%s" .Values.image.repository .Values.image.digest | quote }}
+              imagePullPolicy: IfNotPresent
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  umask 077
+                  cp /run/source/maintenance.url /run/staged/maintenance.url
+                  cp /run/source/ca.pem /run/staged/ca.pem
+                  chmod 600 /run/staged/maintenance.url /run/staged/ca.pem
+              securityContext:
+                {{- include "maintenance.containerSecurity" . | nindent 16 }}
+              resources:
+                {{- include "maintenance.resources" . | nindent 16 }}
+              volumeMounts:
+                - name: source
+                  mountPath: /run/source
+                  readOnly: true
+                - name: staged
+                  mountPath: /run/staged
+          containers:
+            - name: maintenance
+              image: {{ printf "%s@%s" .Values.image.repository .Values.image.digest | quote }}
+              imagePullPolicy: IfNotPresent
+              env:
+                - name: R_SUITE_CACHE_MAINTENANCE_URL_FILE
+                  value: /run/rsuite/maintenance.url
+                - name: R_SUITE_CACHE_MAINTENANCE_MODE
+                  value: tls
+              securityContext:
+                {{- include "maintenance.containerSecurity" . | nindent 16 }}
+              resources:
+                {{- include "maintenance.resources" . | nindent 16 }}
+              volumeMounts:
+                - name: staged
+                  mountPath: /run/rsuite
+                  readOnly: true
+          volumes:
+            - name: source
+              secret:
+                secretName: {{ .Values.secretName | quote }}
+                defaultMode: 288
+                items:
+                  - key: maintenance.url
+                    path: maintenance.url
+                  - key: ca.pem
+                    path: ca.pem
+            - name: staged
+              emptyDir:
+                medium: Memory
+                sizeLimit: 1Mi
+{{- end }}
