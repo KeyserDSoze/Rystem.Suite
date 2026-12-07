@@ -33,3 +33,18 @@ PostgreSQL initializes new data volumes with SCRAM authentication for both host 
 The smoke suite checks restricted credentials, denied security namespace and configuration access, private network, and disposable data-cache recreation while security Valkey retains its state.
 
 Negative ACL/authentication smoke checks use `scripts/assert_valkey_denial.sh`: the CLI can return 0, 1 or 255 for protocol denials, so the helper checks the expected protocol error (`NOPERM`, `NOAUTH`, `WRONGPASS`) independently of these exit statuses, rejects successful replies and unexpected failures, and avoids logging raw diagnostic output. Python scaffold tests cover this behavior. An earlier smoke run stopped during the denial checks despite both Valkey services being healthy; the corrected real Compose smoke is still required before closing #157.
+
+
+## Isolated cache retention maintenance image (#177)
+
+Build from the repository root:
+
+```sh
+docker build -f docker/Dockerfile.cache-maintenance -t rsuite-cache-maintenance:local .
+```
+
+The independent multi-stage image builds the locked release maintenance binary with the pinned Rust toolchain, copies only that R-Suite executable into a Debian slim runtime with CA certificates, and runs as numeric UID/GID 10001:10001. It has no exposed ports, default credentials or development-mode override. It is not part of the default development Compose topology and is not an API/worker sidecar.
+
+A separately supervised invocation must use a read-only root filesystem, no Linux capabilities, no-new-privileges, bounded CPU/memory/PIDs and an external deadline. Mount only the dedicated maintenance URL secret and the required trusted CA read-only. The URL file must be accessible by UID 10001 and have no group/other permission bits; set `R_SUITE_CACHE_MAINTENANCE_URL_FILE` to the mounted path. The default TLS policy requires verify-full and the configured database hostname must match the certificate. Never mount catalog-owner credentials in the scheduled job. The command performs one bounded batch and exits. See the PostgreSQL README for role enrollment and operation semantics.
+
+The isolated Linux catalog CI builds this exact release image and runs it against the real TLS fixture. It checks non-root identity, entrypoint, no published ports, missing/owner credential denial, successful bounded retention, repeat execution and preservation of pending/recent rows and remediation audit. Host networking and synthetic fixture credentials are used only by the disposable test, not a recommended deployment configuration. Production image publication, immutable digest pinning, scheduler, network policy and secret-provider integration remain separate security-reviewed work.
