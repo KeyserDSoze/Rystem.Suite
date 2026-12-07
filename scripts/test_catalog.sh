@@ -741,6 +741,10 @@ reject_start env -u R_SUITE_CACHE_MAINTENANCE_URL_FILE R_SUITE_CACHE_MAINTENANCE
 chmod 644 "$maintenance_secret"
 reject_start env R_SUITE_CACHE_MAINTENANCE_URL_FILE="$maintenance_secret" "$maintenance_bin"
 chmod 600 "$maintenance_secret"
+# Production is fail-closed; the disposable fixture explicitly opts into loopback plaintext.
+reject_start env -u R_SUITE_CACHE_MAINTENANCE_MODE R_SUITE_CACHE_MAINTENANCE_URL_FILE="$maintenance_secret" "$maintenance_bin"
+reject_start env R_SUITE_CACHE_MAINTENANCE_MODE=unknown R_SUITE_CACHE_MAINTENANCE_URL_FILE="$maintenance_secret" "$maintenance_bin"
+export R_SUITE_CACHE_MAINTENANCE_MODE=development
 reject_start env R_SUITE_CACHE_MAINTENANCE_URL_FILE="$maintenance_secret" "$maintenance_bin" unexpected
 maintenance_org="$(lifecycle_owner_sql "SELECT gen_random_uuid()")"
 catalog_sql "INSERT INTO identity.organizations(id,slug,display_name) VALUES('$maintenance_org','cache-maintenance-fixture','Maintenance')"
