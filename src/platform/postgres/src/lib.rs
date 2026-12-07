@@ -1,6 +1,9 @@
 //! PostgreSQL shared catalog. Organization routing and domain repositories are separate features.
 
-use sqlx::{postgres::PgPoolOptions, PgPool};
+use sqlx::{
+    postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
+    PgPool,
+};
 use std::{error::Error, fmt, time::Duration};
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
@@ -99,12 +102,60 @@ impl OwnerCatalogPool {
     }
 }
 
+/// Transport policy for the isolated maintenance process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaintenanceTransport {
+    VerifiedTls,
+    DevelopmentLoopback,
+}
+
+fn maintenance_options(
+    url: &str,
+    transport: MaintenanceTransport,
+) -> Result<PgConnectOptions, CatalogError> {
+    let options: PgConnectOptions = url
+        .parse()
+        .map_err(|_| CatalogError::InvalidConfiguration)?;
+    let host = options.get_host();
+    if options.get_socket().is_some() || host.is_empty() || host.starts_with('/') {
+        return Err(CatalogError::InvalidConfiguration);
+    }
+    let allowed = match transport {
+        MaintenanceTransport::VerifiedTls => {
+            matches!(options.get_ssl_mode(), PgSslMode::VerifyFull)
+        }
+        MaintenanceTransport::DevelopmentLoopback => {
+            matches!(options.get_ssl_mode(), PgSslMode::Disable)
+                && host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }
+    };
+    if !allowed {
+        return Err(CatalogError::InvalidConfiguration);
+    }
+    Ok(options)
+}
+
 /// Explicitly enrolled retention-only login; no owner or general catalog access.
 pub struct MaintenanceCatalogPool(PgPool);
 
 impl MaintenanceCatalogPool {
-    pub async fn connect(url: &str) -> Result<Self, CatalogError> {
-        let pool = connect_checked(url, PoolConfig::new(1)?, "rsuite_catalog_maintenance").await?;
+    pub async fn connect(
+        url: &str,
+        transport: MaintenanceTransport,
+    ) -> Result<Self, CatalogError> {
+        // Use the very same parsed options checked by the transport policy.
+        let options = maintenance_options(url, transport)?;
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect_with(options)
+            .await
+            .map_err(|_| CatalogError::Connection)?;
+        let pool = validate_catalog_identity(pool, "rsuite_catalog_maintenance").await?;
         // Check effective privileges, including implicit PUBLIC and column grants.
         // This is a startup contract, not continuous ACL enforcement.
         let allowed: Result<bool, _> = sqlx::query_scalar(
@@ -188,6 +239,10 @@ async fn connect_checked(
         .connect(url)
         .await
         .map_err(|_| CatalogError::Connection)?;
+    validate_catalog_identity(pool, role).await
+}
+
+async fn validate_catalog_identity(pool: PgPool, role: &str) -> Result<PgPool, CatalogError> {
     // NOINHERIT is not enough: a membership can still permit SET ROLE.
     // The catalog owner may migrate; the runtime must never own objects
     // or hold database/schema DDL privileges. Treat any drift as denial.
@@ -248,7 +303,6 @@ pub mod application_access;
 pub mod subscriptions;
 
 pub mod licenses;
-
 
 #[cfg(test)]
 mod maintenance_transport_contract {
