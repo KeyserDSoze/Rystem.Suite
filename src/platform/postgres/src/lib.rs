@@ -143,10 +143,7 @@ fn maintenance_options(
 pub struct MaintenanceCatalogPool(PgPool);
 
 impl MaintenanceCatalogPool {
-    pub async fn connect(
-        url: &str,
-        transport: MaintenanceTransport,
-    ) -> Result<Self, CatalogError> {
+    pub async fn connect(url: &str, transport: MaintenanceTransport) -> Result<Self, CatalogError> {
         // Use the very same parsed options checked by the transport policy.
         let options = maintenance_options(url, transport)?;
         let pool = PgPoolOptions::new()
