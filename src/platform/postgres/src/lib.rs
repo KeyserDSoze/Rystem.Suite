@@ -248,3 +248,33 @@ pub mod application_access;
 pub mod subscriptions;
 
 pub mod licenses;
+
+
+#[cfg(test)]
+mod maintenance_transport_contract {
+    use super::*;
+
+    #[test]
+    fn maintenance_transport_requires_verified_tls_or_explicit_loopback() {
+        let options = |host: &str, mode: &str, transport| {
+            maintenance_options(
+                &format!("postgres://rsuite_catalog_maintenance:fixture@{host}/r_suite_shared?sslmode={mode}"),
+                transport,
+            )
+        };
+        let tls = MaintenanceTransport::VerifiedTls;
+        let dev = MaintenanceTransport::DevelopmentLoopback;
+        assert!(options("db.example.test", "verify-full", tls).is_ok());
+        for mode in ["disable", "allow", "prefer", "require", "verify-ca"] {
+            assert!(options("db.example.test", mode, tls).is_err());
+            assert!(options("127.0.0.1", mode, tls).is_err());
+        }
+        assert!(options("127.0.0.1", "disable", dev).is_ok());
+        assert!(options("[::1]", "disable", dev).is_ok());
+        assert!(options("localhost", "disable", dev).is_err());
+        assert!(options("192.0.2.1", "disable", dev).is_err());
+        assert!(options("127.0.0.1", "prefer", dev).is_err());
+        assert!(options("%2Ftmp", "verify-full", tls).is_err());
+        assert!(options("%2Ftmp", "disable", dev).is_err());
+    }
+}
