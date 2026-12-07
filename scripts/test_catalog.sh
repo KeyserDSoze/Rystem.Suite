@@ -26,9 +26,9 @@ cleanup() {
     docker rm -f "$valkey_cid" >/dev/null 2>&1 || true
   fi
   if [ -n "${secret_dir:-}" ]; then rm -rf "$secret_dir"; fi
+  if [ -n "${maintenance_container:-}" ]; then docker rm -f "$maintenance_container" >/dev/null 2>&1 || true; fi
   if [ -n "${tls_dir:-}" ]; then rm -rf "$tls_dir"; fi
   if [ -n "${maintenance_dir:-}" ]; then rm -rf "$maintenance_dir"; fi
-  if [ -n "${maintenance_container:-}" ]; then docker rm -f "$maintenance_container" >/dev/null 2>&1 || true; fi
   if [ -n "${maintenance_image:-}" ]; then docker image rm "$maintenance_image" >/dev/null 2>&1 || true; fi
   return "$status"
 }
@@ -904,15 +904,22 @@ maintenance_docker() {
     --read-only --cap-drop ALL --security-opt no-new-privileges:true \
     --pids-limit 32 --memory 128m --cpus 1 "$@"
 }
+# The successful container receives only its own DSN and CA, never the owner file.
+maintenance_ca_mount=(--mount "type=bind,src=$mount_dir/ca.pem,dst=/run/rsuite/ca.pem,readonly")
 for secret in missing.url owner.url; do
   rc=0
-  maintenance_docker --mount "type=bind,src=$mount_dir,dst=/run/rsuite,readonly" \
-    -e "R_SUITE_CACHE_MAINTENANCE_URL_FILE=/run/rsuite/$secret" "$maintenance_image" || rc=$?
+  credential_mount=()
+  if [ "$secret" = owner.url ]; then
+    credential_mount=(--mount "type=bind,src=$mount_dir/owner.url,dst=/run/rsuite/maintenance.url,readonly")
+  fi
+  maintenance_docker "${maintenance_ca_mount[@]}" "${credential_mount[@]}" \
+    -e R_SUITE_CACHE_MAINTENANCE_URL_FILE=/run/rsuite/maintenance.url "$maintenance_image" || rc=$?
   test "$rc" = 1
   test "$(worker_sql "SELECT count(*) FROM identity.cache_invalidation_outbox WHERE organization_id='$tls_org'")" = 3
 done
 container_run() {
-  maintenance_docker --mount "type=bind,src=$mount_dir,dst=/run/rsuite,readonly" \
+  maintenance_docker "${maintenance_ca_mount[@]}" \
+    --mount "type=bind,src=$mount_dir/maintenance.url,dst=/run/rsuite/maintenance.url,readonly" \
     -e R_SUITE_CACHE_MAINTENANCE_URL_FILE=/run/rsuite/maintenance.url "$maintenance_image"
 }
 test "$(container_run)" = 'cache invalidations pruned: 1'
