@@ -5,6 +5,7 @@ use r_i_infrastructure::{
 };
 use r_suite_cache::data::{
     CacheApplication, CacheKey, CachePayload, CacheRevision, CacheScope, CacheTtl, DataCache,
+    DataCacheError,
 };
 use r_suite_postgres::{CatalogPool, OwnerCatalogPool, PoolConfig};
 
@@ -255,12 +256,14 @@ async fn member_summary_reads_are_revision_scoped_and_fail_closed() {
         .query_async(&mut conn)
         .await;
     assert!(cache.get(&current).await.is_err());
-    assert!(DataCache::connect(
-        &std::env::var("R_SUITE_CACHE_WORKER_VALKEY_URL").unwrap(),
-        true,
-    )
-    .await
-    .is_err());
+    assert!(matches!(
+        DataCache::connect(
+            &std::env::var("R_SUITE_CACHE_WORKER_VALKEY_URL").unwrap(),
+            true,
+        )
+        .await,
+        Err(DataCacheError::Unavailable)
+    ));
     assert_eq!(
         reader
             .get(member, org)
