@@ -69,3 +69,34 @@ image publication, actual Secret installation, schedule activation or production
 deployment is performed by CI. Admission, secret-provider integration,
 network enforcement, actual pod startup/permissions, image review and
 operational alerting remain separate gates.
+
+
+## Disposable Kubernetes integration (#179)
+
+The `maintenance-kubernetes` CI job invokes
+`bash scripts/test_maintenance_kubernetes.sh`. It creates a uniquely named
+kind v0.29.0 cluster with Kubernetes v1.33.1, a private temporary kubeconfig
+and a loopback-only fixture registry (the node alias follows the official
+kind local-registry pattern: https://kind.sigs.k8s.io/docs/user/local-registry/).
+It builds and pushes only to that disposable registry and pre-pulls the
+actual manifest digest before the bounded job runs. Go, Docker, kubectl,
+Helm and OpenSSL are runner prerequisites.
+
+A fixture PostgreSQL 17.12 pod applies the repository's immutable shared
+SQL migrations as catalog owner, explicitly enrolls the maintenance role,
+and enables TLS with a short-lived CA and a service DNS certificate. The
+separate catalog CI covers SQLx migration bookkeeping. No real credentials
+or production certificate material are used. The chart is installed in a
+namespace enforcing Kubernetes Pod Security Restricted. It stays suspended;
+manual disposable jobs test missing Secret key, owner identity rejection,
+successful one-row retention and a repeat no-op. Success requires real
+init-container exit status, main-container success, retained pending/recent
+rows and the still-suspended CronJob. Cleanup removes only the named fixture
+cluster, local registry, fixture image and temporary files.
+
+The default kind CNI does not enforce NetworkPolicy. This test exercises
+manifest admission, actual Secret projection/staging and runtime TLS, not
+network-policy enforcement or target AKS behavior. A CNI-specific network
+test, actual secret provider, signed/reviewed images and target-cluster
+activation remain separate deployment gates. No external registry push,
+cloud resource or production deployment is performed.
