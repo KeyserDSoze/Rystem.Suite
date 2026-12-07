@@ -9,6 +9,7 @@ app.kubernetes.io/instance: {{ .Release.Name | quote }}
 {{- end -}}
 
 {{- define "maintenance.validate" -}}
+{{- if not (kindIs "bool" .Values.enabled) -}}{{ fail "enabled must be boolean" }}{{- end -}}
 {{- if not (kindIs "bool" .Values.suspend) -}}{{ fail "suspend must be boolean" }}{{- end -}}
 {{- if not (kindIs "bool" .Values.activationApproved) -}}{{ fail "activationApproved must be boolean" }}{{- end -}}
 {{- if and (not .Values.suspend) (not .Values.activationApproved) -}}{{ fail "unsuspending requires explicit activationApproved=true after review" }}{{- end -}}
