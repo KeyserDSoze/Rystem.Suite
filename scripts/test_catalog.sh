@@ -28,6 +28,8 @@ cleanup() {
   if [ -n "${secret_dir:-}" ]; then rm -rf "$secret_dir"; fi
   if [ -n "${tls_dir:-}" ]; then rm -rf "$tls_dir"; fi
   if [ -n "${maintenance_dir:-}" ]; then rm -rf "$maintenance_dir"; fi
+  if [ -n "${maintenance_container:-}" ]; then docker rm -f "$maintenance_container" >/dev/null 2>&1 || true; fi
+  if [ -n "${maintenance_image:-}" ]; then docker image rm "$maintenance_image" >/dev/null 2>&1 || true; fi
   return "$status"
 }
 trap cleanup EXIT
@@ -875,3 +877,46 @@ test "$(tls_maintenance_run)" = 'cache invalidations pruned: 0'
 test "$(worker_sql "SELECT count(*) FILTER(WHERE delivered_at IS NULL),count(*) FILTER(WHERE delivered_at IS NOT NULL) FROM identity.cache_invalidation_outbox WHERE organization_id='$tls_org'")" = '1|1'
 test "$(lifecycle_owner_sql "SELECT count(*) FROM $audit_table WHERE event_id=$remedy_event")" = 1
 echo "Real PostgreSQL verified TLS maintenance trust matrix passed."
+
+
+# Exercise the release container against the same verified TLS fixture.
+# Host networking is ONLY for this isolated Linux integration test.
+maintenance_image="rsuite-cache-maintenance:ci-${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}"
+maintenance_container="rsuite-cache-maintenance-ci-${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}"
+docker build -f docker/Dockerfile.cache-maintenance -t "$maintenance_image" .
+test "$(docker image inspect --format '{{.Config.User}}' "$maintenance_image")" = '10001:10001'
+test "$(docker image inspect --format '{{json .Config.Entrypoint}}' "$maintenance_image")" = '["/usr/local/bin/r-suite-cache-maintenance"]'
+test "$(docker image inspect --format '{{json .Config.ExposedPorts}}' "$maintenance_image")" = null
+mount_dir="$tls_dir/container-secrets"
+mkdir -m 755 "$mount_dir"
+cp "$tls_dir/trusted.pem" "$mount_dir/ca.pem"
+chmod 644 "$mount_dir/ca.pem"
+(umask 077
+  printf '%s\n' "$tls_fixture_url@localhost:$port/r_suite_shared?sslmode=verify-full&sslrootcert=/run/rsuite/ca.pem" > "$mount_dir/maintenance.url"
+  printf '%s\n' "postgres://rsuite_catalog_owner:fixture-owner-only@localhost:$port/r_suite_shared?sslmode=verify-full&sslrootcert=/run/rsuite/ca.pem" > "$mount_dir/owner.url"
+)
+# Match the image's fixed numeric UID; the outer temporary directory is private.
+sudo chown 10001:10001 "$mount_dir/maintenance.url" "$mount_dir/owner.url"
+lifecycle_owner_sql "INSERT INTO identity.cache_invalidation_outbox(organization_id,application,namespace,resource_id,generation,delivered_at)
+VALUES('$tls_org','identity','organization-summary','$tls_org',1,clock_timestamp()-interval '8 days')"
+maintenance_docker() {
+  timeout 30 docker run --rm --name "$maintenance_container" --network host \
+    --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+    --pids-limit 32 --memory 128m --cpus 1 "$@"
+}
+for secret in missing.url owner.url; do
+  rc=0
+  maintenance_docker --mount "type=bind,src=$mount_dir,dst=/run/rsuite,readonly" \
+    -e "R_SUITE_CACHE_MAINTENANCE_URL_FILE=/run/rsuite/$secret" "$maintenance_image" || rc=$?
+  test "$rc" = 1
+  test "$(worker_sql "SELECT count(*) FROM identity.cache_invalidation_outbox WHERE organization_id='$tls_org'")" = 3
+done
+container_run() {
+  maintenance_docker --mount "type=bind,src=$mount_dir,dst=/run/rsuite,readonly" \
+    -e R_SUITE_CACHE_MAINTENANCE_URL_FILE=/run/rsuite/maintenance.url "$maintenance_image"
+}
+test "$(container_run)" = 'cache invalidations pruned: 1'
+test "$(container_run)" = 'cache invalidations pruned: 0'
+test "$(worker_sql "SELECT count(*) FILTER(WHERE delivered_at IS NULL),count(*) FILTER(WHERE delivered_at IS NOT NULL) FROM identity.cache_invalidation_outbox WHERE organization_id='$tls_org'")" = '1|1'
+test "$(lifecycle_owner_sql "SELECT count(*) FROM $audit_table WHERE event_id=$remedy_event")" = 1
+echo "Isolated least-privilege maintenance release container verified over TLS."
