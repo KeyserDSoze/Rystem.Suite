@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 chart=infra/kubernetes/charts/cache-maintenance
 helm lint "$chart"
 test -z "$(helm template retention "$chart")"
-opts=(--set enabled=true --set-string image.repository=registry.example.invalid/rsuite/cache-maintenance --set-string image.digest=sha256:$(printf 'a%.0s' {1..64}) --set-string secretName=retention-credential --set-string postgres.namespace=database --set-string postgres.podLabels.cnpg\.io/cluster=shared --set-string dns.namespace=kube-system --set-string dns.podLabels.k8s-app=kube-dns)
+opts=(--set enabled=true --set-string image.repository=registry.example.invalid/rsuite/cache-maintenance --set-string image.digest=sha256:$(printf 'a%.0s' {1..64}) --set-string secretName=retention-credential --set-string postgres.namespace=database --set-string 'postgres.podLabels.cnpg\.io/cluster=shared' --set-string dns.namespace=kube-system --set-string dns.podLabels.k8s-app=kube-dns)
 reject() {
   if helm template retention "$chart" "$@" >/dev/null 2>&1; then
     echo "Unexpected maintenance chart render success" >&2
@@ -33,6 +33,7 @@ printf '%s\n' "$rendered" | grep -q 'chmod 600'
 printf '%s\n' "$rendered" | grep -q 'readOnlyRootFilesystem: true'
 printf '%s\n' "$rendered" | grep -q 'runAsUser: 10001'
 printf '%s\n' "$rendered" | grep -q 'ingress: \[\]'
+printf '%s\n' "$rendered" | grep -q 'cnpg.io/cluster: shared'
 printf '%s\n' "$rendered" | grep -q 'port: 5432'
 printf '%s\n' "$rendered" | grep -q 'port: 53'
 printf '%s\n' "$(helm template retention "$chart" "${opts[@]}" --set suspend=false --set activationApproved=true)" | grep -q 'suspend: false'
