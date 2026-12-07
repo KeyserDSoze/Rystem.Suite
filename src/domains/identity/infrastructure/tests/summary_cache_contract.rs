@@ -254,6 +254,13 @@ async fn member_summary_reads_are_revision_scoped_and_fail_closed() {
         .arg("NOSAVE")
         .query_async(&mut conn)
         .await;
+    assert!(cache.get(&current).await.is_err());
+    assert!(DataCache::connect(
+        &std::env::var("R_SUITE_CACHE_WORKER_VALKEY_URL").unwrap(),
+        true,
+    )
+    .await
+    .is_err());
     assert_eq!(
         reader
             .get(member, org)
@@ -264,4 +271,80 @@ async fn member_summary_reads_are_revision_scoped_and_fail_closed() {
         "After"
     );
     assert!(reader.get(stranger, org).await.unwrap().is_none());
+
+    // A caller can start without Valkey; never manufacture a cache connection.
+    let direct = PgOrganizationSummaryReader::without_cache(&runtime);
+    sqlx::query("UPDATE identity.organizations SET display_name='Catalog only' WHERE id=$1::uuid")
+        .bind(org.to_string())
+        .execute(runtime.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        direct.get(member, org).await.unwrap().unwrap().display_name(),
+        "Catalog only"
+    );
+    assert!(direct.get(stranger, org).await.unwrap().is_none());
+    let fresh = auth
+        .login_for(
+            "summary-reader-member",
+            "fixture-only-rotated-password",
+            600,
+            SessionAudience::Native,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        direct
+            .get_for_session(fresh.token(), SessionAudience::Native, org)
+            .await
+            .unwrap()
+            .unwrap()
+            .display_name(),
+        "Catalog only"
+    );
+    assert!(direct
+        .get_for_session(fresh.token(), SessionAudience::Web, org)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(direct
+        .get_for_session(stranger_session.token(), SessionAudience::Native, org)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(direct
+        .get_for_session(rotated.token(), SessionAudience::Native, org)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(direct
+        .get_for_session("invalid", SessionAudience::Native, org)
+        .await
+        .unwrap()
+        .is_none());
+    sqlx::query("UPDATE identity.memberships SET status='disabled' WHERE principal_id=$1::uuid AND organization_id=$2::uuid")
+        .bind(member.to_string()).bind(org.to_string()).execute(runtime.pool()).await.unwrap();
+    assert!(direct.get(member, org).await.unwrap().is_none());
+    assert!(direct
+        .get_for_session(fresh.token(), SessionAudience::Native, org)
+        .await
+        .unwrap()
+        .is_none());
+    sqlx::query("UPDATE identity.memberships SET status='active' WHERE principal_id=$1::uuid AND organization_id=$2::uuid")
+        .bind(member.to_string()).bind(org.to_string()).execute(owner.pool()).await.unwrap();
+    assert!(auth
+        .logout_for(fresh.token(), SessionAudience::Native)
+        .await
+        .unwrap());
+    assert!(direct
+        .get_for_session(fresh.token(), SessionAudience::Native, org)
+        .await
+        .unwrap()
+        .is_none());
+    runtime.pool().close().await;
+    assert!(direct.get(member, org).await.is_err());
+    assert!(direct
+        .get_for_session(stranger_session.token(), SessionAudience::Native, org)
+        .await
+        .is_err());
 }
