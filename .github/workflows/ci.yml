@@ -11,6 +11,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - run: python3 -m unittest discover -s tests -p 'test_*.py'
+      - name: Render isolated maintenance Helm chart
+        run: bash scripts/test_maintenance_chart.sh
   rust:
     strategy:
       fail-fast: false
