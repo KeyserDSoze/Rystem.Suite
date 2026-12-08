@@ -454,8 +454,28 @@ trusted schema management and requires separate review of routine
 integrity, other cluster databases, enrollment, credentials, lifecycle
 admission, subscription disable and per-connection pool integration.
 
-The real lifecycle fixture temporarily transfers function ownership
-using the provisioner's restricted role administration and revokes
-schema CREATE and SET membership before exercising the relay verifier.
-All grants and deliberate drift in the test are disposable. No new
-production grants, role creation or automatic activation are introduced.
+The real lifecycle fixture transfers function ownership using the
+isolated bootstrap administrator and revokes schema CREATE before
+exercising the relay verifier. The provisioner's initial admin-only
+membership is unchanged. PostgreSQL rejects self-granting ADMIN OPTION
+(SQLSTATE 0LP01); a production non-superuser ownership-transfer
+procedure remains a separate gate. All grants and deliberate drift in
+the test are disposable. No new production grants, role creation or
+automatic activation are introduced.
+
+
+## Reviewed routine body attestation (#207)
+
+The relay verifier also binds all three exact routine bodies from
+immutable identity migration 0003 to the expected catalog signatures.
+It compares pg_proc.prosrc against that reviewed source, normalizing
+CRLF to LF only. Missing definitions fail closed; equivalent rewrites
+are deliberately rejected until a reviewed migration changes the
+contract. The real tenant fixture replaces the claim body while
+preserving signature, owner, language, security mode, configuration and
+ACL, requires rejection, then restores the source definition.
+
+This verifies stored SQL source, not a cryptographic attestation of the
+database server, all object definitions or runtime behavior under a
+malicious administrator. Trusted schema management and the production
+ownership-transfer/enrollment procedure remain mandatory.
