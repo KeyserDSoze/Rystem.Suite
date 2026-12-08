@@ -35,12 +35,14 @@ sqlx-postgres = { version = "=0.8.6", default-features = false, features = ["mig
 """
 FACADE_SOURCE = """//! Narrow internal compatibility surface for the pinned PostgreSQL-only experiment.
 pub use sqlx_core::{
+    acquire::Acquire,
     connection::{ConnectOptions, Connection},
     error::Error,
     migrate,
     query::query,
     query_as::query_as,
     query_scalar::query_scalar,
+    raw_sql::raw_sql,
     transaction::Transaction,
 };
 pub use sqlx_postgres::{PgConnection, PgPool, Postgres};
