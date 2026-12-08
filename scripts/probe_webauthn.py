@@ -104,8 +104,8 @@ def lock_inventory(lock: bytes, *, require_candidate: bool = True) -> list[dict]
     return sorted(inventory, key=lambda p: (p["name"], p["version"], p["source"] or ""))
 
 
-def dependency_report(lock: bytes, metadata: dict) -> list[dict]:
-    inventory = lock_inventory(lock)
+def dependency_report(lock: bytes, metadata: dict, *, require_candidate: bool = True) -> list[dict]:
+    inventory = lock_inventory(lock, require_candidate=require_candidate)
     locked = {(p["name"], p["version"], p["source"]): p for p in inventory}
     workspace = set(metadata["workspace_members"])
     observed = {}
@@ -122,7 +122,7 @@ def dependency_report(lock: bytes, metadata: dict) -> list[dict]:
             "has_license_file": bool(package.get("license_file")),
             "metadata_resolved": True,
         }
-    if ("webauthn-rs", "0.6.2", REGISTRY) not in observed:
+    if require_candidate and ("webauthn-rs", "0.6.2", REGISTRY) not in observed:
         raise ValueError("candidate missing from resolved metadata")
     # Keep even inactive/target-specific lock entries visible for review.
     return [
@@ -134,13 +134,13 @@ def dependency_report(lock: bytes, metadata: dict) -> list[dict]:
     ]
 
 
-def license_delta(base: bytes, lock: bytes, rows: list[dict]) -> dict:
+def license_delta(base: bytes, lock: bytes, rows: list[dict], *, require_candidate: bool = True) -> dict:
     """Inventory declared licenses, not a license-policy or legal decision."""
     def identity(package):
         return package["name"], package["version"], package["source"]
 
     before = {identity(p): p for p in lock_inventory(base, require_candidate=False)}
-    after = {identity(p): p for p in lock_inventory(lock)}
+    after = {identity(p): p for p in lock_inventory(lock, require_candidate=require_candidate)}
     observed = {}
     for row in rows:
         key = identity(row)
