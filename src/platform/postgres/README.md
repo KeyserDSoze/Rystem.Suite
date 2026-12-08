@@ -429,3 +429,33 @@ is not a general-purpose domain repository. Explicit enrollment,
 subscription disable integration, reactivation policy, relay verifier
 and per-connection pool integration remain gates before operational
 activation.
+
+
+## Relay and routine-owner verification (#206)
+
+The explicit `outbox_access::verify_relay` contract checks the
+authenticated organization-scoped relay login and the deterministic
+`rs_ox_<organization UUID without hyphens>` executor. The executor is
+NOLOGIN, NOINHERIT, without role elevation; the provisioner's admin-only
+membership must not permit SET ROLE or inherited access. The relay has
+marker SELECT and schema USAGE, but no direct outbox or domain access.
+The executor may SELECT the outbox and UPDATE exactly its six lifecycle
+columns, not the immutable frame or IDs. Other tables, sequences, schema
+creation and unexpected routines are denied. Both identities must lack
+CONNECT on other named organization databases; the executor has no
+CONNECT on the current organization database either.
+
+The three exact routine signatures must be SQL VOLATILE SECURITY
+DEFINER functions owned by that executor, with fixed pg_catalog
+search_path, expected return types and relay EXECUTE without grant
+option. PUBLIC execution is forbidden. This is a metadata and effective
+privilege check, not an attestation of routine body identity. It assumes
+trusted schema management and requires separate review of routine
+integrity, other cluster databases, enrollment, credentials, lifecycle
+admission, subscription disable and per-connection pool integration.
+
+The real lifecycle fixture temporarily transfers function ownership
+using the provisioner's restricted role administration and revokes
+schema CREATE and SET membership before exercising the relay verifier.
+All grants and deliberate drift in the test are disposable. No new
+production grants, role creation or automatic activation are introduced.
