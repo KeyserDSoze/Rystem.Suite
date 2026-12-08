@@ -791,12 +791,16 @@ lifecycle_owner_sql "UPDATE identity.cache_invalidation_outbox SET generation=92
 test "$(worker_sql 'SELECT event_id,generation FROM identity.claim_cache_invalidation()')" = "$healthy_event|9223372036854775807"
 test -z "$(worker_sql 'SELECT event_id FROM identity.claim_cache_invalidation()')"
 # A live last-generation lease can still be acknowledged, but never reclaimed.
+test "$(lifecycle_owner_sql 'SELECT identity.cache_invalidation_exhausted_count()')" = 1
+test "$(lifecycle_owner_sql 'SELECT pending_count,ready_count,delayed_count,active_lease_count FROM identity.cache_invalidation_backlog()')" = '2|0|0|1'
 test "$(worker_sql "SELECT identity.finish_cache_invalidation($healthy_event,9223372036854775807,true)")" = t
 test "$(worker_sql "SELECT identity.finish_cache_invalidation($healthy_event,9223372036854775807,true)")" = f
 lifecycle_owner_sql "INSERT INTO identity.cache_invalidation_outbox(organization_id,application,namespace,resource_id,generation,lease_until)
 VALUES('$exhausted_org','identity','organization-summary','$exhausted_org',9223372036854775807,clock_timestamp()+interval '30 seconds')"
 failed_event="$(worker_sql "SELECT max(event_id) FROM identity.cache_invalidation_outbox WHERE organization_id='$exhausted_org'")"
 test "$(worker_sql "SELECT identity.finish_cache_invalidation($failed_event,9223372036854775807,false)")" = t
+test "$(lifecycle_owner_sql 'SELECT identity.cache_invalidation_exhausted_count()')" = 2
+test "$(lifecycle_owner_sql 'SELECT delayed_count FROM identity.cache_invalidation_backlog()')" = 0
 lifecycle_owner_sql "UPDATE identity.cache_invalidation_outbox SET available_at=clock_timestamp()-interval '1 minute' WHERE event_id=$failed_event"
 lifecycle_owner_sql "INSERT INTO identity.cache_invalidation_outbox(organization_id,application,namespace,resource_id,generation,lease_until)
 VALUES('$exhausted_org','identity','organization-summary','$exhausted_org',9223372036854775807,clock_timestamp()-interval '1 second')"
