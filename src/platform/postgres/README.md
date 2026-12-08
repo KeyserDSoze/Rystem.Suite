@@ -485,3 +485,28 @@ This verifies stored SQL source, not a cryptographic attestation of the
 database server, all object definitions or runtime behavior under a
 malicious administrator. Trusted schema management and the production
 ownership-transfer/enrollment procedure remain mandatory.
+
+
+## Serde yank remediation candidate (#208)
+
+RustSec evidence from run 48183551506, artifact 16227997387,
+reported zero vulnerabilities and three yanked registry packages:
+serde, serde_core and serde_derive 1.0.229. The exact PostgreSQL-only
+candidate fingerprint was b56f4cced046816b7b629d961440dcdfa1d02d29b391a3b1128eb7bbfcca1ce2.
+All three platform replays, real PostgreSQL catalog integration and
+ledger checks passed; the strict audit did not. The ordinary CI for
+b3650c4 passed, including the non-superuser relay ownership and
+routine drift regression.
+
+The registry index identifies 1.0.228 as non-yanked for all three
+packages. The isolated `scripts/probe_serde_yank.py` resolves the
+existing disposable PostgreSQL candidate, asks Cargo to select that
+exact serde version and accepts only the three reviewed replacements
+with registry checksums and expected dependencies. All unrelated
+package records must stay identical; serde_json 1.0.157 is retained.
+It records the candidate lock, delta, license review and strict audit
+evidence and performs locked workspace checks/tests. This is a
+candidate proof, not a live lock update, advisory waiver, approval of
+a downgrade, or coordinated adoption. Three-platform exact replay and
+owner review remain necessary before adoption. The original workspace
+and NATS candidate audit policies remain strict.
