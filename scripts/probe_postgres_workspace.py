@@ -81,7 +81,7 @@ def transform(destination):
 def workspace_report(baseline, candidate):
     result = report(baseline, candidate)
     old, new = inventory(baseline), inventory(candidate)
-    if not MEMBERS | {FACADE} <= {name for name, _, _ in new}:
+    if not (MEMBERS | {FACADE}) <= {name for name, _, _ in new}:
         raise ValueError("full candidate is missing workspace members")
     if set(new) - set(old) != {(FACADE, "0.1.0", "")}:
         raise ValueError("unexpected package additions or version changes")
