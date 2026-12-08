@@ -780,6 +780,47 @@ test "$(lifecycle_owner_sql "SELECT count(*) FROM $audit_table WHERE event_id=$r
 lifecycle_owner_sql "UPDATE identity.cache_invalidation_outbox SET delivered_at=clock_timestamp() WHERE organization_id='$maintenance_org' AND delivered_at IS NULL"
 echo "Bounded offline cache maintenance command verified."
 
+# An exhausted generation must never overflow or starve unrelated deliveries.
+exhausted_org="$(lifecycle_owner_sql 'SELECT gen_random_uuid()')"
+healthy_org="$(lifecycle_owner_sql 'SELECT gen_random_uuid()')"
+catalog_sql "INSERT INTO identity.organizations(id,slug,display_name) VALUES('$exhausted_org','cache-exhausted-fixture','Exhausted'),('$healthy_org','cache-final-fence-fixture','Final fence')"
+exhausted_event="$(worker_sql "SELECT event_id FROM identity.cache_invalidation_outbox WHERE organization_id='$exhausted_org'")"
+healthy_event="$(worker_sql "SELECT event_id FROM identity.cache_invalidation_outbox WHERE organization_id='$healthy_org'")"
+lifecycle_owner_sql "UPDATE identity.cache_invalidation_outbox SET generation=9223372036854775807,available_at=clock_timestamp()-interval '10 minutes' WHERE event_id=$exhausted_event"
+lifecycle_owner_sql "UPDATE identity.cache_invalidation_outbox SET generation=9223372036854775806 WHERE event_id=$healthy_event"
+test "$(worker_sql 'SELECT event_id,generation FROM identity.claim_cache_invalidation()')" = "$healthy_event|9223372036854775807"
+test -z "$(worker_sql 'SELECT event_id FROM identity.claim_cache_invalidation()')"
+# A live last-generation lease can still be acknowledged, but never reclaimed.
+test "$(worker_sql "SELECT identity.finish_cache_invalidation($healthy_event,9223372036854775807,true)")" = t
+test "$(worker_sql "SELECT identity.finish_cache_invalidation($healthy_event,9223372036854775807,true)")" = f
+lifecycle_owner_sql "INSERT INTO identity.cache_invalidation_outbox(organization_id,application,namespace,resource_id,generation,lease_until)
+VALUES('$exhausted_org','identity','organization-summary','$exhausted_org',9223372036854775807,clock_timestamp()+interval '30 seconds')"
+failed_event="$(worker_sql "SELECT max(event_id) FROM identity.cache_invalidation_outbox WHERE organization_id='$exhausted_org'")"
+test "$(worker_sql "SELECT identity.finish_cache_invalidation($failed_event,9223372036854775807,false)")" = t
+lifecycle_owner_sql "UPDATE identity.cache_invalidation_outbox SET available_at=clock_timestamp()-interval '1 minute' WHERE event_id=$failed_event"
+lifecycle_owner_sql "INSERT INTO identity.cache_invalidation_outbox(organization_id,application,namespace,resource_id,generation,lease_until)
+VALUES('$exhausted_org','identity','organization-summary','$exhausted_org',9223372036854775807,clock_timestamp()-interval '1 second')"
+expired_event="$(worker_sql "SELECT max(event_id) FROM identity.cache_invalidation_outbox WHERE organization_id='$exhausted_org'")"
+test "$(worker_sql "SELECT identity.finish_cache_invalidation($expired_event,9223372036854775807,true)")" = f
+test -z "$(worker_sql 'SELECT event_id FROM identity.claim_cache_invalidation()')"
+test "$(lifecycle_owner_sql 'SELECT pending_count,ready_count,delayed_count,active_lease_count,expired_lease_count,high_generation_count,max_generation FROM identity.cache_invalidation_backlog()')" = '3|0|0|0|1|3|9223372036854775807'
+test "$(lifecycle_owner_sql 'SELECT identity.cache_invalidation_exhausted_count()')" = 3
+for role in rsuite_catalog_runtime rsuite_catalog_worker rsuite_catalog_admin rsuite_catalog_issuer rsuite_catalog_grantor rsuite_catalog_maintenance; do
+  test "$(lifecycle_owner_sql "SELECT has_function_privilege('$role','identity.cache_invalidation_exhausted_count()','EXECUTE')")" = f
+done
+if worker_sql 'SELECT identity.cache_invalidation_exhausted_count()'; then exit 1; fi
+if catalog_sql 'SELECT identity.cache_invalidation_exhausted_count()'; then exit 1; fi
+for event in "$exhausted_event" "$failed_event" "$expired_event"; do
+  test "$(lifecycle_owner_sql "SELECT identity.expedite_cache_invalidation($event,9223372036854775807)")" = f
+done
+lifecycle_owner_sql "UPDATE identity.cache_invalidation_outbox SET occurred_at=clock_timestamp()-interval '8 days' WHERE organization_id='$exhausted_org'"
+lifecycle_owner_sql 'SELECT identity.prune_delivered_cache_invalidations()' >/dev/null
+test "$(worker_sql "SELECT count(*) FROM identity.cache_invalidation_outbox WHERE organization_id='$exhausted_org' AND delivered_at IS NULL AND generation=9223372036854775807")" = 3
+# Fixture-only cleanup; never treat exhausted events as delivered in production.
+lifecycle_owner_sql "DELETE FROM identity.cache_invalidation_outbox WHERE organization_id='$exhausted_org'"
+test "$(lifecycle_owner_sql 'SELECT identity.cache_invalidation_exhausted_count()')" = 0
+echo "Exhausted cache delivery fences isolated without dropping pending events."
+
 # Aggregate diagnostics are offline owner-only, never tenant-facing.
 # Earlier fixtures have completed all events; verify empty pending state first.
 backlog_sql="SELECT pending_count,ready_count,delayed_count,active_lease_count,expired_lease_count,high_generation_count,oldest_pending_age_seconds IS NULL,max_generation FROM identity.cache_invalidation_backlog()"
