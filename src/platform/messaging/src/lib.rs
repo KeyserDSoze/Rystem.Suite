@@ -309,3 +309,131 @@ fn hex(bytes: &[u8; 16]) -> String {
     }
     result
 }
+
+
+/// Scope and acknowledgement checks shared by future reviewed JetStream clients.
+/// No network, client authentication, retries or durable state are provided here.
+pub mod jetstream {
+    use super::{EventEnvelope, EventError, EventId, EventScope};
+    use std::fmt;
+
+    const STREAM: &str = "EVENTS";
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum TransportError {
+        ScopeMismatch,
+        InvalidEnvelope(EventError),
+        /// No confirmed successful broker response; delivery is uncertain.
+        Unconfirmed,
+        InvalidAcknowledgement,
+    }
+
+    /// Bind one trusted organization/application scope to the transport boundary.
+    pub struct JetStreamBoundary {
+        scope: EventScope,
+    }
+
+    impl JetStreamBoundary {
+        pub fn new(scope: EventScope) -> Self {
+            Self { scope }
+        }
+
+        pub fn prepare(&self, event: &EventEnvelope) -> Result<PublishRequest, TransportError> {
+            if event.scope() != self.scope {
+                return Err(TransportError::ScopeMismatch);
+            }
+            Ok(PublishRequest {
+                id: event.id(),
+                subject: event.subject(),
+                message_id: event.deduplication_id(),
+                frame: event.encode(),
+            })
+        }
+
+        /// A matching route and body alone do not prove tenant authorization.
+        pub fn receive(&self, subject: &str, frame: &[u8]) -> Result<EventEnvelope, TransportError> {
+            let event = EventEnvelope::decode_for_subject(subject, frame)
+                .map_err(TransportError::InvalidEnvelope)?;
+            if event.scope() != self.scope {
+                return Err(TransportError::ScopeMismatch);
+            }
+            Ok(event)
+        }
+    }
+
+    /// Immutable broker request. A retry must reuse the persisted envelope,
+    /// not generate another event ID or mutate the payload.
+    pub struct PublishRequest {
+        id: EventId,
+        subject: String,
+        message_id: String,
+        frame: Vec<u8>,
+    }
+
+    impl fmt::Debug for PublishRequest {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("PublishRequest").finish_non_exhaustive()
+        }
+    }
+
+    impl PublishRequest {
+        pub fn subject(&self) -> &str {
+            &self.subject
+        }
+
+        /// Value for Nats-Msg-Id.
+        pub fn message_id(&self) -> &str {
+            &self.message_id
+        }
+
+        /// Value for Nats-Expected-Stream.
+        pub fn expected_stream(&self) -> &'static str {
+            STREAM
+        }
+
+        pub fn frame(&self) -> &[u8] {
+            &self.frame
+        }
+
+        /// Validate a successful response already correlated to this request by
+        /// the client: (stream, sequence, duplicate). Never pass a response
+        /// containing a broker error. None means no confirmed success, not
+        /// proof that the broker rejected or failed to persist the event.
+        pub fn confirm(
+            &self,
+            acknowledgement: Option<(&str, u64, bool)>,
+        ) -> Result<PublishReceipt, TransportError> {
+            let (stream, sequence, duplicate) = acknowledgement.ok_or(TransportError::Unconfirmed)?;
+            if stream != self.expected_stream() || sequence == 0 {
+                return Err(TransportError::InvalidAcknowledgement);
+            }
+            Ok(PublishReceipt {
+                id: self.id,
+                sequence,
+                duplicate,
+            })
+        }
+    }
+
+    /// Broker acceptance is not a consumer or domain transaction guarantee.
+    #[derive(Debug)]
+    pub struct PublishReceipt {
+        id: EventId,
+        sequence: u64,
+        duplicate: bool,
+    }
+
+    impl PublishReceipt {
+        pub fn event_id(&self) -> EventId {
+            self.id
+        }
+
+        pub fn sequence(&self) -> u64 {
+            self.sequence
+        }
+
+        pub fn is_duplicate(&self) -> bool {
+            self.duplicate
+        }
+    }
+}
