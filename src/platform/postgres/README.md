@@ -510,3 +510,20 @@ candidate proof, not a live lock update, advisory waiver, approval of
 a downgrade, or coordinated adoption. Three-platform exact replay and
 owner review remain necessary before adoption. The original workspace
 and NATS candidate audit policies remain strict.
+
+
+### Exact three-platform Serde replay (#208)
+
+Resolution and replay are now separate jobs. The bundle records the
+source commit, original committed lock fingerprint, PostgreSQL seed
+fingerprint, remediated lock fingerprint and independently recomputable
+seed and delta reports. Replays reject inconsistent reports, commit,
+lock bytes or fingerprint before building. All replays install the
+same resolved lock with no further dependency resolution and verify
+the transformed source and license metadata against the recorded
+inventory. Linux additionally runs the real catalog contracts.
+The strict audit independently scans the exact validated artifact in
+a temporary directory outside the workspace; a failed audit does not
+suppress the replay jobs. Both evidence artifacts are retained even
+on failure. A passing candidate would still require coordinated owner
+review before any change to the operational workspace.
