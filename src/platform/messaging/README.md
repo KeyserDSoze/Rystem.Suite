@@ -308,3 +308,33 @@ and checks the actual durable ACK floor and pending counts. The fixture
 does not establish an inbox transaction or exactly-once processing;
 there is no automatic polling/retry, production deployment, or support
 for domain/account-hash ACK formats yet.
+
+
+## Pure transactional outbox lifecycle (#199)
+
+The dependency-free `outbox` module models a single immutable scoped
+event. A new record is pending until its due time. A claim grants an
+exclusive lease for 1–300 seconds, advances a monotonically increasing
+signed-bigint-compatible generation and returns a private scope/event/
+generation token. An expired lease can be reclaimed at its exact expiry;
+stale or foreign tokens cannot release or complete a newer claim.
+The caller supplies trusted positive epoch seconds bounded by signed
+bigint; time before claim and invalid durations are refused without
+mutation. Release sets an explicit retry due time no earlier than now.
+Completion requires a current unexpired claim and a successful correlated
+broker receipt matching both event ID and scope; a duplicate receipt
+also confirms broker acceptance. Published is terminal. Event bytes
+remain unchanged through retries and debug output redacts identifiers
+and payloads.
+
+This is a pure state contract, not durable storage or a worker. A future
+PostgreSQL adapter must insert the immutable envelope in the same
+transaction as the domain change, preserve generation across restart,
+claim atomically using a trusted database clock, fence every update by
+scope/event/generation and expiry, and reject reused IDs. Never hold a
+database transaction open during network publication. An expired or
+unconfirmed publish can be retried with the same event bytes and ID;
+broker deduplication has a finite window, so the durable inbox remains
+necessary. Bounded retry/DLQ, durable state rehydration, role-specific
+database privileges and real crash/concurrency tests are subsequent
+increments.
