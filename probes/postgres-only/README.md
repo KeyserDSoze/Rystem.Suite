@@ -50,3 +50,36 @@ catalog contract suite including TLS and maintenance container.
 No public database driver interface or deployment is changed by the probe.
 A clean full candidate and strict RustSec evidence, original macro ledger
 compatibility, license/owner review and separate adoption remain gates.
+
+
+The initial successful full-workspace resolver (run 47953541117, artifact
+16120396435) produced 203 packages from the 227-package baseline, removing
+25 packages and adding only the local facade. Its exact candidate lock
+SHA-256 was
+`0cba0cb1d5b283b13c39a968f0e6a3cdef525a543d9c32be5d89f54fc4ae91a1`.
+This establishes absence of the forbidden packages in that candidate lock,
+not a clean audit or completed adoption. Windows replay initially rejected
+the baseline fingerprint. Replay now reads committed Git blobs rather than
+platform-dependent checkout bytes and restores the committed SQL bytes;
+a regression fixture verifies a CRLF working-tree lock does not alter the
+baseline fingerprint. The candidate lock itself remains byte-exact.
+
+## Candidate security and migration upgrade gates (#185)
+
+The candidate workflow now has separate ledger and strict RustSec jobs
+using the resolver's exact lock artifact and fingerprint. The ledger job
+builds the original macro-based and candidate migration executables with
+separate target directories, runs both directions of replay on disposable
+PostgreSQL 17.12 catalogs, compares all ledger rows before and after replay,
+compares deterministic migration signatures across fresh databases, and
+requires both binaries to reject an intentionally corrupted fixture checksum
+without changing the ledger. It does not operate on a real deployment.
+
+The audit job installs pinned cargo-audit 0.22.2 using Rust 1.89 outside
+the checkout. It scans only the exact candidate lock in an isolated
+directory with `--deny warnings`, verifies successful structured results
+with no vulnerabilities or warnings, and preserves fingerprint-bound JSON
+and scanner exit status/stdout/stderr even if the scanner reports findings.
+The live workspace remains unchanged. A passed scan is evidence for this
+particular lock and advisory database snapshot, not an exemption from
+future review. No WebAuthn dependency or production deployment is enabled.
