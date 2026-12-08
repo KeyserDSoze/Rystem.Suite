@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Resolve/replay a PostgreSQL-only copy of the complete R-Suite workspace."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+
+from probe_postgres_only import ROOT, inventory, report
+
+MEMBERS = {"r-suite-api", "r-suite-cache", "r-suite-postgres", "r-i-domain",
+           "r-i-application", "r-i-infrastructure"}
+FACADE = "rsuite-sqlx-postgres"
+OLD_SQLX = 'sqlx = { version = "=0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "migrate", "macros"] }'
+OLD_MIGRATOR = 'static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");'
+NEW_MIGRATOR = """static MIGRATOR: std::sync::LazyLock<sqlx::migrate::Migrator> = std::sync::LazyLock::new(|| {
+    use sqlx::migrate::{Migration, MigrationType, Migrator};
+    use std::borrow::Cow;
+    Migrator {
+        migrations: Cow::Owned(include!(concat!(env!("OUT_DIR"), "/embedded.rs"))),
+        ..Migrator::DEFAULT
+    }
+});"""
+FACADE_MANIFEST = """[package]
+name = "rsuite-sqlx-postgres"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+sqlx-core = { version = "=0.8.6", default-features = false, features = ["_rt-tokio", "_tls-rustls-ring-webpki", "migrate"] }
+sqlx-postgres = { version = "=0.8.6", default-features = false, features = ["migrate"] }
+"""
+FACADE_SOURCE = """//! Narrow internal compatibility surface for the pinned PostgreSQL-only experiment.
+pub use sqlx_core::{
+    connection::{ConnectOptions, Connection},
+    error::Error,
+    migrate,
+    query::query,
+    query_as::query_as,
+    query_scalar::query_scalar,
+    transaction::Transaction,
+};
+pub use sqlx_postgres::{PgConnection, PgPool, Postgres};
+pub mod postgres {
+    pub use sqlx_postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+}
+"""
+
+
+def replace_once(text, old, new):
+    if text.count(old) != 1:
+        raise ValueError(f"expected exactly one transformation anchor: {old}")
+    return text.replace(old, new, 1)
+
+
+def transform(destination):
+    root_manifest = destination / "Cargo.toml"
+    postgres = destination / "src/platform/postgres"
+    lib = postgres / "src/lib.rs"
+    manifest = replace_once(root_manifest.read_text(), OLD_SQLX,
+                            'sqlx = { package = "rsuite-sqlx-postgres", path = "src/platform/sqlx-postgres-compat" }')
+    manifest = replace_once(manifest, '    "src/platform/postgres",',
+                            '    "src/platform/postgres",\n    "src/platform/sqlx-postgres-compat",')
+    source = replace_once(lib.read_text(), OLD_MIGRATOR, NEW_MIGRATOR)
+    facade = destination / "src/platform/sqlx-postgres-compat"
+    if facade.exists() or (postgres / "build.rs").exists():
+        raise ValueError("unexpected existing candidate files")
+    (facade / "src").mkdir(parents=True)
+    (facade / "Cargo.toml").write_text(FACADE_MANIFEST, encoding="utf-8")
+    (facade / "src/lib.rs").write_text(FACADE_SOURCE, encoding="utf-8")
+    shutil.copyfile(ROOT / "probes/postgres-only/build.rs", postgres / "build.rs")
+    root_manifest.write_text(manifest, encoding="utf-8")
+    lib.write_text(source, encoding="utf-8")
+
+
+def workspace_report(baseline, candidate):
+    result = report(baseline, candidate)
+    old, new = inventory(baseline), inventory(candidate)
+    if not MEMBERS | {FACADE} <= {name for name, _, _ in new}:
+        raise ValueError("full candidate is missing workspace members")
+    if set(new) - set(old) != {(FACADE, "0.1.0", "")}:
+        raise ValueError("unexpected package additions or version changes")
+    result["scope"] = "full workspace candidate, not adoption or RustSec waiver"
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("destination", type=Path)
+    parser.add_argument("--bundle", type=Path, required=True)
+    parser.add_argument("--replay", action="store_true")
+    parser.add_argument("--fingerprint")
+    args = parser.parse_args()
+    destination = args.destination.resolve()
+    bundle = args.bundle.resolve()
+    if destination.is_relative_to(ROOT) or destination.exists() or bundle.is_relative_to(ROOT):
+        raise ValueError("candidate and evidence must be outside checkout")
+    baseline = (ROOT / "Cargo.lock").read_bytes()
+    destination.mkdir()
+    for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".dockerignore"):
+        shutil.copyfile(ROOT / name, destination / name)
+    for name in ("src", "scripts", "docker"):
+        shutil.copytree(ROOT / name, destination / name)
+    transform(destination)
+    lock = destination / "Cargo.lock"
+    if args.replay:
+        candidate = (bundle / "Cargo.lock").read_bytes()
+        expected = json.loads((bundle / "report.json").read_text(encoding="utf-8"))
+        actual = workspace_report(baseline, candidate)
+        if actual != expected or actual["candidate_sha256"] != args.fingerprint:
+            raise ValueError("candidate fingerprint or baseline mismatch")
+        lock.write_bytes(candidate)
+    else:
+        bundle.mkdir()
+        subprocess.run(["cargo", "check", "--workspace", "--all-targets"], cwd=destination, check=True)
+        candidate = lock.read_bytes()
+        actual = workspace_report(baseline, candidate)
+        (bundle / "Cargo.lock").write_bytes(candidate)
+        (bundle / "report.json").write_text(json.dumps(actual, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(actual, indent=2), flush=True)
+    subprocess.run(["cargo", "check", "--workspace", "--all-targets", "--all-features", "--locked"], cwd=destination, check=True)
+    if args.replay:
+        subprocess.run(["cargo", "test", "--workspace", "--all-targets", "--locked"], cwd=destination, check=True)
+    if lock.read_bytes() != candidate or (ROOT / "Cargo.lock").read_bytes() != baseline:
+        raise ValueError("locked validation changed candidate or baseline")
+
+
+if __name__ == "__main__":
+    main()
