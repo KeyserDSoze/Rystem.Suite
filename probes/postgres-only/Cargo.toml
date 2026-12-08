@@ -1,0 +1,14 @@
+[package]
+name = "rsuite-postgres-only-probe"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[workspace]
+resolver = "2"
+
+[dependencies]
+sqlx-core = { version = "=0.8.6", default-features = false, features = ["_rt-tokio", "_tls-rustls-ring-webpki", "migrate"] }
+sqlx-postgres = { version = "=0.8.6", default-features = false, features = ["migrate"] }
+tokio = { version = "1.48.0", features = ["macros", "rt-multi-thread"] }
