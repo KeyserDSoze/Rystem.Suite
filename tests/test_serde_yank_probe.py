@@ -51,3 +51,43 @@ class SerdeYankContract(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     remediation_report(baseline, bad)
+
+
+    def test_replay_bundle_rejects_tampered_commit_fingerprint_and_reports(self):
+        import json
+        import tempfile
+        from probe_serde_yank import read_bundle, bundle_record
+        from probe_postgres_workspace import workspace_report
+
+        members = ["r-suite-api", "r-suite-cache", "r-suite-postgres",
+                   "r-suite-messaging", "r-i-domain", "r-i-application",
+                   "r-i-infrastructure"]
+        local = lambda name: f'[[package]]\nname = "{name}"\nversion = "0.1.0"\n'.encode()
+        common = b"".join(local(name) for name in members)
+        baseline = lock("1.0.229", edge="syn 3.0.10") + common
+        facade = local("rsuite-sqlx-postgres")
+        seed = baseline + facade
+        candidate = lock("1.0.228") + common + facade
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory)
+            (bundle / "seed.Cargo.lock").write_bytes(seed)
+            (bundle / "Cargo.lock").write_bytes(candidate)
+            (bundle / "seed-report.json").write_text(json.dumps(workspace_report(baseline, seed)))
+            (bundle / "report.json").write_text(json.dumps(remediation_report(seed, candidate)))
+            record = bundle_record("commit", baseline, seed, candidate)
+            (bundle / "bundle.json").write_text(json.dumps(record))
+            fingerprint = record["candidate_sha256"]
+            self.assertEqual(read_bundle(bundle, "commit", baseline, fingerprint), (seed, candidate))
+            for commit, digest in [("other", fingerprint), ("commit", "0" * 64)]:
+                with self.assertRaises(ValueError):
+                    read_bundle(bundle, commit, baseline, digest)
+            for name in ("seed-report.json", "report.json", "bundle.json"):
+                path = bundle / name
+                original = path.read_bytes()
+                path.write_text("{}")
+                with self.assertRaises(ValueError):
+                    read_bundle(bundle, "commit", baseline, fingerprint)
+                path.write_bytes(original)
+            (bundle / "Cargo.lock").write_bytes(candidate + b"\n")
+            with self.assertRaises(ValueError):
+                read_bundle(bundle, "commit", baseline, fingerprint)
