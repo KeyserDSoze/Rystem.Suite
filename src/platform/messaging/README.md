@@ -410,3 +410,39 @@ No live role provisioning, router ACL allowlist, migration registry
 change or production SECURITY DEFINER deployment is introduced. Review
 of the production role hierarchy, credential lifecycle and Rust
 repository remains required.
+
+
+## Scoped SQLx outbox repository candidate (#202)
+
+The candidate in `probes/postgres-outbox/repository.rs` uses the existing
+SQLx PostgreSQL API and typed messaging envelope/receipt. It accepts a
+trusted identity application scope and separate caller-authenticated
+writer/relay connections. Enqueue binds the canonical envelope and IDs
+to parameterized SQL in the caller's existing transaction; the caller
+must roll back on failure. Duplicate IDs are rejected, not overwritten.
+The adapter does not independently verify the connection's database role,
+marker or ACL; production routing must supply those guarantees.
+
+Claim opens a short transaction, calls the scoped claim function and
+checks the row organization, event ID, positive generation and full
+canonical frame before committing. A corrupt row rolls the claim back;
+it needs operator remediation or a future quarantine policy rather than
+silent loss. No database transaction spans network I/O. A private
+claimed-event handle carries the persisted frame and generation.
+Release validates the scope and delay; completion requires a correlated
+receipt with the same scope and event ID and a positive signed-bigint
+sequence. Conditional SQL rejects stale or expired leases. Neither
+completion nor broker acceptance guarantees consumer processing.
+
+The real test uses the distinct writer and relay logins, proves
+rollback and commit of both domain effect and event, duplicate rejection,
+expiry recovery with identical bytes, stale lease and mismatched receipt
+rejection, terminal completion and rollback on a malformed persisted
+frame. The fixture owner alone simulates expiry and corruption.
+The runner copies the source into a disposable Git archive, adds only
+the local messaging development dependency to the PostgreSQL crate and
+checks the parsed lock against the original plus exactly that edge.
+The ordinary Cargo manifests and lock remain unchanged. The messaging
+CI job has a longer deadline for compilation of the SQLx test.
+No live migration, pool identity policy, relay worker or durable inbox
+is introduced.
