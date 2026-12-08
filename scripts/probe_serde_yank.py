@@ -8,7 +8,7 @@ import tempfile
 
 from probe_postgres_only import ROOT, inventory, report
 from probe_postgres_workspace import (committed_lock, materialize, transform,
-                                      workspace_report, review_evidence)
+                                      workspace_report, review_evidence, replace_once)
 from probe_webauthn import checkout_commit, sha256
 from audit_postgres_workspace import require_clean_report
 
@@ -43,6 +43,18 @@ def remediation_report(seed, candidate):
     result = report(seed, candidate)
     result["scope"] = "isolated serde remediation, not live lock adoption or waiver"
     return result
+
+
+HOST_MANIFEST = "src/hosts/r-suite-api/Cargo.toml"
+
+
+def replace_host_pin(workspace):
+    path = workspace / HOST_MANIFEST
+    original = path.read_text(encoding="utf-8")
+    updated = replace_once(original,
+                           'serde = { version = "=1.0.229", features = ["derive"] }',
+                           'serde = { version = "=1.0.228", features = ["derive"] }')
+    path.write_text(updated, encoding="utf-8")
 
 
 def bundle_record(commit, baseline, seed, candidate):
@@ -124,12 +136,14 @@ def main():
     transform(workspace)
     lock = workspace / "Cargo.lock"
     if args.replay:
+        replace_host_pin(workspace)
         lock.write_bytes(candidate)
     else:
         subprocess.run(["cargo", "check", "--workspace", "--all-targets"], cwd=workspace, check=True)
         seed = lock.read_bytes()
         (evidence / "seed.Cargo.lock").write_bytes(seed)
         write_json(evidence / "seed-report.json", workspace_report(baseline, seed))
+        replace_host_pin(workspace)
         subprocess.run(["cargo", "update", "-p", "serde@1.0.229", "--precise", "1.0.228"],
                        cwd=workspace, check=True)
         candidate = lock.read_bytes()
@@ -141,6 +155,8 @@ def main():
     subprocess.run(["cargo", "check", "--workspace", "--all-targets", "--all-features", "--locked"],
                    cwd=workspace, check=True)
     review = review_evidence(workspace, seed, candidate)
+    review["candidate_sources"][HOST_MANIFEST] = sha256(
+        (workspace / HOST_MANIFEST).read_text(encoding="utf-8").encode("utf-8"))
     if args.replay:
         if review != json.loads((evidence / "license-review.json").read_text(encoding="utf-8")):
             raise ValueError("candidate metadata, license or source evidence mismatch")
