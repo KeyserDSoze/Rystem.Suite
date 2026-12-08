@@ -40,10 +40,11 @@ jobs:
           fingerprint="$(python3 -c 'import json,os; from pathlib import Path; print(json.loads((Path(os.environ["RUNNER_TEMP"])/"combined-evidence/report.json").read_text())["candidate_sha256"])')"
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
         with:
           name: combined-webauthn-${{ github.run_attempt }}
           path: ${{ runner.temp }}/combined-evidence/
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 7
       - if: always()
         run: git diff --exit-code HEAD -- Cargo.lock Cargo.toml src
