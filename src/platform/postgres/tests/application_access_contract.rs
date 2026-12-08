@@ -716,6 +716,56 @@ async fn application_roles_isolate_schemas_and_organizations() {
     )
     .await;
     verify_relay(&mut relay, a).await.unwrap();
+    // A routine's ACL must be exclusive, not merely usable by the relay.
+    for (grant, revoke) in [
+        (
+            format!("GRANT EXECUTE ON FUNCTION identity.claim_outbox(uuid,integer) TO {outbox_writer}"),
+            format!("REVOKE EXECUTE ON FUNCTION identity.claim_outbox(uuid,integer) FROM {outbox_writer}"),
+        ),
+        (
+            format!("GRANT EXECUTE ON FUNCTION identity.claim_outbox(uuid,integer) TO {outbox_relay} WITH GRANT OPTION"),
+            format!("REVOKE GRANT OPTION FOR EXECUTE ON FUNCTION identity.claim_outbox(uuid,integer) FROM {outbox_relay}"),
+        ),
+    ] {
+        change_outbox_routine(&mut conn, &executor, &grant).await;
+        assert_eq!(
+            verify_relay(&mut relay, a).await,
+            Err(AccessError::IdentityMismatch)
+        );
+        change_outbox_routine(&mut conn, &executor, &revoke).await;
+        verify_relay(&mut relay, a).await.unwrap();
+    }
+    let revoke = format!(
+        "REVOKE EXECUTE ON FUNCTION identity.claim_outbox(uuid,integer) FROM {outbox_relay}"
+    );
+    change_outbox_routine(&mut conn, &executor, &revoke).await;
+    assert_eq!(
+        verify_relay(&mut relay, a).await,
+        Err(AccessError::IdentityMismatch)
+    );
+    let grant = format!(
+        "GRANT EXECUTE ON FUNCTION identity.claim_outbox(uuid,integer) TO {outbox_relay}"
+    );
+    change_outbox_routine(&mut conn, &executor, &grant).await;
+    verify_relay(&mut relay, a).await.unwrap();
+    for (changed, repaired) in [
+        (
+            "ALTER FUNCTION identity.claim_outbox(uuid,integer) SECURITY INVOKER",
+            "ALTER FUNCTION identity.claim_outbox(uuid,integer) SECURITY DEFINER",
+        ),
+        (
+            "ALTER FUNCTION identity.claim_outbox(uuid,integer) SET search_path=identity,pg_catalog",
+            "ALTER FUNCTION identity.claim_outbox(uuid,integer) SET search_path=pg_catalog",
+        ),
+    ] {
+        change_outbox_routine(&mut conn, &executor, changed).await;
+        assert_eq!(
+            verify_relay(&mut relay, a).await,
+            Err(AccessError::IdentityMismatch)
+        );
+        change_outbox_routine(&mut conn, &executor, repaired).await;
+        verify_relay(&mut relay, a).await.unwrap();
+    }
     // Same signature, owner and ACLs are insufficient if the SQL body drifts.
     change_outbox_routine(
         &mut conn,
