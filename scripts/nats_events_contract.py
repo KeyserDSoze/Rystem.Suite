@@ -142,6 +142,115 @@ def check_state(c, org, expected):
     assert "error" in c.api("STREAM.MSG.GET", {"seq": len(expected) + 1})
 
 
+
+DURABLE = "IDENTITY"
+PULL = f"$JS.API.CONSUMER.MSG.NEXT.{STREAM}.{DURABLE}"
+ACK_PREFIX = f"$JS.ACK.{STREAM}.{DURABLE}."
+
+
+def create_consumer(admin, org):
+    config = {
+        "durable_name": DURABLE,
+        "ack_policy": "explicit",
+        "deliver_policy": "all",
+        "filter_subject": f"rsuite.events.v1.{org}.identity.*.*",
+        "ack_wait": 2_000_000_000,
+        "max_deliver": 5,
+        "max_ack_pending": 1,
+        "max_waiting": 1,
+        "max_batch": 1,
+        "max_expires": 4_000_000_000,
+        "num_replicas": 1,
+    }
+    result = admin.request(
+        f"$JS.API.CONSUMER.DURABLE.CREATE.{STREAM}.{DURABLE}",
+        json.dumps({"stream_name": STREAM, "config": config}).encode(),
+    )
+    assert "error" not in result, result
+    for key, value in config.items():
+        assert result["config"][key] == value, key
+
+
+def raw_request(c, subject, payload):
+    """One bounded fixture response, including JetStream HMSG headers."""
+    c.sid += 1
+    sid = c.sid
+    inbox = f"_INBOX.{c.user}.{sid}"
+    c.send(f"SUB {inbox} {sid}\r\nUNSUB {sid} 1\r\n".encode())
+    c.send(f"PUB {subject} {inbox} {len(payload)}\r\n".encode() + payload + b"\r\n")
+    fields = c.line().split()
+    assert fields[0] in (b"MSG", b"HMSG"), fields
+    assert fields[2] == str(sid).encode(), fields
+    header_frame = fields[0] == b"HMSG"
+    assert len(fields) in ((5, 6) if header_frame else (4, 5)), fields
+    has_reply = len(fields) == (6 if header_frame else 5)
+    reply = fields[3].decode("ascii") if has_reply else None
+    size = int(fields[-1])
+    header_size = int(fields[-2]) if header_frame else 0
+    assert 0 <= header_size <= size <= 128 * 1024
+    data = c.reader.read(size)
+    assert len(data) == size and c.reader.read(2) == b"\r\n"
+    return fields[1].decode("ascii"), reply, data[:header_size], data[header_size:]
+
+
+def pull(c, org, number, payload, delivery_count, stream_seq):
+    subject, reply, headers, body = raw_request(
+        c, PULL, b'{"batch":1,"expires":4000000000}'
+    )
+    assert subject == route(org), subject
+    assert reply is not None and reply.startswith(ACK_PREFIX), reply
+    assert not headers.startswith(b"NATS/1.0 "), headers
+    assert body == event(org, number, payload)
+    # No domain is configured; the final five tokens are delivery metadata.
+    delivered, stream_sequence, _, _, _ = map(int, reply.split(".")[-5:])
+    assert delivered == delivery_count and stream_sequence == stream_seq, reply
+    return reply
+
+
+def confirm_ack(c, reply):
+    subject, next_reply, headers, body = raw_request(c, reply, b"+ACK")
+    assert subject == f"_INBOX.{c.user}.{c.sid}"
+    assert next_reply is None and not headers and not body
+
+
+def consumer_denials(c, org, other):
+    for subject in (route(org), route(other), "$JS.API.STREAM.DELETE.EVENTS",
+                    "$JS.API.CONSUMER.DELETE.EVENTS.IDENTITY",
+                    "$JS.API.CONSUMER.MSG.NEXT.EVENTS.OTHER",
+                    "$JS.ACK.EVENTS.OTHER.1.1.1.1.0"):
+        c.denied(f"PUB {subject} 0\r\n".encode(), b"permissions violation")
+    c.denied(f"SUB {route(org)} 900".encode(), b"permissions violation")
+    c.denied(b"SUB _INBOX.admin-a.* 901", b"permissions violation")
+    c.denied(b"SUB _INBOX.> 902", b"permissions violation")
+
+
+def consumer_write(port, a, b):
+    create_consumer(a, ORG_A)
+    create_consumer(b, ORG_B)
+    with connection(port, "producer-a", "fixture-producer-a") as p:
+        p.denied(f"PUB {PULL} 0\r\n".encode(), b"permissions violation")
+        p.denied(f"PUB {ACK_PREFIX}1.1.1.1.0 0\r\n".encode(), b"permissions violation")
+    with connection(port, "consumer-a", "fixture-consumer-a") as c:
+        consumer_denials(c, ORG_A, ORG_B)
+        confirm_ack(c, pull(c, ORG_A, 1, b"first", 1, 1))
+        pull(c, ORG_A, 2, b"second", 1, 2)  # intentionally unacknowledged
+    with connection(port, "consumer-b", "fixture-consumer-b") as c:
+        consumer_denials(c, ORG_B, ORG_A)
+        confirm_ack(c, pull(c, ORG_B, 4, b"other", 1, 1))
+
+
+def consumer_replay(port, a, b):
+    with connection(port, "consumer-a", "fixture-consumer-a") as c:
+        confirm_ack(c, pull(c, ORG_A, 2, b"second", 2, 2))
+        _, reply, headers, body = raw_request(c, PULL, b'{"batch":1,"no_wait":true}')
+        assert reply is None and headers.startswith(b"NATS/1.0 404") and not body
+    for admin, expected in ((a, 2), (b, 1)):
+        info = admin.request(f"$JS.API.CONSUMER.INFO.{STREAM}.{DURABLE}", b"")
+        assert "error" not in info, info
+        assert info["ack_floor"]["stream_seq"] == expected, info
+        assert info["num_ack_pending"] == 0 and info["num_pending"] == 0, info
+
+
 def write(port):
     anonymous_denied(port)
     with connection(port, "admin-a", "fixture-admin-a") as a, connection(port, "admin-b", "fixture-admin-b") as b:
@@ -164,6 +273,7 @@ def write(port):
             publish(p, ORG_B, 4, b"other", 1)
         check_state(a, ORG_A, [(1, b"first"), (2, b"second")])
         check_state(b, ORG_B, [(4, b"other")])
+        consumer_write(port, a, b)
 
 
 def replay(port):
@@ -174,6 +284,7 @@ def replay(port):
             result = p.request(route(ORG_A), event(ORG_A, 5, b"overflow-after-restart"), "05" * 16)
             assert "error" in result
         check_state(a, ORG_A, [(1, b"first"), (2, b"second")])
+        consumer_replay(port, a, b)
 
 
 if __name__ == "__main__":
