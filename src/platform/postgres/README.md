@@ -401,3 +401,31 @@ trusted provisioner, holds actual sessions, exercises suspension,
 restoration and archival, and checks that unrelated tenant access and
 existing application restoration remain unchanged. The test credentials
 and grants are disposable, never production configuration.
+
+
+## Initial outbox writer connection verification (#205)
+
+The explicit `outbox_access::verify_writer` primitive validates one
+authenticated PostgreSQL connection against a trusted organization ID.
+It requires the deterministic writer identity, matching tenant marker and
+database owner, a restricted login without inherited memberships, no
+CONNECT on any other named organization database, and exact effective
+schema/table/column privileges: marker SELECT, identity.settings INSERT,
+and INSERT on precisely organization_id, event_id and frame in
+identity.event_outbox. It rejects table-wide outbox INSERT, additional
+column privileges, grant options, routine execution, sequence access,
+unexpected schema usage and ownership. Missing required privileges also
+fail closed. The check is intentionally scoped to the current
+organization schema model and named tenant databases, not a complete
+cluster-wide security audit.
+
+The real lifecycle fixture grants permissions only to disposable roles,
+tests the verifier with actual authenticated sessions and deliberately
+drifted privileges, and retains the suspension/archival drain contract.
+The verifier neither creates roles nor grants access; it does not
+replace catalog lifecycle/entitlement admission, trusted TLS/credentials,
+or continuous ACL enforcement. The initial insert-only settings contract
+is not a general-purpose domain repository. Explicit enrollment,
+subscription disable integration, reactivation policy, relay verifier
+and per-connection pool integration remain gates before operational
+activation.
