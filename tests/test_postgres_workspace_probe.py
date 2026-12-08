@@ -11,6 +11,24 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class PostgresWorkspaceContract(unittest.TestCase):
+    def test_baseline_fingerprint_uses_committed_bytes_not_checkout_eol(self):
+        import subprocess
+        from probe_postgres_workspace import committed_lock
+        with tempfile.TemporaryDirectory() as temp:
+            checkout = Path(temp)
+            def git(*args):
+                subprocess.run(["git", *args], cwd=checkout, check=True, stdout=subprocess.DEVNULL)
+            git("init")
+            git("config", "core.autocrlf", "false")
+            original = b"version = 4\n"
+            lockfile = checkout / "Cargo.lock"
+            lockfile.write_bytes(original)
+            git("add", "Cargo.lock")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture")
+            lockfile.write_bytes(original.replace(b"\n", b"\r\n"))
+            self.assertEqual(committed_lock(checkout), original)
+            self.assertNotEqual(lockfile.read_bytes(), original)
+
     def test_transform_preserves_unrelated_dependencies_and_migration_bytes(self):
         import shutil
         with tempfile.TemporaryDirectory() as temp:
