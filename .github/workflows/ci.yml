@@ -120,3 +120,5 @@ jobs:
         run: bash scripts/test_messaging.sh
       - name: Real isolated PostgreSQL outbox candidate
         run: python3 scripts/test_outbox_postgres_candidate.py
+      - name: Real isolated PostgreSQL inbox transaction and duplicate effects
+        run: python3 scripts/test_inbox_postgres_candidate.py
