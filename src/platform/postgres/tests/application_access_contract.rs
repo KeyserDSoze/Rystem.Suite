@@ -662,7 +662,7 @@ async fn application_roles_isolate_schemas_and_organizations() {
         .unwrap();
     verify_relay(&mut relay, a).await.unwrap();
     // Same signature, owner and ACLs are insufficient if the SQL body drifts.
-    sqlx::query("CREATE OR REPLACE FUNCTION identity.claim_outbox(p_org uuid,p_seconds integer) RETURNS SETOF identity.event_outbox LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path=pg_catalog AS $ SELECT * FROM identity.event_outbox WHERE false $")
+    sqlx::query("CREATE OR REPLACE FUNCTION identity.claim_outbox(p_org uuid,p_seconds integer) RETURNS SETOF identity.event_outbox LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path=pg_catalog AS $$ SELECT * FROM identity.event_outbox WHERE false $$")
         .execute(&mut bootstrap).await.unwrap();
     assert_eq!(
         verify_relay(&mut relay, a).await,
@@ -672,13 +672,10 @@ async fn application_roles_isolate_schemas_and_organizations() {
     let (_, claim) = migration
         .split_once("CREATE FUNCTION identity.claim_outbox(")
         .unwrap();
-    let (definition, _) = claim.split_once("$;").unwrap();
-    let restore = format!("CREATE OR REPLACE FUNCTION identity.claim_outbox({definition}$;")
+    let (definition, _) = claim.split_once("$$;").unwrap();
+    let restore = format!("CREATE OR REPLACE FUNCTION identity.claim_outbox({definition}$$;")
         .replace("SECURITY INVOKER", "SECURITY DEFINER");
-    sqlx::query(&restore)
-        .execute(&mut bootstrap)
-        .await
-        .unwrap();
+    sqlx::query(&restore).execute(&mut bootstrap).await.unwrap();
     verify_relay(&mut relay, a).await.unwrap();
     bootstrap.close().await.unwrap();
     relay.close().await.unwrap();
