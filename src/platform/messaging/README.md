@@ -338,3 +338,40 @@ broker deduplication has a finite window, so the durable inbox remains
 necessary. Bounded retry/DLQ, durable state rehydration, role-specific
 database privileges and real crash/concurrency tests are subsequent
 increments.
+
+
+## Isolated PostgreSQL outbox candidate (#200)
+
+The reviewed SQL experiment in `probes/postgres-outbox/schema.sql`
+runs in two disposable organization databases, each with a single
+organization marker and an identity-schema outbox. The frame constraints
+check bounded size, magic, event ID, organization ID and identity app
+tag; full canonical decoding and scope-bound receipt validation remain
+Rust adapter responsibilities. The immutable event ID is unique within
+the database. The domain change and insertion must share a transaction.
+
+Claim uses a database clock, one due row and
+`FOR UPDATE SKIP LOCKED`. Each claim increments a signed bigint fencing
+generation and leases for 1–300 seconds. Expired claims can be recovered
+without changing the original bytes. Release and completion are
+conditional on organization, ID, current generation, leased state and
+unexpired deadline. Completion records a positive bigint broker sequence;
+published events cannot be claimed again. Release accepts an explicit
+0–86400 second delay; this is a fixture bound, not a retry policy.
+An adapter must reject broker sequences outside PostgreSQL bigint range
+and must not hold its claim transaction across network I/O.
+
+Run `python3 scripts/test_outbox_postgres_candidate.py` against its own
+disposable PostgreSQL 17.12 Docker container. The contract checks atomic
+rollback and commit, wrong tenant/application and duplicate ID rejection,
+concurrent claims, expiry recovery, stale lease rejection, exact retained
+bytes and terminal completion. The fixture owner is trusted and can
+simulate expiry by changing the deadline; the test does not assert
+immutable columns or state against arbitrary owner SQL.
+
+The candidate is deliberately outside the production migration registry.
+No existing migration, runtime role grants, live Cargo manifest or lock
+is changed. A subsequent increment must review application/relay role
+ACLs and immutable column boundaries, durable Rust transaction adapter,
+organization schema release and crash/restart contracts. No worker or
+durable inbox is deployed.
