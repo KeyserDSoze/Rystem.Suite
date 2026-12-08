@@ -83,3 +83,33 @@ and scanner exit status/stdout/stderr even if the scanner reports findings.
 The live workspace remains unchanged. A passed scan is evidence for this
 particular lock and advisory database snapshot, not an exemption from
 future review. No WebAuthn dependency or production deployment is enabled.
+
+
+## Candidate license evidence and fresh advisory remediation (#186, #187)
+
+The full workspace candidate now publishes license-review.json with the
+committed source identity, transformed manifest/source fingerprints,
+exact dependency inventory (registry source, checksum, declared license,
+license-file presence and declared minimum Rust version) and license delta.
+All replay jobs compare that evidence. Removed packages are identified by
+their old lock entries; metadata for removed/inactive packages is not
+inferred. Retained external licenses must be present. The existing WebAuthn
+helper still requires its exact WebAuthn candidate by default. This is a
+technical inventory, not license approval (#47).
+
+The initial strict candidate audit (47953962933, job 147099471728,
+artifact 16119872292, lock SHA-256 0cba0cb1d5b283b13c39a968f0e6a3cdef525a543d9c32be5d89f54fc4ae91a1)
+found two newly published advisories on serde_json 1.0.154:
+RUSTSEC-2026-0649 and RUSTSEC-2026-0650 (2026-12-06). No warnings were
+reported. The ledger job 147099471665 confirmed bidirectional compatibility
+with the original macro, including drift rejection. These are historical
+results for the old fingerprint, not a clean audit.
+
+Issue #187 updates the existing workspace serde_json minimum and exact lock
+entry to 1.0.157. Official crates.io index metadata lists the version as
+non-yanked with Rust 1.71 minimum; normal dependencies and feature
+declarations are unchanged from 1.0.154. Only its lock version/checksum
+change; locked CI must verify the resolution on Rust 1.89. The new
+candidate and WebAuthn probes must resolve from the updated baseline and
+repeat strict audit, without suppressing any finding. No exploitation or
+runtime exposure claim is inferred from lockfile findings.

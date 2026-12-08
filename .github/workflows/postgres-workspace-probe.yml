@@ -11,6 +11,7 @@ on:
       - 'scripts/audit_postgres_workspace.py'
       - 'scripts/test_postgres_workspace_ledger.sh'
       - 'tests/test_postgres_workspace_audit.py'
+      - 'tests/test_postgres_workspace_license.py'
       - 'tests/test_postgres_workspace_probe.py'
       - 'probes/postgres-only/**'
       - 'Cargo.toml'
@@ -29,7 +30,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - run: python3 -m unittest discover -s tests -p test_postgres_workspace_probe.py
+      - run: python3 -m unittest discover -s tests -p 'test_postgres_workspace*.py'
       - name: Resolve full disposable candidate
         id: resolve
         run: |
