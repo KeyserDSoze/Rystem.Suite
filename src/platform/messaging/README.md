@@ -475,3 +475,33 @@ all remediated seed identities/checksums and exclude unrelated database
 drivers. The combined audit must independently pass on that exact lock.
 No production dependency, manifest, role or migration change is made.
 Owner-reviewed coordinated adoption (#47/#153) remains required.
+
+
+## Isolated durable inbox transaction contract (#210)
+
+The owner-only candidate `probes/postgres-inbox/schema.sql` stores
+an immutable receipt keyed by organization, identity application
+(the private schema and frame tag), stable consumer name and event ID.
+A caller begins a READ COMMITTED transaction, registers the exact
+canonical frame, applies its local domain effect only when the routine
+returns 'new', and commits both. 'duplicate' means the same persisted
+frame and no additional effect; a changed frame with the same key
+raises an identity collision. Broker acknowledgement belongs strictly
+after commit, outside the database transaction.
+
+The VOLATILE invoker routine inserts with ON CONFLICT DO NOTHING and
+reads the existing row in a subsequent statement. The unique constraint
+serializes duplicate deliveries: after a winner commits, a concurrent
+delivery sees the same receipt; after rollback, a contender can insert
+and apply the effect. Other isolation modes fail closed. The integration
+fixture observes the contender's actual lock wait, tests both commit
+and rollback outcomes and checks independent handlers/organizations,
+lost-ACK replay, invalid scope and immutable frame collision. Existing
+outbox writer/relay roles have neither inbox table access nor function
+execution. The fixture uses disposable PostgreSQL 17.12 and no real
+broker ACK; a future adapter must bind the trusted consumer identity,
+fully decode the canonical frame and commit before sending confirmed
+ACK. SQL checks only the bounded frame header and identity, not all
+canonical encoding. This contract does not cover external side effects,
+retention/cleanup, poison handling, production grants or schema release.
+Receipts must not be pruned while replay can still occur.
