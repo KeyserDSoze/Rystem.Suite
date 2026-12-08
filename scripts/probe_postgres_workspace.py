@@ -68,12 +68,21 @@ def transform(destination):
                             '    "src/platform/postgres",\n    "src/platform/sqlx-postgres-compat",')
     source = replace_once(lib.read_text(), OLD_MIGRATOR, NEW_MIGRATOR)
     facade = destination / "src/platform/sqlx-postgres-compat"
-    if facade.exists() or (postgres / "build.rs").exists():
-        raise ValueError("unexpected existing candidate files")
+    if facade.exists():
+        raise ValueError("unexpected existing candidate facade")
+    build = postgres / "build.rs"
+    original_build = 'fn main() {\n    println!("cargo:rerun-if-changed=migrations");\n    println!("cargo:rerun-if-changed=organization-migrations");\n}'
+    if build.read_text().strip() != original_build:
+        raise ValueError("unexpected existing PostgreSQL build script")
+    embedded_build = replace_once(
+        (ROOT / "probes/postgres-only/build.rs").read_text(),
+        '    println!("cargo:rerun-if-changed=migrations");',
+        '    println!("cargo:rerun-if-changed=migrations");\n    println!("cargo:rerun-if-changed=organization-migrations");',
+    )
     (facade / "src").mkdir(parents=True)
     (facade / "Cargo.toml").write_text(FACADE_MANIFEST, encoding="utf-8")
     (facade / "src/lib.rs").write_text(FACADE_SOURCE, encoding="utf-8")
-    shutil.copyfile(ROOT / "probes/postgres-only/build.rs", postgres / "build.rs")
+    build.write_text(embedded_build, encoding="utf-8")
     root_manifest.write_text(manifest, encoding="utf-8")
     lib.write_text(source, encoding="utf-8")
 
