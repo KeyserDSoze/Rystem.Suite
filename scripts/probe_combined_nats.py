@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import subprocess
+import shutil
 import tempfile
 
 from audit_postgres_workspace import require_clean_report
@@ -14,6 +15,7 @@ from probe_postgres_workspace import (
     ROOT, committed_lock, review_evidence, workspace_report,
 )
 from probe_webauthn import cargo_metadata, checkout_commit, dependency_report, license_delta, sha256
+from probe_serde_yank import HOST_MANIFEST, read_bundle as read_remediation_bundle
 
 
 def combined_report(seed, candidate):
@@ -31,15 +33,35 @@ def verify_seed(seed, actual, recorded, commit, observed_sources):
         raise ValueError("PostgreSQL seed identity or source mismatch")
 
 
-def resolve(workspace, seed_bundle, bundle):
+def read_serde_seed(bundle, baseline, commit):
+    seed = (bundle / "Cargo.lock").read_bytes()
+    pg, validated = read_remediation_bundle(bundle, commit, baseline, sha256(seed))
+    review = json.loads((bundle / "license-review.json").read_text(encoding="utf-8"))
+    sources = review.get("candidate_sources", {})
+    delta = review.get("license_delta", {})
+    if (review.get("base_commit") != commit
+            or not isinstance(sources, dict) or not sources.get(HOST_MANIFEST)
+            or delta.get("base_lock_sha256") != sha256(pg)
+            or delta.get("lock_sha256") != sha256(validated)):
+        raise ValueError("remediated seed review identity mismatch")
+    return pg, validated, review
+
+
+def resolve(workspace, seed_bundle, bundle, *, serde_seed=False):
     baseline = committed_lock()
     original_lock = (ROOT / "Cargo.lock").read_bytes()
-    seed = (seed_bundle / "Cargo.lock").read_bytes()
-    seed_report = json.loads((seed_bundle / "report.json").read_text(encoding="utf-8"))
-    if workspace_report(baseline, seed) != seed_report:
-        raise ValueError("invalid PostgreSQL seed report")
-    seed_evidence = json.loads((seed_bundle / "license-review.json").read_text(encoding="utf-8"))
-    observed = review_evidence(workspace, baseline, seed)
+    if serde_seed:
+        pg, seed, seed_evidence = read_serde_seed(seed_bundle, baseline, checkout_commit(ROOT))
+        observed = review_evidence(workspace, pg, seed)
+        observed["candidate_sources"][HOST_MANIFEST] = sha256(
+            (workspace / HOST_MANIFEST).read_text(encoding="utf-8").encode("utf-8"))
+    else:
+        seed = (seed_bundle / "Cargo.lock").read_bytes()
+        seed_report = json.loads((seed_bundle / "report.json").read_text(encoding="utf-8"))
+        if workspace_report(baseline, seed) != seed_report:
+            raise ValueError("invalid PostgreSQL seed report")
+        seed_evidence = json.loads((seed_bundle / "license-review.json").read_text(encoding="utf-8"))
+        observed = review_evidence(workspace, baseline, seed)
     verify_seed(seed, (workspace / "Cargo.lock").read_bytes(), seed_evidence,
                 checkout_commit(ROOT), observed["candidate_sources"])
     if observed != seed_evidence:
@@ -48,6 +70,8 @@ def resolve(workspace, seed_bundle, bundle):
     if (workspace / MANIFEST).read_text(encoding="utf-8") != blob(MANIFEST).decode("utf-8"):
         raise ValueError("unexpected messaging seed manifest")
     bundle.mkdir(parents=True, exist_ok=False)
+    if serde_seed:
+        shutil.copytree(seed_bundle, bundle / "serde-seed")
     (bundle / "postgres-seed.lock").write_bytes(seed)
     (bundle / "seed-review.json").write_text(json.dumps(seed_evidence, indent=2) + "\n", encoding="utf-8")
     (bundle / "manifest.toml").write_bytes(manifest)
@@ -72,6 +96,7 @@ def resolve(workspace, seed_bundle, bundle):
             raise ValueError("locked inspection changed combined inputs")
         result.update({
             "base_commit": checkout_commit(ROOT),
+            "serde_seed": serde_seed,
             "workspace_baseline_sha256": sha256(baseline),
             "manifest_sha256": sha256(manifest),
             "seed_review_sha256": sha256((bundle / "seed-review.json").read_bytes()),
@@ -96,17 +121,24 @@ def resolve(workspace, seed_bundle, bundle):
             raise ValueError("combined proof changed checkout lock")
 
 
-def audit(bundle, fingerprint, evidence):
+def audit(bundle, fingerprint, evidence, *, serde_seed=False):
     baseline = committed_lock()
     seed = (bundle / "postgres-seed.lock").read_bytes()
     lock = (bundle / "Cargo.lock").read_bytes()
     recorded = json.loads((bundle / "report.json").read_text(encoding="utf-8"))
     seed_bytes = (bundle / "seed-review.json").read_bytes()
     seed_review = json.loads(seed_bytes)
-    workspace_report(baseline, seed)
+    if serde_seed:
+        _, validated, review = read_serde_seed(
+            bundle / "serde-seed", baseline, checkout_commit(ROOT))
+        if validated != seed or review != seed_review:
+            raise ValueError("combined remediated seed mismatch")
+    else:
+        workspace_report(baseline, seed)
     expected = combined_report(seed, lock)
     manifest = candidate_manifest(blob(MANIFEST).decode("utf-8")).encode("utf-8")
     if (any(recorded.get(k) != v for k, v in expected.items())
+            or recorded.get("serde_seed", False) != serde_seed
             or recorded.get("base_commit") != checkout_commit(ROOT)
             or seed_review.get("base_commit") != checkout_commit(ROOT)
             or recorded.get("workspace_baseline_sha256") != sha256(baseline)
@@ -142,6 +174,7 @@ def main():
     parser.add_argument("--seed", type=Path)
     parser.add_argument("--bundle", type=Path, required=True)
     parser.add_argument("--audit", action="store_true")
+    parser.add_argument("--serde-seed", action="store_true")
     parser.add_argument("--fingerprint")
     parser.add_argument("--evidence", type=Path)
     args = parser.parse_args()
@@ -151,11 +184,11 @@ def main():
     if args.audit:
         if not args.fingerprint or args.evidence is None:
             parser.error("audit requires exact fingerprint and evidence path")
-        audit(args.bundle, args.fingerprint, args.evidence)
+        audit(args.bundle, args.fingerprint, args.evidence, serde_seed=args.serde_seed)
     else:
         if args.workspace is None or args.seed is None:
             parser.error("resolve requires prepared PostgreSQL seed")
-        resolve(args.workspace, args.seed, args.bundle)
+        resolve(args.workspace, args.seed, args.bundle, serde_seed=args.serde_seed)
 
 
 if __name__ == "__main__":
