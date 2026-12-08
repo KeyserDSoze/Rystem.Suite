@@ -527,3 +527,14 @@ a temporary directory outside the workspace; a failed audit does not
 suppress the replay jobs. Both evidence artifacts are retained even
 on failure. A passing candidate would still require coordinated owner
 review before any change to the operational workspace.
+
+
+The initial Cargo resolution exposed a required exact pin in
+`src/hosts/r-suite-api/Cargo.toml`: serde =1.0.229. The remediation now
+changes exactly that pin to =1.0.228 in the disposable workspace after
+recording the original PostgreSQL seed. Replay applies the identical
+transformation and verifies the API manifest hash in the source review.
+Missing or duplicate transformation anchors fail closed. The live
+manifest and lock remain untouched. The initial resolution failed
+before the audit or platform replay; a successful replacement and
+strict scan have not yet been established.
