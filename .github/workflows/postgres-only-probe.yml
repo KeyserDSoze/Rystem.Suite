@@ -1,0 +1,72 @@
+name: PostgreSQL-only dependency proof
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/postgres-only-probe.yml'
+      - 'probes/postgres-only/**'
+      - 'scripts/probe_postgres_only.py'
+      - 'tests/test_postgres_only_probe.py'
+      - 'src/platform/postgres/migrations/**'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: rustc --version
+      - name: Validate lock inventory contract
+        run: python3 -m unittest discover -s tests -p test_postgres_only_probe.py
+      - name: Resolve and compare embedded migrations
+        run: python3 scripts/probe_postgres_only.py "$RUNNER_TEMP/postgres-only"
+      - name: Real PostgreSQL ledger and checksum drift
+        shell: bash
+        run: |
+          set -euo pipefail
+          cid="$(docker run --rm -d -e POSTGRES_PASSWORD=fixture-bootstrap-only -p 127.0.0.1::5432 postgres:17.12-alpine)"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          bootstrap() {
+            docker exec -i -e PGPASSWORD=fixture-bootstrap-only "$cid" psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -At "$@"
+          }
+          for i in {1..60}; do
+            if bootstrap -c 'SELECT 1' >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          test "$(bootstrap -c 'SELECT 1')" = 1
+          bootstrap <<'SQL'
+          CREATE ROLE rsuite_catalog_owner LOGIN PASSWORD 'fixture-owner-only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+          CREATE ROLE rsuite_catalog_runtime LOGIN NOINHERIT;
+          CREATE ROLE rsuite_catalog_worker LOGIN NOINHERIT;
+          CREATE ROLE rsuite_catalog_admin LOGIN NOINHERIT;
+          CREATE ROLE rsuite_catalog_issuer LOGIN NOINHERIT;
+          CREATE ROLE rsuite_catalog_grantor LOGIN NOINHERIT;
+          CREATE ROLE rsuite_provisioner LOGIN CREATEDB CREATEROLE;
+          CREATE DATABASE r_suite_shared OWNER rsuite_catalog_owner;
+          REVOKE ALL ON DATABASE r_suite_shared FROM PUBLIC;
+          GRANT CONNECT ON DATABASE r_suite_shared TO rsuite_catalog_runtime,rsuite_catalog_worker,rsuite_catalog_admin,rsuite_catalog_issuer,rsuite_catalog_grantor;
+          SQL
+          port="$(docker port "$cid" 5432/tcp | sed 's/.*://')"
+          export RSUITE_PROBE_DATABASE_URL="postgres://rsuite_catalog_owner:fixture-owner-only@127.0.0.1:$port/r_suite_shared?sslmode=disable"
+          cd "$RUNNER_TEMP/postgres-only"
+          cargo test --locked embedded_replays_catalog_ledger_and_rejects_drift -- --ignored
+      - name: Publish exact candidate evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: postgres-only-evidence-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/postgres-only/Cargo.lock
+            ${{ runner.temp }}/postgres-only/report.json
+            ${{ runner.temp }}/postgres-only/tree.txt
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Confirm unchanged workspace
+        if: always()
+        run: git diff --exit-code HEAD -- Cargo.lock Cargo.toml src
