@@ -18,7 +18,11 @@ from audit_postgres_workspace import require_clean_report
 
 
 def combined_report(seed, candidate):
-    result = report(seed, candidate)
+    # The direct PostgreSQL seed must remain RSA-free. WebAuthn itself
+    # requires the exact patched registry RSA version observed in the proof;
+    # all other RSA versions and SQLx backends stay forbidden.
+    report(seed, seed)
+    result = report(seed, candidate, allowed_rsa_versions=("0.10.0",))
     before = {(p["name"], p["version"], p["source"]): p
               for p in lock_inventory(seed, require_candidate=False)}
     after = {(p["name"], p["version"], p["source"]): p
@@ -29,6 +33,7 @@ def combined_report(seed, candidate):
         raise ValueError("combined resolution changed a seed package identity")
     if any(key[2] is None for key in after.keys() - before.keys()):
         raise ValueError("combined resolution added an unexpected local package")
+    result["rsa_candidate"] = sorted(f"{name}@{version}" for name, version, _ in after if name == "rsa")
     result["scope"] = "combined disposable candidate; not adoption or an advisory waiver"
     return result
 
@@ -56,7 +61,22 @@ def resolve(workspace, seed_bundle, bundle):
     subprocess.run(["cargo", "check", "--workspace", "--all-targets", "--all-features"],
                    cwd=workspace, check=True)
     lock = (workspace / "Cargo.lock").read_bytes()
-    result = combined_report(seed, lock)
+    # Preserve exact rejected resolutions too; a failed guard is evidence,
+    # never authorization to advance to the audit/adoption stage.
+    bundle.mkdir()
+    (bundle / "Cargo.lock").write_bytes(lock)
+    (bundle / "postgres-seed.lock").write_bytes(seed)
+    (bundle / "manifest.toml").write_bytes(source)
+    try:
+        result = combined_report(seed, lock)
+    except ValueError as error:
+        (bundle / "rejection.json").write_text(json.dumps({
+            "base_commit": checkout_commit(ROOT),
+            "seed_sha256": sha256(seed),
+            "candidate_sha256": sha256(lock),
+            "error": str(error),
+        }, indent=2) + "\n", encoding="utf-8")
+        raise
     subprocess.run(["cargo", "check", "--workspace", "--all-targets", "--all-features", "--locked"],
                    cwd=workspace, check=True)
     tree = subprocess.check_output(TREE_ARGS, cwd=workspace, text=True, encoding="utf-8")
@@ -73,10 +93,6 @@ def resolve(workspace, seed_bundle, bundle):
         "graph": graph,
         "chrono_lock_parents": chrono_lock_parents(lock),
     })
-    bundle.mkdir()
-    (bundle / "Cargo.lock").write_bytes(lock)
-    (bundle / "postgres-seed.lock").write_bytes(seed)
-    (bundle / "manifest.toml").write_bytes(source)
     (bundle / "tree.txt").write_text(tree, encoding="utf-8")
     (bundle / "report.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     (bundle / "license-review.json").write_text(
