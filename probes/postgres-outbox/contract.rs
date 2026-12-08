@@ -1,0 +1,101 @@
+//! Isolated SQLx outbox repository contract.
+#[path = "outbox_repository_candidate/repository.rs"]
+mod repository;
+
+use repository::{OutboxRepository, RepositoryError};
+use r_suite_messaging::{
+    jetstream::{JetStreamBoundary, PublishReceipt}, Application, EventEnvelope, EventId,
+    EventKind, EventScope, EventVersion, OrganizationId,
+};
+use sqlx::{postgres::PgPoolOptions, PgPool};
+use std::time::Duration;
+
+fn scope(org: u8) -> EventScope {
+    EventScope::new(OrganizationId::new([org; 16]).unwrap(), Application::Identity)
+}
+
+fn event(scope: EventScope, id: u8) -> EventEnvelope {
+    EventEnvelope::new(
+        EventId::new([id; 16]).unwrap(), scope,
+        EventKind::new("organization-updated").unwrap(),
+        EventVersion::new(1).unwrap(), 100, b"repository fixture",
+    ).unwrap()
+}
+
+fn receipt(scope: EventScope, id: u8, sequence: u64) -> PublishReceipt {
+    JetStreamBoundary::new(scope).prepare(&event(scope, id)).unwrap()
+        .confirm(Some(("EVENTS", sequence, true))).unwrap()
+}
+
+async fn pool(port: u16, role: &str, password: &str) -> PgPool {
+    PgPoolOptions::new().max_connections(2).acquire_timeout(Duration::from_secs(5))
+        .connect(&format!("postgres://{role}:{password}@127.0.0.1:{port}/outbox_a?sslmode=disable"))
+        .await.expect("fixture connection")
+}
+
+#[tokio::test]
+async fn real_transaction_and_fenced_repository() {
+    let port = std::env::var("RSUITE_OUTBOX_FIXTURE_PORT").unwrap().parse().unwrap();
+    let writer = pool(port, "outbox_a_writer", "fixture-outbox_a_writer").await;
+    let relay = pool(port, "outbox_a_relay", "fixture-outbox_a_relay").await;
+    let owner = pool(port, "outbox_fixture_owner", "fixture-outbox-owner").await;
+    let a = scope(2);
+    let b = scope(3);
+    let repo = OutboxRepository::new(a).unwrap();
+    let original = event(a, 7);
+    let mut tx = writer.begin().await.unwrap();
+    sqlx::query("INSERT INTO identity.settings VALUES('rust-repository','new')")
+        .execute(&mut *tx).await.unwrap();
+    assert_eq!(repo.enqueue(&mut tx, &event(b, 7)).await, Err(RepositoryError::ScopeMismatch));
+    repo.enqueue(&mut tx, &original).await.unwrap();
+    tx.rollback().await.unwrap();
+    assert!(repo.claim(&relay, 30).await.unwrap().is_none());
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.settings WHERE key='rust-repository'")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(count, 0);
+
+    let mut tx = writer.begin().await.unwrap();
+    sqlx::query("INSERT INTO identity.settings VALUES('rust-repository','new')")
+        .execute(&mut *tx).await.unwrap();
+    repo.enqueue(&mut tx, &original).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut duplicate = writer.begin().await.unwrap();
+    assert_eq!(repo.enqueue(&mut duplicate, &original).await, Err(RepositoryError::Duplicate));
+    duplicate.rollback().await.unwrap();
+
+    let first = repo.claim(&relay, 30).await.unwrap().unwrap();
+    assert_eq!(first.envelope().encode(), original.encode());
+    assert_eq!(first.generation(), 1);
+    assert!(repo.claim(&relay, 30).await.unwrap().is_none());
+    sqlx::query("UPDATE identity.event_outbox SET lease_until=clock_timestamp()-interval '1 second' WHERE event_id=$1::uuid")
+        .bind("07070707-0707-0707-0707-070707070707")
+        .execute(&owner).await.unwrap();
+    let second = repo.claim(&relay, 30).await.unwrap().unwrap();
+    assert_eq!(second.generation(), 2);
+    assert_eq!(second.envelope().encode(), original.encode());
+    assert_eq!(repo.complete(&relay, &first, &receipt(a, 7, 42)).await, Err(RepositoryError::LeaseLost));
+    for wrong in [receipt(b, 7, 42), receipt(a, 8, 42), receipt(a, 7, u64::MAX)] {
+        assert_eq!(repo.complete(&relay, &second, &wrong).await, Err(RepositoryError::ReceiptMismatch));
+    }
+    repo.release(&relay, &second, 0).await.unwrap();
+    let third = repo.claim(&relay, 30).await.unwrap().unwrap();
+    assert_eq!(third.generation(), 3);
+    repo.complete(&relay, &third, &receipt(a, 7, 42)).await.unwrap();
+    assert!(repo.claim(&relay, 30).await.unwrap().is_none());
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.event_outbox WHERE event_id='07070707-0707-0707-0707-070707070707' AND state='published' AND broker_sequence=42 AND generation=3")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(count, 1);
+
+    // Database header checks do not replace canonical decoding.
+    let mut malformed = event(a, 8).encode();
+    malformed[38] = 0;
+    malformed[39] = 0;
+    sqlx::query("INSERT INTO identity.event_outbox(organization_id,event_id,frame) VALUES($1::uuid,$2::uuid,$3)")
+        .bind("02020202-0202-0202-0202-020202020202")
+        .bind("08080808-0808-0808-0808-080808080808").bind(malformed)
+        .execute(&owner).await.unwrap();
+    assert_eq!(repo.claim(&relay, 30).await.unwrap_err(), RepositoryError::CorruptRecord);
+    let generation: i64 = sqlx::query_scalar("SELECT generation FROM identity.event_outbox WHERE event_id='08080808-0808-0808-0808-080808080808'")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(generation, 0);
+}
