@@ -6,7 +6,8 @@ from pathlib import Path
 import subprocess
 
 from probe_postgres_only import ROOT, inventory, report
-from probe_webauthn import archive_checkout
+from probe_webauthn import (archive_checkout, cargo_metadata, checkout_commit,
+                            dependency_report, license_delta, sha256)
 
 MEMBERS = {"r-suite-api", "r-suite-cache", "r-suite-postgres", "r-i-domain",
            "r-i-application", "r-i-infrastructure"}
@@ -112,6 +113,28 @@ def materialize(destination):
         ))
 
 
+def review_evidence(destination, baseline, candidate):
+    rows = dependency_report(candidate, cargo_metadata(destination), require_candidate=False)
+    review = license_delta(baseline, candidate, rows, require_candidate=False)
+    transformed = (
+        "Cargo.toml",
+        "src/platform/sqlx-postgres-compat/Cargo.toml",
+        "src/platform/sqlx-postgres-compat/src/lib.rs",
+        "src/platform/postgres/build.rs",
+        "src/platform/postgres/src/lib.rs",
+    )
+    # Hash canonical LF source text, since generated text files use native EOL.
+    return {
+        "base_commit": checkout_commit(ROOT),
+        "candidate_sources": {
+            name: sha256((destination / name).read_text(encoding="utf-8").encode("utf-8"))
+            for name in transformed
+        },
+        "packages": rows,
+        "license_delta": review,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
@@ -145,8 +168,15 @@ def main():
         (bundle / "report.json").write_text(json.dumps(actual, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(actual, indent=2), flush=True)
     subprocess.run(["cargo", "check", "--workspace", "--all-targets", "--all-features", "--locked"], cwd=destination, check=True)
+    evidence = review_evidence(destination, baseline, candidate)
+    review_path = bundle / "license-review.json"
     if args.replay:
+        if evidence != json.loads(review_path.read_text(encoding="utf-8")):
+            raise ValueError("candidate dependency metadata, license or source evidence mismatch")
         subprocess.run(["cargo", "test", "--workspace", "--all-targets", "--locked"], cwd=destination, check=True)
+    else:
+        review_path.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+        print("Exact PostgreSQL candidate dependency and license inventory recorded.", flush=True)
     if lock.read_bytes() != candidate or (ROOT / "Cargo.lock").read_bytes() != checkout_lock:
         raise ValueError("locked validation changed candidate or baseline")
 
