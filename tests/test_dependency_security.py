@@ -9,6 +9,16 @@ REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 
 
 class DependencySecurityContract(unittest.TestCase):
+    def test_serde_json_patched_for_december_2026_advisories(self):
+        lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
+        entries = [p for p in lock["package"] if p["name"] == "serde_json"]
+        self.assertTrue(entries)
+        for package in entries:
+            self.assertRegex(package["version"], r"^\d+\.\d+\.\d+$")
+            self.assertGreaterEqual(tuple(map(int, package["version"].split("."))), (1, 0, 157))
+            self.assertEqual(package["source"], REGISTRY)
+            self.assertRegex(package["checksum"], r"^[0-9a-f]{64}$")
+
     def test_pin_project_lite_not_known_yanked(self):
         lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
         entries = [p for p in lock["package"] if p["name"] == "pin-project-lite"]
