@@ -286,6 +286,7 @@ pub async fn migrate_shared(url: &str) -> Result<(), CatalogError> {
     result
 }
 
+pub mod outbox_access;
 pub mod provisioning;
 
 pub mod router;
