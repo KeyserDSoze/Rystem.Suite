@@ -343,6 +343,7 @@ pub mod jetstream {
             }
             Ok(PublishRequest {
                 id: event.id(),
+                scope: event.scope(),
                 subject: event.subject(),
                 message_id: event.deduplication_id(),
                 frame: event.encode(),
@@ -368,6 +369,7 @@ pub mod jetstream {
     /// not generate another event ID or mutate the payload.
     pub struct PublishRequest {
         id: EventId,
+        scope: EventScope,
         subject: String,
         message_id: String,
         frame: Vec<u8>,
@@ -413,6 +415,7 @@ pub mod jetstream {
             }
             Ok(PublishReceipt {
                 id: self.id,
+                scope: self.scope,
                 sequence,
                 duplicate,
             })
@@ -423,6 +426,7 @@ pub mod jetstream {
     #[derive(Debug)]
     pub struct PublishReceipt {
         id: EventId,
+        scope: EventScope,
         sequence: u64,
         duplicate: bool,
     }
@@ -432,12 +436,189 @@ pub mod jetstream {
             self.id
         }
 
+        pub fn scope(&self) -> EventScope {
+            self.scope
+        }
+
         pub fn sequence(&self) -> u64 {
             self.sequence
         }
 
         pub fn is_duplicate(&self) -> bool {
             self.duplicate
+        }
+    }
+}
+
+/// Pure outbox lifecycle. The storage adapter must persist each transition
+/// atomically and fence updates by the same scope, ID and lease generation.
+pub mod outbox {
+    use super::{jetstream::PublishReceipt, EventEnvelope, EventId, EventScope};
+    use std::fmt;
+
+    const MAX_TIME: u64 = i64::MAX as u64;
+    const MAX_LEASE_SECONDS: u64 = 300;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum OutboxError {
+        ScopeMismatch,
+        InvalidTime,
+        NotDue,
+        LeaseLost,
+        ReceiptMismatch,
+        GenerationExhausted,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum OutboxStatus {
+        Pending,
+        Leased,
+        Published,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct Lease {
+        scope: EventScope,
+        id: EventId,
+        generation: u64,
+    }
+
+    impl fmt::Debug for Lease {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("Lease").finish_non_exhaustive()
+        }
+    }
+
+    enum State {
+        Pending { due: u64 },
+        Leased { since: u64, until: u64 },
+        Published,
+    }
+
+    /// One immutable envelope and monotonic fencing generation. A fresh
+    /// record must never replace a previously persisted event with the same ID.
+    pub struct OutboxRecord {
+        envelope: EventEnvelope,
+        generation: u64,
+        state: State,
+    }
+
+    impl fmt::Debug for OutboxRecord {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("OutboxRecord")
+                .field("status", &self.status())
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl OutboxRecord {
+        pub fn new(
+            scope: EventScope,
+            envelope: EventEnvelope,
+            due: u64,
+        ) -> Result<Self, OutboxError> {
+            if envelope.scope() != scope {
+                return Err(OutboxError::ScopeMismatch);
+            }
+            valid_time(due)?;
+            Ok(Self {
+                envelope,
+                generation: 0,
+                state: State::Pending { due },
+            })
+        }
+
+        pub fn envelope(&self) -> &EventEnvelope {
+            &self.envelope
+        }
+
+        pub fn status(&self) -> OutboxStatus {
+            match self.state {
+                State::Pending { .. } => OutboxStatus::Pending,
+                State::Leased { .. } => OutboxStatus::Leased,
+                State::Published => OutboxStatus::Published,
+            }
+        }
+
+        /// Claim a due event or recover an expired lease. Expiry is exclusive.
+        /// Time is supplied by a trusted storage clock, not a request payload.
+        pub fn claim(&mut self, now: u64, seconds: u64) -> Result<Lease, OutboxError> {
+            valid_time(now)?;
+            if !(1..=MAX_LEASE_SECONDS).contains(&seconds) {
+                return Err(OutboxError::InvalidTime);
+            }
+            let until = now
+                .checked_add(seconds)
+                .filter(|value| *value <= MAX_TIME)
+                .ok_or(OutboxError::InvalidTime)?;
+            match self.state {
+                State::Pending { due } if now >= due => {}
+                State::Leased { until, .. } if now >= until => {}
+                _ => return Err(OutboxError::NotDue),
+            }
+            let generation = self
+                .generation
+                .checked_add(1)
+                .filter(|value| *value <= MAX_TIME)
+                .ok_or(OutboxError::GenerationExhausted)?;
+            self.generation = generation;
+            self.state = State::Leased { since: now, until };
+            Ok(Lease {
+                scope: self.envelope.scope(),
+                id: self.envelope.id(),
+                generation,
+            })
+        }
+
+        /// A failed or uncertain send may be retried with the identical frame.
+        pub fn release(&mut self, lease: &Lease, now: u64, due: u64) -> Result<(), OutboxError> {
+            self.require_lease(lease, now)?;
+            valid_time(due)?;
+            if due < now {
+                return Err(OutboxError::InvalidTime);
+            }
+            self.state = State::Pending { due };
+            Ok(())
+        }
+
+        /// Only confirmed broker acceptance completes an active claim.
+        /// A duplicate receipt is also successful acceptance, not delivery
+        /// or completion of any consumer's domain transaction.
+        pub fn complete(
+            &mut self,
+            lease: &Lease,
+            now: u64,
+            receipt: &PublishReceipt,
+        ) -> Result<(), OutboxError> {
+            self.require_lease(lease, now)?;
+            if receipt.event_id() != self.envelope.id() || receipt.scope() != self.envelope.scope() {
+                return Err(OutboxError::ReceiptMismatch);
+            }
+            self.state = State::Published;
+            Ok(())
+        }
+
+        fn require_lease(&self, lease: &Lease, now: u64) -> Result<(), OutboxError> {
+            valid_time(now)?;
+            if lease.scope != self.envelope.scope()
+                || lease.id != self.envelope.id()
+                || lease.generation != self.generation
+            {
+                return Err(OutboxError::LeaseLost);
+            }
+            match self.state {
+                State::Leased { since, .. } if now < since => Err(OutboxError::InvalidTime),
+                State::Leased { until, .. } if now < until => Ok(()),
+                _ => Err(OutboxError::LeaseLost),
+            }
+        }
+    }
+
+    fn valid_time(value: u64) -> Result<(), OutboxError> {
+        if (1..=MAX_TIME).contains(&value) {
+            Ok(())
+        } else {
+            Err(OutboxError::InvalidTime)
         }
     }
 }
