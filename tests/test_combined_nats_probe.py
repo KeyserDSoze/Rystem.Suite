@@ -53,3 +53,45 @@ class CombinedNatsTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 verify_seed(seed, actual, evidence, commit, observed)
+
+
+    def test_remediated_seed_chain_rejects_tampering(self):
+        from probe_combined_nats import read_serde_seed
+        from probe_serde_yank import bundle_record, remediation_report, HOST_MANIFEST
+        from probe_postgres_workspace import workspace_report
+        from test_serde_yank_probe import lock as serde_lock
+
+        members = ["r-suite-api", "r-suite-cache", "r-suite-postgres",
+                   "r-suite-messaging", "r-i-domain", "r-i-application",
+                   "r-i-infrastructure"]
+        common = "".join(package(n, "0.1.0", None) for n in members).encode()
+        facade = package("rsuite-sqlx-postgres", "0.1.0", None).encode()
+        baseline = serde_lock("1.0.229", edge="syn 3.0.10") + common
+        pg = baseline + facade
+        seed = serde_lock("1.0.228") + common + facade
+        commit = "a" * 40
+        review = {"base_commit": commit, "candidate_sources": {
+            HOST_MANIFEST: "b" * 64,
+        }, "license_delta": {"base_lock_sha256": sha256(pg), "lock_sha256": sha256(seed)}}
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory)
+            (bundle / "seed.Cargo.lock").write_bytes(pg)
+            (bundle / "Cargo.lock").write_bytes(seed)
+            records = {
+                "bundle.json": bundle_record(commit, baseline, pg, seed),
+                "seed-report.json": workspace_report(baseline, pg),
+                "report.json": remediation_report(pg, seed),
+                "license-review.json": review,
+            }
+            for name, value in records.items():
+                (bundle / name).write_text(json.dumps(value))
+            self.assertEqual(read_serde_seed(bundle, baseline, commit), (pg, seed, review))
+            for name in records:
+                path = bundle / name
+                original = path.read_bytes()
+                path.write_text("{}")
+                with self.assertRaises(ValueError):
+                    read_serde_seed(bundle, baseline, commit)
+                path.write_bytes(original)
+            with self.assertRaises(ValueError):
+                read_serde_seed(bundle, baseline, "other")
