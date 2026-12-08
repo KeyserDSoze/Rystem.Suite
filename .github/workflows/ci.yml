@@ -111,5 +111,10 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Pure Rust messaging scope and acknowledgement contracts
+        run: |
+          cargo fmt -p r-suite-messaging -- --check
+          cargo test --locked -p r-suite-messaging
+          cargo clippy --locked -p r-suite-messaging --all-targets -- -D warnings
       - name: Real isolated JetStream event topology and ACL
         run: bash scripts/test_messaging.sh
