@@ -6,6 +6,10 @@ on:
     paths:
       - '.github/workflows/combined-nats-probe.yml'
       - 'scripts/probe_combined_nats.py'
+      - 'scripts/test_nats_producer_candidate.py'
+      - 'scripts/nats_events_contract.py'
+      - 'tests/fixtures/nats-events.conf'
+      - 'probes/nats-producer/**'
       - 'scripts/probe_postgres_workspace.py'
       - 'scripts/probe_postgres_only.py'
       - 'scripts/probe_nats.py'
@@ -45,6 +49,16 @@ jobs:
         with:
           name: combined-nats-${{ github.run_attempt }}
           path: ${{ runner.temp }}/combined-evidence/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Real isolated Rust producer contract
+        run: python3 scripts/test_nats_producer_candidate.py --workspace "$RUNNER_TEMP/combined-workspace" --bundle "$RUNNER_TEMP/combined-evidence" --evidence "$RUNNER_TEMP/producer-evidence"
+      - name: Preserve derived fixture lock evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: nats-producer-fixture-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/producer-evidence/
           if-no-files-found: warn
           retention-days: 7
       - if: always()
