@@ -375,3 +375,29 @@ The real catalog contract creates a synthetic exhausted event ahead of a healthy
 ## Organization release 3: owner-only identity outbox (#203)
 
 The immutable identity migration 0003 adds the unique constraint on the singleton organization marker required by the outbox foreign key, the identity.event_outbox table and its scoped claim/release/complete routines. All DDL and ledger entries commit within the existing verified provisioner transaction. Release 3 does not grant any runtime or relay role access. Functions are SECURITY INVOKER, fixed pg_catalog search_path, owned by rsuite_provisioner with PUBLIC execution revoked. Existing application ACL verification is unchanged. Before rollout, drain old pools and stop older binaries; upgrade organizations via the existing fleet command, which rejects unknown ledger versions and preserves data on failures. New routing requires release 3. No automatic downgrade, service role provisioning, runtime repository wiring or network publishing is included. The real registry contract reconstructs releases 1 and 2, tests atomic rollback on conflicting DDL, repeatable upgrade, retained settings, ledger versions, and rejection of future versions. The existing app roles must remain denied outbox DML and routine execution.
+
+
+## Reserved outbox identities and lifecycle revocation (#204)
+
+The deterministic organization-scoped service names are reserved as
+`rs_ow_<organization UUID without hyphens>` (writer) and
+`rs_or_<organization UUID without hyphens>` (relay). No production
+enrollment or grants are created here. The existing lifecycle operation
+includes both optional roles in CONNECT revocation and established
+session drain on suspension and archival, using its catalog row lock,
+tenant identity check and temporary role membership rollback.
+
+A generic active restoration does not authorize either role: missing
+roles are allowed, existing roles must satisfy the restricted role
+identity checks and have no effective CONNECT. A drifted role or
+unexpected CONNECT causes restoration to fail closed. Explicit future
+enrollment and restoration eligibility, separate service credentials,
+writer/domain transaction boundary, relay routine ownership and pool
+verification must be designed before service activation. This does not
+replace those gates or deploy any role.
+
+The lifecycle integration fixture creates login-only roles as the
+trusted provisioner, holds actual sessions, exercises suspension,
+restoration and archival, and checks that unrelated tenant access and
+existing application restoration remain unchanged. The test credentials
+and grants are disposable, never production configuration.
