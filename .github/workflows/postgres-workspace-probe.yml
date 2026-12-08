@@ -1,0 +1,85 @@
+name: PostgreSQL-only workspace candidate
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/postgres-workspace-probe.yml'
+      - 'scripts/probe_postgres_workspace.py'
+      - 'scripts/probe_postgres_only.py'
+      - 'tests/test_postgres_workspace_probe.py'
+      - 'probes/postgres-only/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'src/**'
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      fingerprint: ${{ steps.resolve.outputs.fingerprint }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests -p test_postgres_workspace_probe.py
+      - name: Resolve full disposable candidate
+        id: resolve
+        run: |
+          set -euo pipefail
+          python3 scripts/probe_postgres_workspace.py "$RUNNER_TEMP/pg-workspace" --bundle "$RUNNER_TEMP/pg-evidence"
+          fingerprint="$(python3 -c 'import json,os; from pathlib import Path; print(json.loads((Path(os.environ["RUNNER_TEMP"])/"pg-evidence/report.json").read_text())["candidate_sha256"])')"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: postgres-workspace-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pg-evidence/
+          if-no-files-found: error
+          retention-days: 7
+      - if: always()
+        run: git diff --exit-code HEAD -- Cargo.lock Cargo.toml src
+
+  validate:
+    needs: resolve
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: postgres-workspace-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pg-evidence
+      - name: Replay identical full candidate lock
+        shell: bash
+        env:
+          FINGERPRINT: ${{ needs.resolve.outputs.fingerprint }}
+        run: |
+          set -euo pipefail
+          python scripts/probe_postgres_workspace.py "$RUNNER_TEMP/pg-workspace" --bundle "$RUNNER_TEMP/pg-evidence" --replay --fingerprint "$FINGERPRINT"
+      - name: Browser fixture prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          command -v google-chrome || command -v chromium || command -v chromium-browser
+          if ! command -v certutil >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends libnss3-tools
+          fi
+      - name: Real catalog contracts on exact candidate
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/pg-workspace"
+          bash scripts/test_catalog.sh
+      - if: always()
+        run: git diff --exit-code HEAD -- Cargo.lock Cargo.toml src
