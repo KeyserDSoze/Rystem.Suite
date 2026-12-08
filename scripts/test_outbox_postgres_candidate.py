@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
 """Real disposable PostgreSQL outbox contract; no production DB access."""
 from pathlib import Path
+import os
+import shutil
+import tempfile
+import tomllib
 import subprocess
 import time
+
+from probe_webauthn import archive_checkout, sha256
 
 ROOT = Path(__file__).resolve().parents[1]
 ORG_A = "02020202-0202-0202-0202-020202020202"
@@ -220,9 +226,44 @@ def role_contract(f):
     print("Per-database writer/relay ACL, no-login routine owner and immutable envelope boundary verified.")
 
 
+def rust_contract(f):
+    with tempfile.TemporaryDirectory(prefix="rsuite-outbox-repository-") as directory:
+        workspace = Path(directory)
+        archive_checkout(ROOT, workspace)
+        manifest = workspace / "src/platform/postgres/Cargo.toml"
+        original = manifest.read_bytes()
+        assert "dev-dependencies" not in tomllib.loads(original.decode())
+        manifest.write_bytes(original + b'\n[dev-dependencies]\nr-suite-messaging = { path = "../messaging" }\n')
+        lock = workspace / "Cargo.lock"
+        baseline = lock.read_bytes()
+        subprocess.run(["cargo", "metadata", "--format-version", "1"],
+                       cwd=workspace, stdout=subprocess.DEVNULL, check=True, timeout=180)
+        derived = lock.read_bytes()
+        before, after = (tomllib.loads(data.decode()) for data in (baseline, derived))
+        local = next(p for p in before["package"] if p["name"] == "r-suite-postgres")
+        local["dependencies"] = sorted([*local["dependencies"], "r-suite-messaging"])
+        assert before == after, "candidate lock changed beyond local test edge"
+        print(f"Repository fixture lock {sha256(derived)}; base {sha256(baseline)}", flush=True)
+        tests = workspace / "src/platform/postgres/tests"
+        shutil.copyfile(ROOT / "probes/postgres-outbox/contract.rs", tests / "outbox_repository_candidate.rs")
+        target = tests / "outbox_repository_candidate"
+        target.mkdir()
+        implementation = ROOT / "probes/postgres-outbox/repository.rs"
+        if implementation.exists():
+            shutil.copyfile(implementation, target / "repository.rs")
+        port = subprocess.check_output(["docker", "port", f.cid, "5432/tcp"], text=True).strip().rsplit(":", 1)[1]
+        subprocess.run(["cargo", "test", "--locked", "-p", "r-suite-postgres", "--test",
+                        "outbox_repository_candidate"], cwd=workspace, check=True, timeout=600,
+                       env={**os.environ, "RSUITE_OUTBOX_FIXTURE_PORT": port})
+        assert lock.read_bytes() == derived
+        assert (ROOT / "Cargo.lock").read_bytes() == baseline
+        assert (ROOT / "src/platform/postgres/Cargo.toml").read_bytes() == original
+        print("Real Rust outbox repository and unchanged external lock graph verified.")
+
+
 def main():
     cid = subprocess.check_output(["docker", "run", "--rm", "-d", "-e",
-                                  "POSTGRES_PASSWORD=fixture-outbox-bootstrap",
+                                  "POSTGRES_PASSWORD=fixture-outbox-bootstrap", "-p", "127.0.0.1::5432",
                                   "postgres:17.12-alpine"], text=True).strip()
     f = Fixture(cid)
     try:
@@ -237,6 +278,7 @@ def main():
         f.bootstrap()
         contract(f)
         role_contract(f)
+        rust_contract(f)
     finally:
         subprocess.run(["docker", "rm", "-f", "-v", cid], check=False,
                        stdout=subprocess.DEVNULL)
