@@ -175,7 +175,11 @@ pub async fn verify_relay(conn: &mut PgConnection, id: OrganizationId) -> Result
                 AND has_function_privilege(current_user,p.oid,'EXECUTE')
                 AND NOT has_function_privilege(current_user,p.oid,'EXECUTE WITH GRANT OPTION')
                 AND NOT EXISTS (SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner)))
-                                WHERE grantee=0 AND privilege_type='EXECUTE'))
+                                WHERE privilege_type='EXECUTE'
+                                  AND (grantee NOT IN (SELECT oid FROM principals)
+                                       OR grantor<>p.proowner
+                                       OR (grantee<>(SELECT oid FROM principals WHERE rolname=$4)
+                                           AND is_grantable))))
          AND NOT EXISTS (
              SELECT 1 FROM principals x CROSS JOIN pg_proc p
              JOIN pg_namespace n ON n.oid=p.pronamespace
