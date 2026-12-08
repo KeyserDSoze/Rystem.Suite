@@ -375,3 +375,38 @@ is changed. A subsequent increment must review application/relay role
 ACLs and immutable column boundaries, durable Rust transaction adapter,
 organization schema release and crash/restart contracts. No worker or
 durable inbox is deployed.
+
+
+## Outbox writer and relay privilege boundary (#201)
+
+The separate fixture-only `probes/postgres-outbox/roles.sql` installs
+distinct per-database writer, relay and no-login routine-owner roles
+using the disposable bootstrap administrator. Only the writer has
+INSERT on the three immutable outbox columns (organization ID, event ID
+and frame). It can insert the fixture domain change in the same
+transaction, but cannot select, update, delete, truncate or supply
+publication state, and cannot execute relay routines. Domain permissions
+in a real application require their own review.
+
+The relay has schema USAGE and EXECUTE on exactly the three reviewed
+claim/release/complete functions, not direct table or domain privileges.
+Those routines are SECURITY DEFINER with fixed pg_catalog search_path
+and qualified table references. Their per-database non-login owner has
+SELECT and UPDATE on the six mutable lifecycle columns only, no
+immutable-column UPDATE, schema CREATE or table ownership; neither
+service role may SET ROLE to it. PUBLIC execution is revoked. The
+existing trusted fixture owner retains maintenance access. Each login
+is granted CONNECT only on its own organization database among the
+two fixture databases; this is not a production cluster-wide CONNECT
+policy.
+
+The real contract runs transactions and forbidden SQL as the actual
+separate logins, verifies SQLSTATE 42501 for rejected operations, checks
+cross-database denial, runs the relay lifecycle and verifies exact
+published frame and catalog routine security metadata. The relay is
+trusted to validate the correlated broker receipt before invoking
+completion; the database does not authenticate broker acknowledgements.
+No live role provisioning, router ACL allowlist, migration registry
+change or production SECURITY DEFINER deployment is introduced. Review
+of the production role hierarchy, credential lifecycle and Rust
+repository remains required.
