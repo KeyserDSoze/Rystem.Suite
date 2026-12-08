@@ -1,0 +1,39 @@
+name: Serde yank remediation candidate
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/serde-yank-probe.yml'
+      - 'scripts/probe_serde_yank.py'
+      - 'tests/test_serde_yank_probe.py'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+permissions:
+  contents: read
+jobs:
+  prove:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests -p test_serde_yank_probe.py
+      - name: Install pinned RustSec scanner outside checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          cargo +1.89.0 install cargo-audit --version '=0.22.2' --locked --root "$RUNNER_TEMP/audit-tool"
+          echo "$RUNNER_TEMP/audit-tool/bin" >> "$GITHUB_PATH"
+      - name: Resolve and validate isolated serde remediation
+        run: python3 scripts/probe_serde_yank.py --evidence "$RUNNER_TEMP/serde-evidence"
+      - name: Preserve candidate and scanner evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: serde-remediation-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/serde-evidence/
+          if-no-files-found: warn
+          retention-days: 7
+      - if: always()
+        run: git diff --exit-code HEAD -- Cargo.lock Cargo.toml src
