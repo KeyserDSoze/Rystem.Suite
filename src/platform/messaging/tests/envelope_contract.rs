@@ -62,7 +62,9 @@ fn invalid_values_and_wire_lengths_fail_closed() {
     assert!(EventId::new([0; 16]).is_err());
     assert!(OrganizationId::new([0; 16]).is_err());
     assert!(EventVersion::new(0).is_err());
-    for name in ["", "A", "a.b", "a*", ">", " a", "-a", "a-", "a--b", "1a", "é"] {
+    for name in [
+        "", "A", "a.b", "a*", ">", " a", "-a", "a-", "a--b", "1a", "é",
+    ] {
         assert!(EventKind::new(name).is_err(), "{name}");
     }
     assert!(EventKind::new(&"a".repeat(49)).is_err());
@@ -70,7 +72,10 @@ fn invalid_values_and_wire_lengths_fail_closed() {
     let event = envelope(b"abc");
     let bytes = event.encode();
     for end in 0..bytes.len() {
-        assert!(EventEnvelope::decode(&bytes[..end]).is_err(), "length {end}");
+        assert!(
+            EventEnvelope::decode(&bytes[..end]).is_err(),
+            "length {end}"
+        );
     }
     let mut trailing = bytes.clone();
     trailing.push(0);
@@ -87,7 +92,10 @@ fn invalid_values_and_wire_lengths_fail_closed() {
     ] {
         let mut malformed = bytes.clone();
         malformed[offset] = value;
-        assert!(EventEnvelope::decode(&malformed).is_err(), "offset {offset}");
+        assert!(
+            EventEnvelope::decode(&malformed).is_err(),
+            "offset {offset}"
+        );
     }
     let mut zero_id = bytes.clone();
     zero_id[4..20].fill(0);
@@ -111,7 +119,10 @@ fn invalid_values_and_wire_lengths_fail_closed() {
     }
     let max = envelope(&vec![7; MAX_PAYLOAD_BYTES]);
     assert_eq!(
-        EventEnvelope::decode(&max.encode()).unwrap().payload().len(),
+        EventEnvelope::decode(&max.encode())
+            .unwrap()
+            .payload()
+            .len(),
         MAX_PAYLOAD_BYTES
     );
     assert!(matches!(
