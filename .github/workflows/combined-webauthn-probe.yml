@@ -6,6 +6,8 @@ on:
     paths:
       - '.github/workflows/combined-webauthn-probe.yml'
       - 'scripts/probe_combined_webauthn.py'
+      - 'scripts/probe_serde_with_chrono.py'
+      - 'tests/test_serde_with_chrono_probe.py'
       - 'scripts/probe_postgres_workspace.py'
       - 'scripts/probe_postgres_only.py'
       - 'scripts/probe_webauthn.py'
@@ -78,6 +80,37 @@ jobs:
         with:
           name: combined-webauthn-audit-${{ github.run_attempt }}
           path: ${{ runner.temp }}/combined-audit.json
+          if-no-files-found: warn
+          retention-days: 7
+      - if: always()
+        run: git diff --exit-code HEAD -- Cargo.lock Cargo.toml src
+
+
+  chrono-mechanism:
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: combined-webauthn-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/combined-evidence
+      - name: Validate manifest-only diagnostic contract
+        run: python3 -m unittest discover -s tests -p test_serde_with_chrono_probe.py
+      - name: Isolate weak chrono edges (not an adoption or audit gate)
+        env:
+          FINGERPRINT: ${{ needs.resolve.outputs.fingerprint }}
+        run: |
+          python3 scripts/probe_serde_with_chrono.py --workspace "$RUNNER_TEMP/chrono-workspace" --bundle "$RUNNER_TEMP/combined-evidence" --evidence "$RUNNER_TEMP/chrono-evidence" --fingerprint "$FINGERPRINT"
+      - name: Preserve diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: serde-with-chrono-diagnostic-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/chrono-evidence/
           if-no-files-found: warn
           retention-days: 7
       - if: always()
