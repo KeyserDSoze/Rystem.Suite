@@ -66,7 +66,10 @@ async fn one_database_per_org_schema_upgrade_and_isolation() {
             .fetch_one(&mut conn)
             .await
             .unwrap();
-        assert_eq!(count, 6);
+        assert_eq!(count, 7);
+        let installed: bool = sqlx::query_scalar("SELECT to_regclass('identity.event_outbox') IS NOT NULL AND EXISTS(SELECT 1 FROM r_suite.schema_migrations WHERE application='identity' AND version=3)")
+            .fetch_one(&mut conn).await.unwrap();
+        assert!(installed);
         conn.close().await.unwrap();
         let pool = TenantDatabase::resolve(catalog.pool(), id)
             .await
@@ -84,6 +87,15 @@ async fn one_database_per_org_schema_upgrade_and_isolation() {
             .await
             .is_err());
         assert!(sqlx::query("CREATE TABLE mail.forbidden(id int)")
+            .execute(&pool)
+            .await
+            .is_err());
+        assert!(sqlx::query("SELECT * FROM identity.event_outbox")
+            .execute(&pool)
+            .await
+            .is_err());
+        assert!(sqlx::query("SELECT identity.claim_outbox($1::uuid,30)")
+            .bind(id.to_string())
             .execute(&pool)
             .await
             .is_err());
