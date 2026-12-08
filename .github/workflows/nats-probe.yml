@@ -1,0 +1,40 @@
+name: NATS client dependency candidate
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/nats-probe.yml'
+      - 'scripts/probe_nats.py'
+      - 'scripts/probe_webauthn.py'
+      - 'tests/test_nats_probe.py'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'src/**/Cargo.toml'
+      - 'src/platform/messaging/**'
+      - 'rust-toolchain.toml'
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: rustc --version
+      - run: python3 -m unittest discover -s tests -p test_nats_probe.py
+      - name: Resolve pinned minimal JetStream client in disposable workspace
+        run: python3 scripts/probe_nats.py --bundle "$RUNNER_TEMP/nats-candidate"
+      - name: Preserve exact candidate or rejected resolution
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: nats-candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nats-candidate/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Verify unchanged checkout
+        if: always()
+        run: git diff --exit-code HEAD -- Cargo.lock Cargo.toml src/platform/messaging
