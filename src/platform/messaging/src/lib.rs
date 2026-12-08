@@ -310,7 +310,6 @@ fn hex(bytes: &[u8; 16]) -> String {
     result
 }
 
-
 /// Scope and acknowledgement checks shared by future reviewed JetStream clients.
 /// No network, client authentication, retries or durable state are provided here.
 pub mod jetstream {
@@ -351,7 +350,11 @@ pub mod jetstream {
         }
 
         /// A matching route and body alone do not prove tenant authorization.
-        pub fn receive(&self, subject: &str, frame: &[u8]) -> Result<EventEnvelope, TransportError> {
+        pub fn receive(
+            &self,
+            subject: &str,
+            frame: &[u8],
+        ) -> Result<EventEnvelope, TransportError> {
             let event = EventEnvelope::decode_for_subject(subject, frame)
                 .map_err(TransportError::InvalidEnvelope)?;
             if event.scope() != self.scope {
@@ -403,7 +406,8 @@ pub mod jetstream {
             &self,
             acknowledgement: Option<(&str, u64, bool)>,
         ) -> Result<PublishReceipt, TransportError> {
-            let (stream, sequence, duplicate) = acknowledgement.ok_or(TransportError::Unconfirmed)?;
+            let (stream, sequence, duplicate) =
+                acknowledgement.ok_or(TransportError::Unconfirmed)?;
             if stream != self.expected_stream() || sequence == 0 {
                 return Err(TransportError::InvalidAcknowledgement);
             }
