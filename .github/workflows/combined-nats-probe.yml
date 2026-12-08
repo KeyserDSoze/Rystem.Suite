@@ -10,6 +10,7 @@ on:
       - 'scripts/nats_events_contract.py'
       - 'tests/fixtures/nats-events.conf'
       - 'probes/nats-producer/**'
+      - 'probes/nats-consumer/**'
       - 'scripts/probe_postgres_workspace.py'
       - 'scripts/probe_postgres_only.py'
       - 'scripts/probe_nats.py'
@@ -51,7 +52,7 @@ jobs:
           path: ${{ runner.temp }}/combined-evidence/
           if-no-files-found: warn
           retention-days: 7
-      - name: Real isolated Rust producer contract
+      - name: Real isolated Rust producer and consumer contracts
         run: python3 scripts/test_nats_producer_candidate.py --workspace "$RUNNER_TEMP/combined-workspace" --bundle "$RUNNER_TEMP/combined-evidence" --evidence "$RUNNER_TEMP/producer-evidence"
       - name: Preserve derived fixture lock evidence
         if: always()
