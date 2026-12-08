@@ -59,3 +59,37 @@ and debug redaction. No network or database is used.
 
 Next: JetStream topology and transport, per-database transactional outbox,
 durable inbox, bounded retries/dead-letter and real crash/replay tests (#6).
+
+
+## Scoped JetStream topology fixture (#191)
+
+Run `bash scripts/test_messaging.sh` (Linux Docker and Python 3).
+A disposable NATS 2.12.15 server uses two independent accounts with
+JetStream enabled, separate fixture admin/producer identities, loopback-only
+host access and a uniquely named volume. It is not part of development
+Compose and its credentials must never be reused. Each account owns its
+own EVENTS stream and sees only its own data. Producers may publish only
+to their explicit organization/application subject prefix and subscribe
+only to their own reply inbox; they cannot manage streams or read event
+subjects. The account administrator provisions the stream, not the producer.
+
+The fixture uses file storage, limits retention, discard-new on capacity,
+a 120-second duplicate window, single replica, no automatic age expiry,
+two messages, 256 KiB and a 66,660-byte message ceiling (including header
+headroom). These small limits are test values, not production capacity
+guidance. A publisher must receive a successful JetStream ACK, not just
+a TCP write or NATS flush. The test publishes an envelope with
+Nats-Msg-Id and Nats-Expected-Stream, verifies duplicate ACK and unchanged
+sequence, rejects an oversized message and a distinct event when full,
+and verifies exact retained subject/payloads. It checks cross-tenant,
+cross-application, subscription and management denials and anonymous
+connection rejection. Recreating the broker with its original volume
+must preserve accepted events and the full-stream rejection.
+
+This topology evaluates account isolation and producer ACL with synthetic
+tenant IDs. Broker permissions do not enforce the envelope's body scope,
+schema, ID uniqueness or durable idempotency; trusted producer code and
+consumer validation remain required. No runtime client, pull consumer,
+outbox/inbox, retention cleanup, TLS, HA, dynamic account enrollment or
+production provisioning is introduced here. The Python wire code is
+bounded test infrastructure only, not a replacement for a reviewed client.
