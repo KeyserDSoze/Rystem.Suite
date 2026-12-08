@@ -85,3 +85,108 @@ pub async fn verify_writer(conn: &mut PgConnection, id: OrganizationId) -> Resul
     }
     Ok(())
 }
+
+/// Check the relay login and the dedicated no-login owner of its three
+/// lifecycle routines. No role creation, grants or catalog admission.
+pub async fn verify_relay(conn: &mut PgConnection, id: OrganizationId) -> Result<(), AccessError> {
+    let names = DatabaseNames::new(id);
+    let executor = format!("rs_ox_{}", id.to_string().replace('-', ""));
+    let allowed: Result<bool, _> = sqlx::query_scalar(
+        "WITH principals AS (
+             SELECT oid,rolname FROM pg_roles WHERE rolname IN ($2,$4)
+         ), expected AS (
+             SELECT to_regprocedure(signature)::oid AS oid
+             FROM unnest(ARRAY['identity.claim_outbox(uuid,integer)',
+                 'identity.release_outbox(uuid,uuid,bigint,integer)',
+                 'identity.complete_outbox(uuid,uuid,bigint,bigint)']) AS signatures(signature)
+         )
+         SELECT current_database()=$1 AND current_user=$2 AND session_user=current_user
+         AND EXISTS (SELECT 1 FROM r_suite.organization_identity
+                     WHERE singleton AND organization_id=$3::uuid)
+         AND EXISTS (SELECT 1 FROM pg_database d WHERE d.datname=current_database()
+                     AND pg_get_userbyid(d.datdba)='rsuite_provisioner')
+         AND (SELECT count(*)=2 FROM principals)
+         AND NOT EXISTS (
+             SELECT 1 FROM pg_roles r JOIN principals x ON x.oid=r.oid
+             WHERE r.rolcanlogin <> (r.rolname=$2)
+                OR r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication
+                OR r.rolbypassrls OR r.rolinherit
+                OR EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member=r.oid)
+                OR EXISTS (SELECT 1 FROM pg_auth_members m JOIN pg_roles u ON u.oid=m.member
+                           WHERE m.roleid=r.oid
+                             AND (u.rolname<>'rsuite_provisioner' OR NOT m.admin_option
+                                  OR m.set_option OR m.inherit_option)))
+         AND NOT EXISTS (
+             SELECT 1 FROM principals x CROSS JOIN pg_database d
+             WHERE d.datname ~ '^rs_org_[0-9a-f]{32}$'
+               AND (has_database_privilege(x.oid,d.oid,'CONNECT') <>
+                      (d.datname=current_database() AND x.rolname=$2)
+                    OR has_database_privilege(x.oid,d.oid,'CREATE,TEMP,CONNECT WITH GRANT OPTION')))
+         AND NOT EXISTS (
+             SELECT 1 FROM principals x CROSS JOIN pg_namespace n
+             WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema'
+               AND (has_schema_privilege(x.oid,n.oid,'USAGE') <>
+                       (n.nspname='identity' OR (n.nspname='r_suite' AND x.rolname=$2))
+                    OR has_schema_privilege(x.oid,n.oid,'CREATE,USAGE WITH GRANT OPTION')
+                    OR n.nspowner=x.oid))
+         AND NOT EXISTS (
+             SELECT 1 FROM principals x CROSS JOIN pg_class c
+             JOIN pg_namespace n ON n.oid=c.relnamespace
+             WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema'
+               AND (c.relowner=x.oid
+                    OR CASE WHEN c.relkind='S' THEN
+                       has_sequence_privilege(x.oid,c.oid,'USAGE,SELECT,UPDATE')
+                       WHEN c.relkind IN ('r','p','v','m','f') THEN
+                       has_table_privilege(x.oid,c.oid,'SELECT') <>
+                         ((x.rolname=$2 AND n.nspname='r_suite' AND c.relname='organization_identity')
+                          OR (x.rolname=$4 AND n.nspname='identity' AND c.relname='event_outbox'))
+                       OR has_table_privilege(x.oid,c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN,SELECT WITH GRANT OPTION')
+                       ELSE false END))
+         AND (SELECT count(*)=6 FROM pg_attribute
+              WHERE attrelid='identity.event_outbox'::regclass
+                AND attnum>0 AND NOT attisdropped
+                AND attname IN ('state','due_at','generation','lease_until','broker_sequence','published_at'))
+         AND NOT EXISTS (
+             SELECT 1 FROM principals x CROSS JOIN pg_attribute a
+             JOIN pg_class c ON c.oid=a.attrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+             WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema'
+               AND c.relkind IN ('r','p','v','m','f') AND a.attnum>0 AND NOT a.attisdropped
+               AND (has_column_privilege(x.oid,c.oid,a.attnum,'SELECT') <>
+                      ((x.rolname=$2 AND n.nspname='r_suite' AND c.relname='organization_identity')
+                       OR (x.rolname=$4 AND n.nspname='identity' AND c.relname='event_outbox'))
+                    OR has_column_privilege(x.oid,c.oid,a.attnum,'UPDATE') <>
+                      (x.rolname=$4 AND n.nspname='identity' AND c.relname='event_outbox'
+                       AND a.attname IN ('state','due_at','generation','lease_until','broker_sequence','published_at'))
+                    OR has_column_privilege(x.oid,c.oid,a.attnum,'INSERT,REFERENCES,SELECT WITH GRANT OPTION,UPDATE WITH GRANT OPTION')))
+         AND (SELECT count(*)=3 FROM expected e JOIN pg_proc p ON p.oid=e.oid
+              JOIN pg_language l ON l.oid=p.prolang
+              WHERE p.proowner=(SELECT oid FROM principals WHERE rolname=$4)
+                AND p.prosecdef AND p.proconfig=ARRAY['search_path=pg_catalog']
+                AND p.prokind='f' AND p.provolatile='v' AND l.lanname='sql'
+                AND CASE WHEN p.proname='claim_outbox' THEN
+                    p.proretset AND p.prorettype='identity.event_outbox'::regtype
+                    ELSE NOT p.proretset AND p.prorettype='boolean'::regtype END
+                AND has_function_privilege(current_user,p.oid,'EXECUTE')
+                AND NOT has_function_privilege(current_user,p.oid,'EXECUTE WITH GRANT OPTION')
+                AND NOT EXISTS (SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner)))
+                                WHERE grantee=0 AND privilege_type='EXECUTE'))
+         AND NOT EXISTS (
+             SELECT 1 FROM principals x CROSS JOIN pg_proc p
+             JOIN pg_namespace n ON n.oid=p.pronamespace
+             WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema'
+               AND NOT EXISTS (SELECT 1 FROM expected e WHERE e.oid=p.oid)
+               AND (p.proowner=x.oid OR has_function_privilege(x.oid,p.oid,'EXECUTE')))
+         AND NOT EXISTS (SELECT 1 FROM pg_proc p JOIN expected e ON e.oid=p.oid
+                         WHERE p.proowner=(SELECT oid FROM principals WHERE rolname=$2))",
+    )
+    .bind(names.database())
+    .bind(names.outbox_roles()[1])
+    .bind(id.to_string())
+    .bind(executor)
+    .fetch_one(&mut *conn)
+    .await;
+    if !matches!(allowed, Ok(true)) {
+        return Err(AccessError::IdentityMismatch);
+    }
+    Ok(())
+}
