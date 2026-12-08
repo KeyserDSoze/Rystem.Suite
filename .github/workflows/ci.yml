@@ -104,3 +104,12 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Enforce rendered maintenance NetworkPolicy with Calico
         run: bash scripts/test_maintenance_network.sh
+
+
+  messaging:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Real isolated JetStream event topology and ACL
+        run: bash scripts/test_messaging.sh
