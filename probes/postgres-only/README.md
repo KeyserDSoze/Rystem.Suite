@@ -143,3 +143,43 @@ not an audit exception: strict RustSec scans the entire combined lock,
 including RSA and chrono, and blocks any finding. Rejected resolutions
 also retain their exact lock and reason. No live dependency changes or
 WebAuthn verifier adoption occur in this experiment.
+
+
+## Chrono lock-only mechanism diagnostic (#189)
+
+Combined resolver 47958764930, job 147115393058, passed on the exact
+203-package PostgreSQL seed. The combined lock has 349 packages,
+SHA-256 `f0c86db8b90f5a9385aed03ffbb421e3c7d91770b32c8f255b746967166efac6`.
+The all-target/all-feature selected graph has no known advisory-bearing
+package; chrono 0.4.45 is lock-only, with serde_with 3.25.0 its sole
+lockfile parent. This is reachability evidence, not a clean RustSec scan.
+
+The crates.io index versions compatible with WebAuthn's serde_with
+constraint (3.16.1 through 3.25.0) all declare optional chrono_0_4 and
+weak std feature edges chrono_0_4?/clock and chrono_0_4?/std. A direct
+consumer cannot disable features another dependency enables. There is
+no demonstrated registry-only fix among these releases.
+
+The separate chrono-mechanism job downloads the official serde_with
+3.25.0 crate and verifies SHA-256
+`56cb1ca7c93ae63d6439b5250f6b6b040f7e121f32e5dd2f5d523dd4149b3204`
+against the exact combined lock. It edits only those two weak std feature
+references in the normalized manifest of an extracted temporary crate,
+retaining the optional chrono dependency and explicit feature declarations.
+The semantic manifest comparison fails on any other change. A temporary
+Cargo path patch resolves from the exact combined lock; tests require
+unchanged retained package identities/checksums and selected package
+name/version set, then run locked workspace checks/tests. The evidence
+records both locks, selected graphs, manifest diff and source fingerprints,
+including whether chrono actually disappeared. A negative mechanism result
+is also useful.
+
+This experiment may change the behavior of downstream consumers that
+explicitly enable chrono together with std; it is not proposed as a
+generally compatible upstream patch. The diagnostic uses a local source,
+which cannot establish registry package identity or a clean registry
+RustSec audit. No source fork, local patch, alternative license,
+advisory waiver or dependency adoption is approved or committed to
+the operational manifests. Upstream-maintained published resolution and
+fresh strict audit, or a separately documented owner/security decision,
+remain required. The independent combined audit remains fail-closed.
