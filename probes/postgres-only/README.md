@@ -41,7 +41,7 @@ core/PostgreSQL APIs, and replaces the shared migration macro with the
 already-proved build-time embedding. The original source tree and lock
 are unchanged. No domain/application API or SQL migration is rewritten.
 The transformation fails on unexpected anchors and package additions;
-the candidate must contain all six original workspace packages, the new
+the candidate must contain all current original workspace packages, the new
 internal facade, and no forbidden backend/RSA package anywhere in its lock.
 The candidate lock is resolved once from the baseline and its fingerprint
 and package delta are recorded in an artifact. Three OS jobs replay those
@@ -183,3 +183,18 @@ advisory waiver or dependency adoption is approved or committed to
 the operational manifests. Upstream-maintained published resolution and
 fresh strict audit, or a separately documented owner/security decision,
 remain required. The independent combined audit remains fail-closed.
+
+
+### Diagnostic result (2026-12-08)
+
+Exact combined audit 47958764930, job 147116570430, artifact 16122997558:
+zero vulnerabilities, one unmaintained warning RUSTSEC-2026-0543 on
+chrono 0.4.45, exit 1. No finding was suppressed. The separate manifest
+diagnostic in 47959568002, job 147118915024, artifact 16121899483,
+completed locked checks/tests with unchanged selected package identities,
+but reported `chrono_removed: false`. Removing the weak std edges
+eliminates several timezone-related lock entries, not chrono itself.
+This disproves that edit as a sufficient remediation. Do not adopt it.
+The supported-release or explicit independent security/owner review
+gate remains open. Work on unrelated messaging contracts (#190) proceeds
+without requiring WebAuthn or a driver adoption.
