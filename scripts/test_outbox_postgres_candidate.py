@@ -30,15 +30,20 @@ class Fixture:
     def __init__(self, cid):
         self.cid = cid
 
-    def command(self, db, owner=True):
-        return ["docker", "exec", "-i", "-e",
-                "PGPASSWORD=fixture-outbox-owner" if owner else "PGPASSWORD=fixture-outbox-bootstrap",
+    def command(self, db, owner=True, role=None):
+        user = role or ("outbox_fixture_owner" if owner else "postgres")
+        password = f"fixture-{role}" if role else (
+            "fixture-outbox-owner" if owner else "fixture-outbox-bootstrap")
+        return ["docker", "exec", "-i", "-e", f"PGPASSWORD={password}",
                 self.cid, "psql", "-X", "-h", "127.0.0.1",
-                "-U", "outbox_fixture_owner" if owner else "postgres",
-                "-d", db, "-Atq", "-v", "ON_ERROR_STOP=1"]
+                "-U", user, "-d", db, "-Atq", "-v", "ON_ERROR_STOP=1",
+                "-v", "VERBOSITY=verbose"]
 
-    def sql(self, db, statement, *, owner=True, fail=None):
-        result = subprocess.run(self.command(db, owner), input=statement,
+    def sql(self, db, statement, *, owner=True, role=None, variables=None, fail=None):
+        command = self.command(db, owner, role)
+        for key, value in (variables or {}).items():
+            command.extend(["-v", f"{key}={value}"])
+        result = subprocess.run(command, input=statement,
                                 text=True, capture_output=True, timeout=15)
         if fail is not None:
             assert result.returncode != 0 and fail in result.stderr, result.stderr
@@ -66,6 +71,17 @@ class Fixture:
                 CREATE TABLE identity.settings(key text PRIMARY KEY, value text NOT NULL);
             """)
             self.sql(db, (ROOT / "probes/postgres-outbox/schema.sql").read_text())
+            writer, relay, executor = (f"{db}_{suffix}" for suffix in ("writer", "relay", "executor"))
+            for role in (writer, relay, executor):
+                login = f"LOGIN PASSWORD 'fixture-{role}'" if role != executor else "NOLOGIN"
+                self.sql("postgres", f"CREATE ROLE {role} {login} NOINHERIT NOSUPERUSER "
+                         "NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;", owner=False)
+            self.sql("postgres", f"GRANT CONNECT ON DATABASE {db} TO {writer},{relay};", owner=False)
+            acl = ROOT / "probes/postgres-outbox/roles.sql"
+            if acl.exists():
+                self.sql(db, acl.read_text(), owner=False, variables={
+                    "writer": writer, "relay": relay, "executor": executor,
+                })
 
     def claim(self, db, org, seconds=30):
         return self.sql(db, f"SELECT event_id, generation, encode(frame,'hex') "
@@ -140,7 +156,68 @@ def contract(f):
                     f"WHERE event_id='{event_id(1)}';") == f"published|42|{envelope(ORG_A, 1).hex()}"
     assert f.claim(b, ORG_B) == f"{event_id(1)}|1|{envelope(ORG_B, 1).hex()}"
     assert f.sql(b, f"SELECT identity.complete_outbox('{ORG_A}','{event_id(1)}',1,42);") == "f"
+    assert f.sql(a, f"SELECT identity.complete_outbox('{ORG_A}','{event_id(2)}',1,43);") == "t"
+    assert f.sql(b, f"SELECT identity.complete_outbox('{ORG_B}','{event_id(1)}',1,42);") == "t"
     print("Atomic rollback/commit, isolated scopes, concurrent claims, expiry, fencing and completion verified.")
+
+
+def role_contract(f):
+    for db, org, other in (("outbox_a", ORG_A, "outbox_b"), ("outbox_b", ORG_B, "outbox_a")):
+        writer, relay, executor = (f"{db}_{suffix}" for suffix in ("writer", "relay", "executor"))
+        event = event_id(5)
+        effect = "INSERT INTO identity.settings VALUES('role-contract','new');"
+        f.sql(db, "BEGIN;" + effect + insert(org, 5) + "ROLLBACK;", role=writer)
+        assert f.count(db, "(SELECT count(*) FROM identity.settings WHERE key='role-contract')") == "0"
+        assert f.count(db, f"(SELECT count(*) FROM identity.event_outbox WHERE event_id='{event}')") == "0"
+        f.sql(db, "BEGIN;" + effect + insert(org, 5) + "COMMIT;", role=writer)
+        assert f.count(db, "(SELECT count(*) FROM identity.settings WHERE key='role-contract')") == "1"
+        assert f.count(db, f"(SELECT count(*) FROM identity.event_outbox WHERE event_id='{event}')") == "1"
+        claim = f"SELECT event_id,generation,encode(frame,'hex') FROM identity.claim_outbox('{org}',30);"
+        release = f"SELECT identity.release_outbox('{org}','{event}',1,0);"
+        complete = f"SELECT identity.complete_outbox('{org}','{event}',1,42);"
+        direct = ("SELECT * FROM identity.event_outbox;",
+                  "UPDATE identity.event_outbox SET frame=frame;",
+                  "UPDATE identity.event_outbox SET state='published';",
+                  "DELETE FROM identity.event_outbox;",
+                  "TRUNCATE identity.event_outbox;",
+                  f"SET ROLE {executor};")
+        for role in (writer, relay):
+            for statement in direct:
+                f.sql(db, statement, role=role, fail="42501")
+            f.sql(other, "SELECT 1;", role=role, fail="permission denied for database")
+        for statement in (claim, release, complete,
+                          f"INSERT INTO identity.event_outbox(organization_id,event_id,frame,generation) "
+                          f"VALUES('{org}','{event_id(6)}',decode('{envelope(org, 6).hex()}','hex'),7);",
+                          insert(org, 6).rstrip(";") + " RETURNING frame;"):
+            f.sql(db, statement, role=writer, fail="42501")
+        for statement in (insert(org, 6), "SELECT * FROM identity.settings;",
+                          "INSERT INTO identity.settings VALUES('forged','x');"):
+            f.sql(db, statement, role=relay, fail="42501")
+        assert f.sql(db, claim, role=relay) == f"{event}|1|{envelope(org, 5).hex()}"
+        assert f.sql(db, release, role=relay) == "t"
+        assert f.sql(db, claim, role=relay) == f"{event}|2|{envelope(org, 5).hex()}"
+        assert f.sql(db, complete, role=relay) == "f"
+        assert f.sql(db, complete.replace(",1,42", ",2,42"), role=relay) == "t"
+        assert f.sql(db, claim, role=relay) == ""
+        assert f.sql(db, f"SELECT state,generation,broker_sequence,encode(frame,'hex') "
+                         f"FROM identity.event_outbox WHERE event_id='{event}';") == (
+                             f"published|2|42|{envelope(org, 5).hex()}")
+        # Catalog assertions: dedicated no-login owner, no PUBLIC execute or schema CREATE.
+        assert f.sql(db, f"""
+            SELECT count(*)=3 AND bool_and(p.prosecdef AND p.proconfig=ARRAY['search_path=pg_catalog']
+                AND pg_get_userbyid(p.proowner)='{executor}'
+                AND NOT EXISTS(SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner)))
+                               WHERE grantee=0 AND privilege_type='EXECUTE'))
+            FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+            WHERE n.nspname='identity' AND p.proname IN ('claim_outbox','release_outbox','complete_outbox');
+        """) == "t"
+        assert f.sql(db, f"""
+            SELECT NOT (rolcanlogin OR rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)
+                AND NOT has_schema_privilege(rolname,'identity','CREATE')
+                AND NOT has_table_privilege(rolname,'identity.event_outbox','INSERT,DELETE,TRUNCATE')
+            FROM pg_roles WHERE rolname='{executor}';
+        """) == "t"
+    print("Per-database writer/relay ACL, no-login routine owner and immutable envelope boundary verified.")
 
 
 def main():
@@ -159,6 +236,7 @@ def main():
             raise RuntimeError("isolated PostgreSQL not ready")
         f.bootstrap()
         contract(f)
+        role_contract(f)
     finally:
         subprocess.run(["docker", "rm", "-f", "-v", cid], check=False,
                        stdout=subprocess.DEVNULL)
