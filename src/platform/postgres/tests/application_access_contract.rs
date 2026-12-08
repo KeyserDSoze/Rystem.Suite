@@ -743,9 +743,8 @@ async fn application_roles_isolate_schemas_and_organizations() {
         verify_relay(&mut relay, a).await,
         Err(AccessError::IdentityMismatch)
     );
-    let grant = format!(
-        "GRANT EXECUTE ON FUNCTION identity.claim_outbox(uuid,integer) TO {outbox_relay}"
-    );
+    let grant =
+        format!("GRANT EXECUTE ON FUNCTION identity.claim_outbox(uuid,integer) TO {outbox_relay}");
     change_outbox_routine(&mut conn, &executor, &grant).await;
     verify_relay(&mut relay, a).await.unwrap();
     for (changed, repaired) in [
