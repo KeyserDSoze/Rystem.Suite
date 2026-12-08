@@ -591,7 +591,8 @@ pub mod outbox {
             receipt: &PublishReceipt,
         ) -> Result<(), OutboxError> {
             self.require_lease(lease, now)?;
-            if receipt.event_id() != self.envelope.id() || receipt.scope() != self.envelope.scope() {
+            if receipt.event_id() != self.envelope.id() || receipt.scope() != self.envelope.scope()
+            {
                 return Err(OutboxError::ReceiptMismatch);
             }
             self.state = State::Published;
