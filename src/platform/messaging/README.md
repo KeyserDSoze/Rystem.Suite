@@ -272,3 +272,15 @@ ordinary messaging crate and runtime manifests remain dependency-free.
 This is not a production connection policy or deployment. Consumer,
 outbox, inbox, authentication/TLS provisioning and owner-approved
 dependency adoption remain separate.
+
+
+The pinned client uses a multiplexed response subject of the form
+`_INBOX.<producer>.<connection-token>.<request-token>`. The test-only
+producer ACL permits both the original one-token replies and this exact
+two-token depth, only under that producer's own prefix. An explicit deny
+on deeper descendants is necessary: NATS can accept an overlapping
+wildcard subscription and deliver outside the positive allow patterns.
+The integration regression subscribes to the overlapping wildcard and
+checks actual delivery of an allowed message and suppression of the
+deeper message. Other producer prefixes and global inbox subscriptions
+remain forbidden.
