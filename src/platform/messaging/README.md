@@ -159,3 +159,37 @@ runs focused formatting, locked unit/contract tests and Clippy before
 the real NATS fixture; the existing full workspace matrix remains.
 The reviewed client dependency/lock/security/license proof is a
 separate adoption gate.
+
+
+## Isolated client dependency probe (#194)
+
+The upstream [async-nats v0.53.0 manifest](https://github.com/nats-io/nats.rs/blob/async-nats/v0.53.0/async-nats/Cargo.toml)
+declares Rust 1.89.0 and Apache-2.0. The probe pins this version exactly
+with defaults disabled and only `jetstream`, `ring` and `server_2_12`
+enabled. No optional chrono, WebSocket, KV or object store feature is
+requested. Transitive features and compatibility still require evidence.
+
+Run from the tracked checkout with Python 3.12+ and pinned Rust:
+
+```sh
+python3 -m unittest discover -s tests -p test_nats_probe.py
+python3 scripts/probe_nats.py --bundle /tmp/rsuite-nats-candidate
+```
+
+The output directory must be new and outside the checkout. The probe
+uses a disposable Git archive, patches only its messaging manifest,
+resolves and checks the messaging package, rejects unexpected sources,
+changed seed checksums, removed/replaced seed packages and extra local
+packages, and rechecks with `--locked`. The bundle preserves the
+candidate manifest, lock, SHA-256 fingerprints and declared dependency
+license/MSRV metadata (or rejection evidence). The separate NATS client
+candidate workflow preserves this bundle even on a failed resolution.
+It never changes the live Cargo manifests or lockfile.
+
+This is not a full-workspace security proof. An exact cross-platform
+replay, selected dependency graph, strict RustSec audit (including the
+existing baseline blockers #153), coordinated PostgreSQL-only seed
+compatibility and owner-approved license review (#47) must precede
+adoption. A failed gate does not authorize upgrading the pinned Rust
+toolchain, dropping lock checks or waiving advisories. No runtime
+connection or deployment is introduced by this probe.
