@@ -193,3 +193,32 @@ compatibility and owner-approved license review (#47) must precede
 adoption. A failed gate does not authorize upgrading the pinned Rust
 toolchain, dropping lock checks or waiving advisories. No runtime
 connection or deployment is introduced by this probe.
+
+
+## Exact client candidate replay and security gate (#195)
+
+The NATS candidate workflow resolves once on Linux and publishes the
+candidate lock fingerprint as a job output. All three OS runners download
+the same manifest/lock/report artifact; each verifies the source commit,
+baseline lock hash, expected manifest bytes, candidate SHA-256, registry
+package identities and complete declared license inventory before running
+locked messaging checks and tests in a disposable archive. Fresh Cargo
+metadata must match the recorded inventory and license delta. No runner
+may re-resolve the candidate or alter the checkout.
+
+The audit job consumes the same fingerprint and lock bytes, runs pinned
+cargo-audit 0.22.2 with `--deny warnings` outside the checkout, and preserves
+the scanner exit code and JSON output even when the gate fails. Baseline
+findings from #153 are not exempted. A successful replay is independent
+of a successful security audit; neither grants license approval.
+
+For a new bundle from the same commit:
+```sh
+python3 scripts/probe_nats.py --validate-bundle /tmp/rsuite-nats-candidate --fingerprint <sha256>
+python3 scripts/probe_nats.py --audit-bundle /tmp/rsuite-nats-candidate --fingerprint <sha256> --evidence /tmp/nats-audit.json
+```
+
+The audit requires the pinned scanner on PATH. The artifact and fingerprint
+must come from the same resolve job; never substitute a newly generated
+lock. This proof targets the messaging package, not the combined
+PostgreSQL-only workspace adoption; that remains a separate gate.
