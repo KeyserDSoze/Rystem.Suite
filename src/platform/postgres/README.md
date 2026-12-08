@@ -454,12 +454,18 @@ trusted schema management and requires separate review of routine
 integrity, other cluster databases, enrollment, credentials, lifecycle
 admission, subscription disable and per-connection pool integration.
 
-The real lifecycle fixture transfers function ownership using the
-isolated bootstrap administrator and revokes schema CREATE before
-exercising the relay verifier. The provisioner's initial admin-only
-membership is unchanged. PostgreSQL rejects self-granting ADMIN OPTION
-(SQLSTATE 0LP01); a production non-superuser ownership-transfer
-procedure remains a separate gate. All grants and deliberate drift in
+The real lifecycle fixture attempts function ownership transfer using
+the existing non-superuser provisioner. Bootstrap credentials are
+intentionally removed before the application contract. The original
+ADMIN-only membership is preserved: a separate SET-only self-grant
+(ADMIN FALSE, INHERIT FALSE) is revoked by its specific grantor before
+commit, along with temporary schema CREATE. A catalog assertion checks
+that exactly the original admin-only membership remains. Deliberate
+routine drift uses the same temporary privilege pattern. The verifier
+also rejects routine EXECUTE ACL entries for anyone other than the
+executor and relay, unexpected grantors and grantable relay privileges.
+The fixture is still subject to real PostgreSQL CI; this is not yet a
+production enrollment procedure. All grants and deliberate drift in
 the test are disposable. No new production grants, role creation or
 automatic activation are introduced.
 
