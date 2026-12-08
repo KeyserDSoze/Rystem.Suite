@@ -284,3 +284,27 @@ The integration regression subscribes to the overlapping wildcard and
 checks actual delivery of an allowed message and suppression of the
 deeper message. Other producer prefixes and global inbox subscriptions
 remain forbidden.
+
+
+## Scoped real Rust consumer candidate (#198)
+
+The candidate consumer uses the admin-created EVENTS/IDENTITY durable
+and a single explicit response inbox per no-wait pull, avoiding the
+multiplexed subscription and consumer management permissions. It validates
+the envelope, subject and independent configured scope before returning
+a delivery. The private ACK target must match the fixture's legacy
+no-domain ACK subject and contain valid numeric delivery metadata.
+A delivery retains the originating client and may be explicitly consumed
+by `acknowledge` only after a durable domain/inbox transaction. Drop never
+sends an ACK. A bounded request must receive an empty, status-free ACK
+confirmation on the exact reply inbox; failures are uncertain outcomes.
+A no-wait 404 is distinct from other failures.
+
+The isolated test uses the producer's persisted events, provisions the
+durable through fixture admin credentials, explicitly confirms the first
+delivery, leaves the second unacknowledged, verifies its redelivery with
+the same event ID and higher delivery count, rejects a mismatched scope,
+and checks the actual durable ACK floor and pending counts. The fixture
+does not establish an inbox transaction or exactly-once processing;
+there is no automatic polling/retry, production deployment, or support
+for domain/account-hash ACK formats yet.
