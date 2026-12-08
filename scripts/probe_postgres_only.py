@@ -17,9 +17,10 @@ def inventory(raw):
             for p in tomllib.loads(raw.decode("utf-8"))["package"]}
 
 
-def report(baseline, candidate):
+def report(baseline, candidate, *, allowed_rsa_versions=()):
     old, new = inventory(baseline), inventory(candidate)
-    bad = sorted(name for name, _, _ in new if name in FORBIDDEN)
+    bad = sorted(name for name, version, _ in new
+                 if name in FORBIDDEN and not (name == "rsa" and version in allowed_rsa_versions))
     expected = {"sqlx-core", "sqlx-postgres"}
     direct = {name for name, version, _ in new if name in expected and version == "0.8.6"}
     if direct != expected or bad:
