@@ -126,3 +126,36 @@ acknowledging the event. Delivery remains at-least-once. A bounded
 delivery count alone does not provide a dead-letter workflow. The
 fixture does not implement that workflow, production TLS/authentication,
 a Rust transport, a durable inbox or application authorization.
+
+
+## Rust JetStream scope and acknowledgement boundary (#193)
+
+The dependency-free `r_suite_messaging::jetstream::JetStreamBoundary`
+binds one trusted organization/application scope. It prepares an
+immutable publish request with the canonical subject, envelope bytes,
+`Nats-Msg-Id` and `Nats-Expected-Stream` (EVENTS, matching the isolated
+fixture). Foreign scopes are rejected before creating a request.
+Reconstructing a request from the same immutable persisted event
+produces the same subject, message ID and bytes.
+
+A publish receipt requires a successful broker acknowledgement already
+correlated to the request by the future client, the exact expected
+stream and a nonzero sequence; a duplicate acknowledgement is still
+broker acceptance. No confirmed response is an uncertain outcome,
+not proof of rejection. The client must reject explicit broker errors,
+bound its waits, and retry using the original event. Debug output
+does not expose subject, payload or event identifier.
+
+On receive, the canonical envelope and route must match, and both must
+also belong to the independently configured scope. This is consistency
+checking, not authentication or domain authorization. The future client
+must use scoped broker credentials, bind acknowledgements to deliveries
+and acknowledge only after the durable inbox/domain transaction.
+There is no network client, automatic retry, production wiring or
+exactly-once guarantee in this module.
+
+Run `cargo test --locked -p r-suite-messaging`. The messaging CI job
+runs focused formatting, locked unit/contract tests and Clippy before
+the real NATS fixture; the existing full workspace matrix remains.
+The reviewed client dependency/lock/security/license proof is a
+separate adoption gate.
