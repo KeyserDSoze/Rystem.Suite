@@ -283,7 +283,12 @@ async fn member_summary_reads_are_revision_scoped_and_fail_closed() {
         .await
         .unwrap();
     assert_eq!(
-        direct.get(member, org).await.unwrap().unwrap().display_name(),
+        direct
+            .get(member, org)
+            .await
+            .unwrap()
+            .unwrap()
+            .display_name(),
         "Catalog only"
     );
     assert!(direct.get(stranger, org).await.unwrap().is_none());
