@@ -446,3 +446,8 @@ The ordinary Cargo manifests and lock remain unchanged. The messaging
 CI job has a longer deadline for compilation of the SQLx test.
 No live migration, pool identity policy, relay worker or durable inbox
 is introduced.
+
+
+## Organization schema release 3 (#203)
+
+The reviewed outbox schema is now registered as immutable identity migration 0003 in the PostgreSQL platform. The migration adds uniqueness to the singleton organization marker so the outbox foreign key is enforceable, and installs only owner-controlled table and SECURITY INVOKER functions. The prior fixture remains separate, including its experimental role ACLs and SQLx adapter. Runtime grants, SECURITY DEFINER deployment, pool verification, and relay wiring are not adopted. Existing organization upgrade compatibility requires stopping/draining older binaries and applying the fleet upgrade before routing on release 3. No production migration has been executed by this change.
