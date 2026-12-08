@@ -244,3 +244,31 @@ No advisory exemption is allowed. The original workspace is untouched.
 This candidate does not include WebAuthn, is not a production client and
 does not establish license approval or authorization to adopt either
 dependency. The owner-reviewed adoption gate (#47/#153) remains distinct.
+
+
+## Scoped real Rust producer candidate (#197)
+
+The combined proof first resolves the full disposable PostgreSQL/NATS
+workspace and uploads its exact lock and metadata. The producer fixture
+then adds only a local Tokio development dependency edge (Tokio is already
+locked); offline Cargo metadata must leave every other lock entry and
+edge unchanged. The derived test lock is preserved separately and never
+substituted for the combined audit input.
+
+The candidate adapter in `probes/nats-producer/producer.rs` accepts a
+client authenticated by its caller and one trusted scope, uses the typed
+boundary to construct the canonical request, supplies the message ID and
+expected stream headers, and requires a correlated broker acknowledgement.
+A three-second outer timeout bounds send and acknowledgement together.
+Errors are redacted and treated as unconfirmed, not proof of rejection.
+The adapter does not retry, provision streams or authorize the connection
+itself. The test uses only dedicated loopback fixture credentials.
+
+The real test verifies accepted and duplicate receipts, cross-scope
+rejection, full-stream rejection, wrong-tenant credentials and the
+administrator-observed exact retained event bytes in both accounts.
+The Rust sources are copied into the disposable candidate only; the
+ordinary messaging crate and runtime manifests remain dependency-free.
+This is not a production connection policy or deployment. Consumer,
+outbox, inbox, authentication/TLS provisioning and owner-approved
+dependency adoption remain separate.
