@@ -27,9 +27,17 @@ class CombinedCandidateContract(unittest.TestCase):
         result = combined_report(lock(seed), lock(candidate))
         self.assertEqual(result["forbidden"], [])
         self.assertEqual(result["added"], ["chrono@0.4.45", "webauthn-rs@0.6.2"])
+        # WebAuthn itself selects the patched RSA release; the PostgreSQL
+        # seed must still have no RSA, and no other release is accepted.
+        from probe_postgres_only import report
+        patched = lock(candidate + [("rsa", "0.10.0", "e" * 64)])
+        self.assertEqual(combined_report(lock(seed), patched)["rsa_candidate"], ["rsa@0.10.0"])
+        with self.assertRaises(ValueError):
+            report(lock(seed), patched)
         for bad in (
             seed,
             candidate + [("rsa", "0.9.10", "e" * 64)],
+            candidate + [("rsa", "0.10.1", "e" * 64)],
             candidate + [("sqlx-sqlite", "0.8.6", "e" * 64)],
             candidate + [("local-unknown", "0.1.0", None)],
             candidate[1:],
