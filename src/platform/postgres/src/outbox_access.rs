@@ -91,14 +91,19 @@ pub async fn verify_writer(conn: &mut PgConnection, id: OrganizationId) -> Resul
 pub async fn verify_relay(conn: &mut PgConnection, id: OrganizationId) -> Result<(), AccessError> {
     let names = DatabaseNames::new(id);
     let executor = format!("rs_ox_{}", id.to_string().replace('-', ""));
+    let claim = reviewed_body("claim_outbox")?;
+    let release = reviewed_body("release_outbox")?;
+    let complete = reviewed_body("complete_outbox")?;
     let allowed: Result<bool, _> = sqlx::query_scalar(
         "WITH principals AS (
              SELECT oid,rolname FROM pg_roles WHERE rolname IN ($2,$4)
          ), expected AS (
-             SELECT to_regprocedure(signature)::oid AS oid
-             FROM unnest(ARRAY['identity.claim_outbox(uuid,integer)',
-                 'identity.release_outbox(uuid,uuid,bigint,integer)',
-                 'identity.complete_outbox(uuid,uuid,bigint,bigint)']) AS signatures(signature)
+             SELECT to_regprocedure(signature)::oid AS oid, body
+             FROM (VALUES
+                 ('identity.claim_outbox(uuid,integer)', $5::text),
+                 ('identity.release_outbox(uuid,uuid,bigint,integer)', $6::text),
+                 ('identity.complete_outbox(uuid,uuid,bigint,bigint)', $7::text)
+             ) AS signatures(signature,body)
          )
          SELECT current_database()=$1 AND current_user=$2 AND session_user=current_user
          AND EXISTS (SELECT 1 FROM r_suite.organization_identity
@@ -162,6 +167,7 @@ pub async fn verify_relay(conn: &mut PgConnection, id: OrganizationId) -> Result
               JOIN pg_language l ON l.oid=p.prolang
               WHERE p.proowner=(SELECT oid FROM principals WHERE rolname=$4)
                 AND p.prosecdef AND p.proconfig=ARRAY['search_path=pg_catalog']
+                AND replace(p.prosrc, chr(13)||chr(10), chr(10))=e.body
                 AND p.prokind='f' AND p.provolatile='v' AND l.lanname='sql'
                 AND CASE WHEN p.proname='claim_outbox' THEN
                     p.proretset AND p.prorettype='identity.event_outbox'::regtype
@@ -183,10 +189,36 @@ pub async fn verify_relay(conn: &mut PgConnection, id: OrganizationId) -> Result
     .bind(names.outbox_roles()[1])
     .bind(id.to_string())
     .bind(executor)
+    .bind(claim)
+    .bind(release)
+    .bind(complete)
     .fetch_one(&mut *conn)
     .await;
     if !matches!(allowed, Ok(true)) {
         return Err(AccessError::IdentityMismatch);
     }
     Ok(())
+}
+
+/// Source is the immutable registered migration, not the current database.
+/// Normalize line endings only so a Windows checkout has the same contract.
+fn reviewed_body(name: &str) -> Result<String, AccessError> {
+    let source = include_str!("../organization-migrations/identity/0003_outbox.sql");
+    let prefix = format!("CREATE FUNCTION identity.{name}(");
+    let mut definitions = source.split(&prefix);
+    let _ = definitions.next();
+    let definition = definitions.next().ok_or(AccessError::IdentityMismatch)?;
+    if definitions.next().is_some() {
+        return Err(AccessError::IdentityMismatch);
+    }
+    let (_, body) = definition
+        .split_once("AS $$")
+        .ok_or(AccessError::IdentityMismatch)?;
+    let (body, _) = body
+        .split_once("$$;")
+        .ok_or(AccessError::IdentityMismatch)?;
+    if body.trim().is_empty() {
+        return Err(AccessError::IdentityMismatch);
+    }
+    Ok(body.replace("\r\n", "\n"))
 }
