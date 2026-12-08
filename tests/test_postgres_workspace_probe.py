@@ -25,6 +25,7 @@ class PostgresWorkspaceContract(unittest.TestCase):
             self.assertNotIn('features = ["runtime-tokio"', manifest)
             self.assertTrue((candidate / "src/platform/sqlx-postgres-compat/src/lib.rs").is_file())
             self.assertTrue((candidate / "src/platform/postgres/build.rs").is_file())
+            self.assertIn("cargo:rerun-if-changed=organization-migrations", (candidate / "src/platform/postgres/build.rs").read_text())
             self.assertNotIn("sqlx::migrate!", (candidate / "src/platform/postgres/src/lib.rs").read_text())
             self.assertEqual(before, {p.name: p.read_bytes() for p in (candidate / "src/platform/postgres/migrations").glob("*.sql")})
             with self.assertRaises(ValueError):
