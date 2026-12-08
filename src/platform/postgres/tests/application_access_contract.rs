@@ -555,10 +555,12 @@ async fn application_roles_isolate_schemas_and_organizations() {
         "identity.complete_outbox(uuid,uuid,bigint,bigint)",
     ];
     for routine in routines {
-        sqlx::query(&format!("GRANT EXECUTE ON FUNCTION {routine} TO {outbox_relay}"))
-            .execute(&mut conn)
-            .await
-            .unwrap();
+        sqlx::query(&format!(
+            "GRANT EXECUTE ON FUNCTION {routine} TO {outbox_relay}"
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
     }
     assert_eq!(
         verify_relay(&mut relay, a).await,
@@ -566,8 +568,12 @@ async fn application_roles_isolate_schemas_and_organizations() {
     );
     // The provisioner is role administrator, not permanent executor member.
     let mut ownership = conn.begin().await.unwrap();
-    sqlx::query(&format!("GRANT {executor} TO rsuite_provisioner WITH SET TRUE, INHERIT FALSE, ADMIN TRUE"))
-        .execute(&mut *ownership).await.unwrap();
+    sqlx::query(&format!(
+        "GRANT {executor} TO rsuite_provisioner WITH SET TRUE, INHERIT FALSE, ADMIN TRUE"
+    ))
+    .execute(&mut *ownership)
+    .await
+    .unwrap();
     for routine in routines {
         sqlx::query(&format!("ALTER FUNCTION {routine} SECURITY DEFINER"))
             .execute(&mut *ownership)
@@ -578,8 +584,12 @@ async fn application_roles_isolate_schemas_and_organizations() {
             .await
             .unwrap();
     }
-    sqlx::query(&format!("GRANT {executor} TO rsuite_provisioner WITH SET FALSE, INHERIT FALSE, ADMIN TRUE"))
-        .execute(&mut *ownership).await.unwrap();
+    sqlx::query(&format!(
+        "GRANT {executor} TO rsuite_provisioner WITH SET FALSE, INHERIT FALSE, ADMIN TRUE"
+    ))
+    .execute(&mut *ownership)
+    .await
+    .unwrap();
     sqlx::query(&format!("REVOKE CREATE ON SCHEMA identity FROM {executor}"))
         .execute(&mut *ownership)
         .await
@@ -595,10 +605,22 @@ async fn application_roles_isolate_schemas_and_organizations() {
         Err(AccessError::IdentityMismatch)
     );
     for (role, privilege, object) in [
-        (outbox_relay.as_str(), "SELECT", "TABLE identity.event_outbox"),
-        (outbox_relay.as_str(), "INSERT (frame)", "TABLE identity.event_outbox"),
+        (
+            outbox_relay.as_str(),
+            "SELECT",
+            "TABLE identity.event_outbox",
+        ),
+        (
+            outbox_relay.as_str(),
+            "INSERT (frame)",
+            "TABLE identity.event_outbox",
+        ),
         (outbox_relay.as_str(), "USAGE", "SCHEMA mail"),
-        (executor.as_str(), "UPDATE (frame)", "TABLE identity.event_outbox"),
+        (
+            executor.as_str(),
+            "UPDATE (frame)",
+            "TABLE identity.event_outbox",
+        ),
         (executor.as_str(), "SELECT", "TABLE identity.settings"),
         (executor.as_str(), "CREATE", "SCHEMA identity"),
     ] {
@@ -630,8 +652,12 @@ async fn application_roles_isolate_schemas_and_organizations() {
         .unwrap();
     // Alter routines as their owner only within a test transaction.
     let mut drift = conn.begin().await.unwrap();
-    sqlx::query(&format!("GRANT {executor} TO rsuite_provisioner WITH SET TRUE, INHERIT FALSE, ADMIN TRUE"))
-        .execute(&mut *drift).await.unwrap();
+    sqlx::query(&format!(
+        "GRANT {executor} TO rsuite_provisioner WITH SET TRUE, INHERIT FALSE, ADMIN TRUE"
+    ))
+    .execute(&mut *drift)
+    .await
+    .unwrap();
     sqlx::query(&format!("SET LOCAL ROLE {executor}"))
         .execute(&mut *drift)
         .await
@@ -642,17 +668,28 @@ async fn application_roles_isolate_schemas_and_organizations() {
         .unwrap();
     // Uncommitted catalog changes are not visible to a different connection.
     // Restore the trusted session before committing the deliberate drift.
-    sqlx::query("RESET ROLE").execute(&mut *drift).await.unwrap();
-    sqlx::query(&format!("GRANT {executor} TO rsuite_provisioner WITH SET FALSE, INHERIT FALSE, ADMIN TRUE"))
-        .execute(&mut *drift).await.unwrap();
+    sqlx::query("RESET ROLE")
+        .execute(&mut *drift)
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "GRANT {executor} TO rsuite_provisioner WITH SET FALSE, INHERIT FALSE, ADMIN TRUE"
+    ))
+    .execute(&mut *drift)
+    .await
+    .unwrap();
     drift.commit().await.unwrap();
     assert_eq!(
         verify_relay(&mut relay, a).await,
         Err(AccessError::IdentityMismatch)
     );
     let mut repair = conn.begin().await.unwrap();
-    sqlx::query(&format!("GRANT {executor} TO rsuite_provisioner WITH SET TRUE, INHERIT FALSE, ADMIN TRUE"))
-        .execute(&mut *repair).await.unwrap();
+    sqlx::query(&format!(
+        "GRANT {executor} TO rsuite_provisioner WITH SET TRUE, INHERIT FALSE, ADMIN TRUE"
+    ))
+    .execute(&mut *repair)
+    .await
+    .unwrap();
     sqlx::query(&format!("SET LOCAL ROLE {executor}"))
         .execute(&mut *repair)
         .await
@@ -661,9 +698,16 @@ async fn application_roles_isolate_schemas_and_organizations() {
         .execute(&mut *repair)
         .await
         .unwrap();
-    sqlx::query("RESET ROLE").execute(&mut *repair).await.unwrap();
-    sqlx::query(&format!("GRANT {executor} TO rsuite_provisioner WITH SET FALSE, INHERIT FALSE, ADMIN TRUE"))
-        .execute(&mut *repair).await.unwrap();
+    sqlx::query("RESET ROLE")
+        .execute(&mut *repair)
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "GRANT {executor} TO rsuite_provisioner WITH SET FALSE, INHERIT FALSE, ADMIN TRUE"
+    ))
+    .execute(&mut *repair)
+    .await
+    .unwrap();
     repair.commit().await.unwrap();
     verify_relay(&mut relay, a).await.unwrap();
     relay.close().await.unwrap();
