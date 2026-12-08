@@ -222,3 +222,25 @@ The audit requires the pinned scanner on PATH. The artifact and fingerprint
 must come from the same resolve job; never substitute a newly generated
 lock. This proof targets the messaging package, not the combined
 PostgreSQL-only workspace adoption; that remains a separate gate.
+
+
+## Combined PostgreSQL-only/NATS proof (#196)
+
+The separate combined workflow reproduces the disposable PostgreSQL-only
+workspace seed (#184–187), checks the seed lock, source commit, transformed
+source hashes and metadata against its recorded evidence, and adds only
+the pinned minimal async-nats candidate to its messaging manifest.
+The combined guard rejects forbidden SQLx backends and RSA, any removed
+seed package, changed retained checksum, unexpected local package or
+non-registry dependency. It checks the full workspace with all targets
+and features under `--locked`, records the all-target selected graph
+and checks that async-nats 0.53.0 is selected.
+
+Artifacts preserve exact seed/candidate lock bytes, seed review,
+candidate manifest, graph, dependency and declared license/MSRV inventory,
+fingerprints and rejection evidence. A separate pinned RustSec scan
+consumes the exact combined lock and fails on vulnerabilities or warnings.
+No advisory exemption is allowed. The original workspace is untouched.
+This candidate does not include WebAuthn, is not a production client and
+does not establish license approval or authorization to adopt either
+dependency. The owner-reviewed adoption gate (#47/#153) remains distinct.
