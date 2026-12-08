@@ -91,3 +91,22 @@ class SerdeYankContract(unittest.TestCase):
             (bundle / "Cargo.lock").write_bytes(candidate + b"\n")
             with self.assertRaises(ValueError):
                 read_bundle(bundle, "commit", baseline, fingerprint)
+
+
+    def test_only_exact_host_pin_is_changed(self):
+        import tempfile
+        from probe_serde_yank import replace_host_pin
+
+        original = '[dependencies]\nserde = { version = "=1.0.229", features = ["derive"] }\nserde_json.workspace = true\n'
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            path = workspace / "src/hosts/r-suite-api/Cargo.toml"
+            path.parent.mkdir(parents=True)
+            path.write_text(original)
+            replace_host_pin(workspace)
+            self.assertEqual(path.read_text(), original.replace("=1.0.229", "=1.0.228"))
+            for invalid in (original + original, original.replace("=1.0.229", "=1.0.230")):
+                path.write_text(invalid)
+                with self.assertRaises(ValueError):
+                    replace_host_pin(workspace)
+                self.assertEqual(path.read_text(), invalid)
