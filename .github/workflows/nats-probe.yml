@@ -7,6 +7,7 @@ on:
       - '.github/workflows/nats-probe.yml'
       - 'scripts/probe_nats.py'
       - 'scripts/probe_webauthn.py'
+      - 'scripts/audit_postgres_workspace.py'
       - 'tests/test_nats_probe.py'
       - 'Cargo.lock'
       - 'Cargo.toml'
@@ -19,6 +20,9 @@ jobs:
   resolve:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      fingerprint: ${{ steps.candidate.outputs.fingerprint }}
+      bundle_name: ${{ steps.candidate.outputs.bundle_name }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -26,13 +30,84 @@ jobs:
       - run: rustc --version
       - run: python3 -m unittest discover -s tests -p test_nats_probe.py
       - name: Resolve pinned minimal JetStream client in disposable workspace
-        run: python3 scripts/probe_nats.py --bundle "$RUNNER_TEMP/nats-candidate"
+        id: candidate
+        run: |
+          set -euo pipefail
+          python3 scripts/probe_nats.py --bundle "$RUNNER_TEMP/nats-candidate"
+          fingerprint="$(python3 -c 'import json, os; from pathlib import Path; print(json.loads((Path(os.environ["RUNNER_TEMP"]) / "nats-candidate/report.json").read_text())["lock_sha256"])')"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+          echo "bundle_name=nats-candidate-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - name: Preserve exact candidate or rejected resolution
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: nats-candidate-${{ github.run_attempt }}
           path: ${{ runner.temp }}/nats-candidate/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Verify unchanged checkout
+        if: always()
+        run: git diff --exit-code HEAD -- Cargo.lock Cargo.toml src/platform/messaging
+
+
+  validate:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: rustc --version
+      - run: python -m unittest discover -s tests -p test_nats_probe.py
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ${{ needs.resolve.outputs.bundle_name }}
+          path: ${{ runner.temp }}/nats-candidate
+      - name: Replay exact locked client and contracts
+        shell: bash
+        env:
+          CANDIDATE_DIR: ${{ runner.temp }}/nats-candidate
+          CANDIDATE_FINGERPRINT: ${{ needs.resolve.outputs.fingerprint }}
+        run: python scripts/probe_nats.py --validate-bundle "$CANDIDATE_DIR" --fingerprint "$CANDIDATE_FINGERPRINT"
+      - name: Verify unchanged checkout
+        if: always()
+        run: git diff --exit-code HEAD -- Cargo.lock Cargo.toml src/platform/messaging
+
+  audit:
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ${{ needs.resolve.outputs.bundle_name }}
+          path: ${{ runner.temp }}/nats-candidate
+      - name: Install pinned RustSec scanner outside checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          cargo +1.89.0 install cargo-audit --version '=0.22.2' --locked --root "$RUNNER_TEMP/audit-tool"
+          echo "$RUNNER_TEMP/audit-tool/bin" >> "$GITHUB_PATH"
+      - name: Strict exact-lock RustSec audit
+        env:
+          CANDIDATE_DIR: ${{ runner.temp }}/nats-candidate
+          CANDIDATE_FINGERPRINT: ${{ needs.resolve.outputs.fingerprint }}
+        run: |
+          cargo audit --version
+          python3 scripts/probe_nats.py --audit-bundle "$CANDIDATE_DIR" --fingerprint "$CANDIDATE_FINGERPRINT" --evidence "$RUNNER_TEMP/nats-audit.json"
+      - name: Preserve scanner evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: nats-audit-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nats-audit.json
           if-no-files-found: warn
           retention-days: 7
       - name: Verify unchanged checkout
