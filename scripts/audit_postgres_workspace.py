@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from probe_postgres_workspace import ROOT, workspace_report
+from probe_postgres_workspace import ROOT, committed_lock, workspace_report
 
 
 def require_clean_report(status, result):
@@ -30,7 +30,8 @@ def main():
     parser.add_argument("--fingerprint", required=True)
     parser.add_argument("--evidence", type=Path, required=True)
     args = parser.parse_args()
-    baseline = (ROOT / "Cargo.lock").read_bytes()
+    checkout_lock = (ROOT / "Cargo.lock").read_bytes()
+    baseline = committed_lock()
     lock = (args.bundle / "Cargo.lock").read_bytes()
     report = workspace_report(baseline, lock)
     if (report != json.loads((args.bundle / "report.json").read_text(encoding="utf-8"))
@@ -55,7 +56,7 @@ def main():
         with args.evidence.open("x", encoding="utf-8") as file:
             json.dump(record, file, indent=2)
             file.write("\n")
-        if path.read_bytes() != lock or (ROOT / "Cargo.lock").read_bytes() != baseline:
+        if path.read_bytes() != lock or (ROOT / "Cargo.lock").read_bytes() != checkout_lock:
             raise ValueError("scanner changed lockfile")
         require_clean_report(result.returncode, json.loads(output))
         print(f"Strict RustSec candidate audit passed: {args.fingerprint}")
