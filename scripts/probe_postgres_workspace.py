@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Resolve/replay a PostgreSQL-only copy of the complete R-Suite workspace."""
 import argparse
-import hashlib
 import json
 from pathlib import Path
-import shutil
 import subprocess
 
 from probe_postgres_only import ROOT, inventory, report
+from probe_webauthn import archive_checkout
 
 MEMBERS = {"r-suite-api", "r-suite-cache", "r-suite-postgres", "r-i-domain",
            "r-i-application", "r-i-infrastructure"}
@@ -98,6 +97,21 @@ def workspace_report(baseline, candidate):
     return result
 
 
+def committed_lock(root=ROOT):
+    return subprocess.check_output(["git", "cat-file", "blob", "HEAD:Cargo.lock"], cwd=root)
+
+
+def materialize(destination):
+    archive_checkout(ROOT, destination)
+    # SQLx hashes the actual migration bytes, so use committed blobs rather
+    # than platform-dependent working-tree EOL conversion for all SQL files.
+    for path in (destination / "src/platform/postgres").rglob("*.sql"):
+        relative = path.relative_to(destination).as_posix()
+        path.write_bytes(subprocess.check_output(
+            ["git", "cat-file", "blob", f"HEAD:{relative}"], cwd=ROOT
+        ))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
@@ -109,12 +123,10 @@ def main():
     bundle = args.bundle.resolve()
     if destination.is_relative_to(ROOT) or destination.exists() or bundle.is_relative_to(ROOT):
         raise ValueError("candidate and evidence must be outside checkout")
-    baseline = (ROOT / "Cargo.lock").read_bytes()
+    checkout_lock = (ROOT / "Cargo.lock").read_bytes()
+    baseline = committed_lock()
     destination.mkdir()
-    for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".dockerignore"):
-        shutil.copyfile(ROOT / name, destination / name)
-    for name in ("src", "scripts", "docker"):
-        shutil.copytree(ROOT / name, destination / name)
+    materialize(destination)
     transform(destination)
     lock = destination / "Cargo.lock"
     if args.replay:
@@ -135,7 +147,7 @@ def main():
     subprocess.run(["cargo", "check", "--workspace", "--all-targets", "--all-features", "--locked"], cwd=destination, check=True)
     if args.replay:
         subprocess.run(["cargo", "test", "--workspace", "--all-targets", "--locked"], cwd=destination, check=True)
-    if lock.read_bytes() != candidate or (ROOT / "Cargo.lock").read_bytes() != baseline:
+    if lock.read_bytes() != candidate or (ROOT / "Cargo.lock").read_bytes() != checkout_lock:
         raise ValueError("locked validation changed candidate or baseline")
 
 
