@@ -82,6 +82,10 @@ def run(workspace, bundle, evidence):
         if lockfile.read_bytes() != derived:
             raise ValueError("locked fixture modified test lock")
         print("Real Rust scoped producer, ACK, duplicate and exact retained bytes verified.")
+    except (OSError, RuntimeError, AssertionError, ValueError, subprocess.CalledProcessError):
+        # Fixture logs contain no production data and expose broker ACL failures.
+        subprocess.run(["docker", "logs", name], check=False)
+        raise
     finally:
         subprocess.run(["docker", "rm", "-f", "-v", name], check=False,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
