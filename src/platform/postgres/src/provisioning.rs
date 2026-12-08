@@ -31,6 +31,8 @@ pub enum AccessReconcile {
 pub struct DatabaseNames {
     database: String,
     runtime_role: String,
+    outbox_writer_role: String,
+    outbox_relay_role: String,
 }
 
 impl DatabaseNames {
@@ -39,6 +41,8 @@ impl DatabaseNames {
         Self {
             database: format!("rs_org_{suffix}"),
             runtime_role: format!("rs_app_{suffix}"),
+            outbox_writer_role: format!("rs_ow_{suffix}"),
+            outbox_relay_role: format!("rs_or_{suffix}"),
         }
     }
 
@@ -48,6 +52,11 @@ impl DatabaseNames {
 
     pub fn runtime_role(&self) -> &str {
         &self.runtime_role
+    }
+
+    /// Reserved service names; enrollment and grants are separate gates.
+    pub fn outbox_roles(&self) -> [&str; 2] {
+        [&self.outbox_writer_role, &self.outbox_relay_role]
     }
 }
 
@@ -288,6 +297,7 @@ impl Provisioner {
         ] {
             roles.push(app.role(id));
         }
+        roles.extend(names.outbox_roles().map(str::to_owned));
         let mut existing_roles = Vec::new();
         for role in roles {
             let exists: bool =
@@ -433,6 +443,8 @@ impl Provisioner {
                 .any(|(product, active)| product == app.schema() && *active);
             roles.push((app.role(id), entitled));
         }
+        // No outbox role may be restored until explicit enrollment policy exists.
+        roles.extend(names.outbox_roles().map(|role| (role.to_owned(), false)));
         for (role, entitled) in roles {
             let safe: Option<bool> = sqlx::query_scalar(
                 "SELECT rolcanlogin AND NOT (rolsuper OR rolcreatedb OR rolcreaterole
