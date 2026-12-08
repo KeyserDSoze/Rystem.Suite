@@ -9,7 +9,7 @@ from probe_postgres_only import ROOT, inventory, report
 from probe_webauthn import (archive_checkout, cargo_metadata, checkout_commit,
                             dependency_report, license_delta, sha256)
 
-MEMBERS = {"r-suite-api", "r-suite-cache", "r-suite-postgres", "r-i-domain",
+MEMBERS = {"r-suite-api", "r-suite-cache", "r-suite-postgres", "r-suite-messaging", "r-i-domain",
            "r-i-application", "r-i-infrastructure"}
 FACADE = "rsuite-sqlx-postgres"
 OLD_SQLX = 'sqlx = { version = "=0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "migrate", "macros"] }'

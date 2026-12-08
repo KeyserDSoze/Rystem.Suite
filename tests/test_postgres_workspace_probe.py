@@ -53,7 +53,8 @@ class PostgresWorkspaceContract(unittest.TestCase):
         def lock(names):
             return ("version = 4\n" + "".join(f'[[package]]\nname = "{n}"\nversion = "{v}"\n' for n, v in names)).encode()
         names = [("r-suite-api", "0.1.0"), ("r-suite-cache", "0.1.0"),
-                 ("r-suite-postgres", "0.1.0"), ("r-i-domain", "0.1.0"),
+                 ("r-suite-postgres", "0.1.0"), ("r-suite-messaging", "0.1.0"),
+                 ("r-i-domain", "0.1.0"),
                  ("r-i-application", "0.1.0"), ("r-i-infrastructure", "0.1.0"),
                  ("sqlx-core", "0.8.6"), ("sqlx-postgres", "0.8.6")]
         baseline = lock(names + [("rsa", "0.9.10")])

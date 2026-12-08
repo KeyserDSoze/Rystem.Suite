@@ -1078,6 +1078,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "r-suite-messaging"
+version = "0.1.0"
+
+[[package]]
 name = "r-suite-postgres"
 version = "0.1.0"
 dependencies = [
