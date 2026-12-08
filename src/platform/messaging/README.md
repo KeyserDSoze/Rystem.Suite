@@ -93,3 +93,36 @@ consumer validation remain required. No runtime client, pull consumer,
 outbox/inbox, retention cleanup, TLS, HA, dynamic account enrollment or
 production provisioning is introduced here. The Python wire code is
 bounded test infrastructure only, not a replacement for a reviewed client.
+
+
+## Scoped durable pull consumer fixture (#192)
+
+The same disposable broker contract provisions an admin-managed durable
+pull consumer named IDENTITY in each independent tenant account. It is
+filtered to that account's identity event subjects. Dedicated consumer
+credentials permit only the exact durable pull API, ACK subjects for that
+stream/durable and the consumer's own reply inbox. Producer and consumer
+permissions are distinct; consumers cannot publish domain events, manage
+the stream or consumer, pull another durable, subscribe to event subjects
+or another principal's inbox. Each account has its own durable state even
+when stream and consumer names coincide.
+
+The fixture uses explicit ACKs, a two-second acknowledgement wait, five
+delivery attempts, one pending ACK, one waiting pull, a one-message batch
+and a four-second maximum pull expiry. These are integration values, not
+production tuning. The contract requests one message at a time and
+requires a server response to the ACK request. It confirms the first
+event, deliberately leaves the second unacknowledged, restarts the
+broker with its original volume, and requires redelivery of the second
+event without replaying the confirmed event. It also checks the other
+tenant's independent payload and ACK floor. Acknowledging a message does
+not delete it from a limits-retention stream.
+
+An ACK confirms broker delivery state, not the domain transaction.
+Consumers sharing the same scoped credential can acknowledge messages
+for that durable; credentials and deployment isolation remain critical.
+The consumer must commit an idempotent inbox/domain transaction before
+acknowledging the event. Delivery remains at-least-once. A bounded
+delivery count alone does not provide a dead-letter workflow. The
+fixture does not implement that workflow, production TLS/authentication,
+a Rust transport, a durable inbox or application authorization.
