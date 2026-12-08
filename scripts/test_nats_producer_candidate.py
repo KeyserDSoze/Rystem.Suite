@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Run the real producer contract only in a disposable combined candidate."""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import time
+import tomllib
+
+from nats_events_contract import ORG_A, ORG_B, check_state, connection, create_stream
+from probe_nats import MANIFEST
+from probe_postgres_workspace import ROOT
+from probe_webauthn import sha256
+
+
+def run(workspace, bundle, evidence):
+    for path in (workspace, bundle, evidence):
+        if path.resolve().is_relative_to(ROOT):
+            raise ValueError("fixture inputs and output must be outside checkout")
+    lockfile = workspace / "Cargo.lock"
+    original = (bundle / "Cargo.lock").read_bytes()
+    if lockfile.read_bytes() != original:
+        raise ValueError("fixture workspace does not match combined candidate")
+    manifest = workspace / MANIFEST
+    source = (bundle / "manifest.toml").read_bytes()
+    if manifest.read_bytes() != source:
+        raise ValueError("fixture manifest does not match combined candidate")
+    # Tokio is already locked; add only the local test dependency edge.
+    manifest.write_bytes(source + b'\n[dev-dependencies]\ntokio.workspace = true\n')
+    subprocess.run(["cargo", "metadata", "--offline", "--format-version", "1"],
+                   cwd=workspace, stdout=subprocess.DEVNULL, check=True)
+    derived = lockfile.read_bytes()
+    before = tomllib.loads(original.decode())
+    after = tomllib.loads(derived.decode())
+    local = next(p for p in before["package"] if p["name"] == "r-suite-messaging")
+    local["dependencies"] = sorted([*local.get("dependencies", []), "tokio"])
+    if before != after:
+        raise ValueError("fixture changed more than local Tokio test dependency edge")
+    evidence.mkdir()
+    (evidence / "Cargo.lock").write_bytes(derived)
+    (evidence / "manifest.toml").write_bytes(manifest.read_bytes())
+    print(f"Combined lock {sha256(original)}; fixture lock {sha256(derived)}", flush=True)
+    tests = workspace / "src/platform/messaging/tests"
+    shutil.copyfile(ROOT / "probes/nats-producer/contract.rs", tests / "nats_producer_candidate.rs")
+    target = tests / "nats_producer_candidate"
+    target.mkdir()
+    producer = ROOT / "probes/nats-producer/producer.rs"
+    if producer.exists():
+        shutil.copyfile(producer, target / "producer.rs")
+
+    # Compile before starting the broker so RED fails at the missing adapter.
+    command = ["cargo", "test", "--locked", "-p", "r-suite-messaging",
+               "--test", "nats_producer_candidate"]
+    subprocess.run([*command, "--no-run"], cwd=workspace, check=True)
+    name = f"rsuite-rust-producer-{os.getpid()}"
+    try:
+        subprocess.run(["docker", "run", "-d", "--name", name,
+                        "-p", "127.0.0.1::4222",
+                        "--mount", f"type=bind,source={ROOT / 'tests/fixtures/nats-events.conf'},target=/etc/nats/events.conf,readonly",
+                        "nats:2.12.15-alpine", "-c", "/etc/nats/events.conf"], check=True)
+        port = int(subprocess.check_output(["docker", "port", name, "4222/tcp"],
+                                           text=True).strip().rsplit(":", 1)[1])
+        for _ in range(30):
+            try:
+                with connection(port, "admin-a", "fixture-admin-a"):
+                    pass
+                break
+            except (OSError, RuntimeError, AssertionError):
+                time.sleep(1)
+        else:
+            raise RuntimeError("fixture broker not ready")
+        with connection(port, "admin-a", "fixture-admin-a") as a, connection(
+            port, "admin-b", "fixture-admin-b"
+        ) as b:
+            create_stream(a, ORG_A)
+            create_stream(b, ORG_B)
+            subprocess.run(command, cwd=workspace, check=True,
+                           env={**os.environ, "RSUITE_NATS_FIXTURE_PORT": str(port)})
+            check_state(a, ORG_A, [(1, b"first"), (2, b"second")])
+            check_state(b, ORG_B, [(4, b"other")])
+        if lockfile.read_bytes() != derived:
+            raise ValueError("locked fixture modified test lock")
+        print("Real Rust scoped producer, ACK, duplicate and exact retained bytes verified.")
+    finally:
+        subprocess.run(["docker", "rm", "-f", "-v", name], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workspace", type=Path, required=True)
+    parser.add_argument("--bundle", type=Path, required=True)
+    parser.add_argument("--evidence", type=Path, required=True)
+    args = parser.parse_args()
+    run(args.workspace, args.bundle, args.evidence)
