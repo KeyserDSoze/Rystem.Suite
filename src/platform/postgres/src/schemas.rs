@@ -13,7 +13,7 @@ use std::time::Duration;
 pub const APP_SCHEMAS: [&str; 4] = ["identity", "mail", "drive", "connect"];
 pub const BASELINE_VERSION: i32 = 1;
 
-pub const CURRENT_VERSION: i32 = 2;
+pub const CURRENT_VERSION: i32 = 3;
 
 #[derive(Clone, Copy)]
 struct Migration {
@@ -22,7 +22,7 @@ struct Migration {
     sql: &'static str,
 }
 
-const MIGRATIONS: [Migration; 6] = [
+const MIGRATIONS: [Migration; 7] = [
     Migration {
         application: "identity",
         version: 1,
@@ -52,6 +52,11 @@ const MIGRATIONS: [Migration; 6] = [
         application: "mail",
         version: 2,
         sql: include_str!("../organization-migrations/mail/0002_settings.sql"),
+    },
+    Migration {
+        application: "identity",
+        version: 3,
+        sql: include_str!("../organization-migrations/identity/0003_outbox.sql"),
     },
 ];
 
