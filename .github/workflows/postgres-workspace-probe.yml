@@ -7,6 +7,7 @@ on:
       - '.github/workflows/postgres-workspace-probe.yml'
       - 'scripts/probe_postgres_workspace.py'
       - 'scripts/probe_postgres_only.py'
+      - 'scripts/probe_webauthn.py'
       - 'scripts/audit_postgres_workspace.py'
       - 'scripts/test_postgres_workspace_ledger.sh'
       - 'tests/test_postgres_workspace_audit.py'
