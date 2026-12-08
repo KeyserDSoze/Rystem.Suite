@@ -8,7 +8,7 @@ import subprocess
 import time
 import tomllib
 
-from nats_events_contract import ORG_A, ORG_B, check_state, connection, create_stream
+from nats_events_contract import ORG_A, ORG_B, check_state, connection, create_stream, create_consumer
 from probe_nats import MANIFEST
 from probe_postgres_workspace import ROOT
 from probe_webauthn import sha256
@@ -53,6 +53,15 @@ def run(workspace, bundle, evidence):
     command = ["cargo", "test", "--locked", "-p", "r-suite-messaging",
                "--test", "nats_producer_candidate"]
     subprocess.run([*command, "--no-run"], cwd=workspace, check=True)
+    consumer_command = ["cargo", "test", "--locked", "-p", "r-suite-messaging",
+                        "--test", "nats_consumer_candidate"]
+    shutil.copyfile(ROOT / "probes/nats-consumer/contract.rs", tests / "nats_consumer_candidate.rs")
+    consumer_target = tests / "nats_consumer_candidate"
+    consumer_target.mkdir()
+    consumer = ROOT / "probes/nats-consumer/consumer.rs"
+    if consumer.exists():
+        shutil.copyfile(consumer, consumer_target / "consumer.rs")
+    subprocess.run([*consumer_command, "--no-run"], cwd=workspace, check=True)
     name = f"rsuite-rust-producer-{os.getpid()}"
     try:
         subprocess.run(["docker", "run", "-d", "--name", name,
@@ -79,6 +88,16 @@ def run(workspace, bundle, evidence):
                            env={**os.environ, "RSUITE_NATS_FIXTURE_PORT": str(port)})
             check_state(a, ORG_A, [(1, b"first"), (2, b"second")])
             check_state(b, ORG_B, [(4, b"other")])
+            create_consumer(a, ORG_A)
+            create_consumer(b, ORG_B)
+            subprocess.run(consumer_command, cwd=workspace, check=True,
+                           env={**os.environ, "RSUITE_NATS_FIXTURE_PORT": str(port)})
+            for admin, expected in ((a, 2), (b, 1)):
+                info = admin.request("$JS.API.CONSUMER.INFO.EVENTS.IDENTITY", b"")
+                assert "error" not in info, info
+                assert info["ack_floor"]["stream_seq"] == expected, info
+                assert info["num_ack_pending"] == 0 and info["num_pending"] == 0, info
+            print("Real Rust scoped consumer, redelivery and confirmed ACK verified.")
         if lockfile.read_bytes() != derived:
             raise ValueError("locked fixture modified test lock")
         print("Real Rust scoped producer, ACK, duplicate and exact retained bytes verified.")
