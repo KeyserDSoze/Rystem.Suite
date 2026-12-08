@@ -101,18 +101,27 @@ async fn upgrade_v1_preserves_data_and_rejects_drift() {
     sqlx::raw_sql("DROP FUNCTION identity.claim_outbox(uuid,integer); DROP FUNCTION identity.release_outbox(uuid,uuid,bigint,integer); DROP FUNCTION identity.complete_outbox(uuid,uuid,bigint,bigint); DROP TABLE identity.event_outbox; ALTER TABLE r_suite.organization_identity DROP CONSTRAINT organization_identity_organization_id_key; DELETE FROM r_suite.schema_migrations WHERE application='identity' AND version=3; INSERT INTO identity.settings(key,value) VALUES('preserve','true'); CREATE TABLE identity.event_outbox(conflict int);")
         .execute(&mut conn).await.unwrap();
     sqlx::query("UPDATE identity.organizations SET schema_version=2 WHERE id=$1::uuid")
-        .bind(id.to_string()).execute(control.pool()).await.unwrap();
+        .bind(id.to_string())
+        .execute(control.pool())
+        .await
+        .unwrap();
     assert!(TenantDatabase::resolve(catalog.pool(), id).await.is_err());
     assert_eq!(fleet.upgrade(id).await, Err(SchemaError::MigrationFailed));
     let partial: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='r_suite.organization_identity'::regclass AND conname='organization_identity_organization_id_key') OR EXISTS(SELECT 1 FROM r_suite.schema_migrations WHERE application='identity' AND version=3)")
         .fetch_one(&mut conn).await.unwrap();
     assert!(!partial);
     sqlx::query("DROP TABLE identity.event_outbox")
-        .execute(&mut conn).await.unwrap();
+        .execute(&mut conn)
+        .await
+        .unwrap();
     fleet.upgrade(id).await.unwrap();
     fleet.upgrade(id).await.unwrap();
-    let preserved: bool = sqlx::query_scalar("SELECT value='true'::jsonb FROM identity.settings WHERE key='preserve'")
-        .fetch_one(&mut conn).await.unwrap();
+    let preserved: bool = sqlx::query_scalar(
+        "SELECT value='true'::jsonb FROM identity.settings WHERE key='preserve'",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
     assert!(preserved);
     let secure: bool = sqlx::query_scalar("SELECT count(*)=3 AND bool_and(NOT p.prosecdef AND p.proconfig=ARRAY['search_path=pg_catalog'] AND pg_get_userbyid(p.proowner)='rsuite_provisioner' AND NOT EXISTS(SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) WHERE grantee=0 AND privilege_type='EXECUTE')) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='identity' AND p.proname IN ('claim_outbox','release_outbox','complete_outbox')")
         .fetch_one(&mut conn).await.unwrap();
