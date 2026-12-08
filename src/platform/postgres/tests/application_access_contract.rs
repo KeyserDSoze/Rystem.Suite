@@ -135,6 +135,18 @@ async fn application_roles_isolate_schemas_and_organizations() {
                 .await
                 .is_err()
         );
+        // Release 3 installs an owner-only outbox, not new runtime grants.
+        for statement in [
+            "SELECT * FROM identity.event_outbox",
+            "INSERT INTO identity.event_outbox(organization_id,event_id,frame) SELECT organization_id,organization_id,decode('00','hex') FROM r_suite.organization_identity WHERE false",
+            "SELECT identity.claim_outbox('00000000-0000-0000-0000-000000000001'::uuid,30)",
+        ] {
+            let error = sqlx::query(statement).execute(&pool).await.unwrap_err();
+            assert_eq!(
+                error.as_database_error().unwrap().code().as_deref(),
+                Some("42501")
+            );
+        }
         if matches!(app, Application::Identity | Application::Mail) {
             let own = format!(
                 "INSERT INTO {}.settings(key,value) VALUES('test','true'::jsonb)",
