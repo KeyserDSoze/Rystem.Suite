@@ -113,3 +113,33 @@ change; locked CI must verify the resolution on Rust 1.89. The new
 candidate and WebAuthn probes must resolve from the updated baseline and
 repeat strict audit, without suppressing any finding. No exploitation or
 runtime exposure claim is inferred from lockfile findings.
+
+
+## Validated direct PostgreSQL candidate and combined WebAuthn proof (#188)
+
+Candidate workflow 47955302542 passed all six jobs, and normal CI
+47955302530 passed all ten, on da17e6268c96d74aacb6edaba337332b76254053.
+Exact candidate lock SHA-256:
+`7f9c9b6cd27b8bc4f726e3337b3b6dc518b8156694482b9462a1c56409264d61`.
+Artifact 16119469454 contains the 203-package lock and complete declared
+license inventory; audit artifact 16120964367 records zero vulnerabilities
+and warnings. Ledger replay in both directions passed. Issues #184–187
+are complete; owner-reviewed coordinated adoption is still required.
+
+The separately resolved WebAuthn-only candidate (47955302546, audit artifact
+16119539201) still reports the SQLx lock-only RSA 0.9.10 and SQLite findings
+and the chrono 0.4.45 unmaintained warning RUSTSEC-2026-0543.
+
+The combined proof resolves the direct PostgreSQL seed in a disposable
+workspace, then adds exact WebAuthn 0.6.2. It retains all seed package
+identities/checksums, rejects SQLx umbrella/macro/MySQL/SQLite packages,
+records lock and selected graph reachability plus chrono lock parents,
+and publishes exact lock/manifest/license evidence. Its first resolver
+(47958364484) rejected RSA 0.10.0, newly selected by the WebAuthn graph,
+rather than the old vulnerable RSA 0.9.10. The isolated combined guard
+now permits only exact registry RSA 0.10.0 for evaluation (not any other
+RSA version); the PostgreSQL-only seed guard remains RSA-free. This is
+not an audit exception: strict RustSec scans the entire combined lock,
+including RSA and chrono, and blocks any finding. Rejected resolutions
+also retain their exact lock and reason. No live dependency changes or
+WebAuthn verifier adoption occur in this experiment.
