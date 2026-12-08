@@ -6,33 +6,116 @@ on:
     paths:
       - '.github/workflows/serde-yank-probe.yml'
       - 'scripts/probe_serde_yank.py'
+      - 'scripts/probe_postgres_workspace.py'
+      - 'scripts/probe_postgres_only.py'
+      - 'scripts/probe_webauthn.py'
+      - 'scripts/audit_postgres_workspace.py'
       - 'tests/test_serde_yank_probe.py'
+      - 'probes/postgres-only/**'
       - 'Cargo.lock'
       - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - 'src/**'
 permissions:
   contents: read
 jobs:
-  prove:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      fingerprint: ${{ steps.resolve.outputs.fingerprint }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests -p test_serde_yank_probe.py
+      - name: Resolve one exact disposable lock
+        id: resolve
+        run: |
+          set -euo pipefail
+          python3 scripts/probe_serde_yank.py --evidence "$RUNNER_TEMP/serde-evidence" --destination "$RUNNER_TEMP/serde-workspace"
+          fingerprint="$(python3 -c 'import json,os; from pathlib import Path; print(json.loads((Path(os.environ["RUNNER_TEMP"])/"serde-evidence/bundle.json").read_text())["candidate_sha256"])')"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+      - name: Preserve resolution evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: serde-remediation-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/serde-evidence/
+          if-no-files-found: warn
+          retention-days: 7
+      - if: always()
+        run: git diff --exit-code HEAD -- Cargo.lock Cargo.toml src
+
+  replay:
+    needs: resolve
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: serde-remediation-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/serde-evidence
+      - name: Replay identical lock and source/license evidence
+        shell: bash
+        env:
+          FINGERPRINT: ${{ needs.resolve.outputs.fingerprint }}
+        run: |
+          set -euo pipefail
+          python scripts/probe_serde_yank.py --evidence "$RUNNER_TEMP/serde-evidence" --destination "$RUNNER_TEMP/serde-workspace" --replay --fingerprint "$FINGERPRINT"
+      - name: Browser fixture prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          command -v google-chrome || command -v chromium || command -v chromium-browser
+          if ! command -v certutil >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends libnss3-tools
+          fi
+      - name: Real catalog contracts on the exact candidate
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/serde-workspace"
+          bash scripts/test_catalog.sh
+      - if: always()
+        run: git diff --exit-code HEAD -- Cargo.lock Cargo.toml src
+
+  audit:
+    needs: resolve
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - run: python3 -m unittest discover -s tests -p test_serde_yank_probe.py
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: serde-remediation-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/serde-evidence
       - name: Install pinned RustSec scanner outside checkout
         working-directory: ${{ runner.temp }}
         run: |
           cargo +1.89.0 install cargo-audit --version '=0.22.2' --locked --root "$RUNNER_TEMP/audit-tool"
           echo "$RUNNER_TEMP/audit-tool/bin" >> "$GITHUB_PATH"
-      - name: Resolve and validate isolated serde remediation
-        run: python3 scripts/probe_serde_yank.py --evidence "$RUNNER_TEMP/serde-evidence"
-      - name: Preserve candidate and scanner evidence
+      - name: Strict exact-lock RustSec audit
+        env:
+          FINGERPRINT: ${{ needs.resolve.outputs.fingerprint }}
+        run: python3 scripts/probe_serde_yank.py --evidence "$RUNNER_TEMP/serde-evidence" --fingerprint "$FINGERPRINT" --audit "$RUNNER_TEMP/serde-audit.json"
+      - name: Preserve scanner evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: serde-remediation-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/serde-evidence/
+          name: serde-audit-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/serde-audit.json
           if-no-files-found: warn
           retention-days: 7
       - if: always()
