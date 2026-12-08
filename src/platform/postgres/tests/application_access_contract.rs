@@ -25,6 +25,40 @@ async fn entitlement_fixture(
         .bind(id.to_string()).bind(app.schema()).execute(control.pool()).await.unwrap();
 }
 
+// A fixture-only owner operation must commit the DDL but not the temporary
+// SET membership or CREATE privilege. The original bootstrap-granted ADMIN
+// membership is separate from the provisioner's own SET-only grant.
+async fn change_outbox_routine(conn: &mut PgConnection, executor: &str, statement: &str) {
+    let mut tx = conn.begin().await.unwrap();
+    sqlx::query(&format!(
+        "GRANT {executor} TO rsuite_provisioner WITH SET TRUE, INHERIT FALSE, ADMIN FALSE"
+    ))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(&format!("GRANT CREATE ON SCHEMA identity TO {executor}"))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(&format!("SET LOCAL ROLE {executor}"))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(statement).execute(&mut *tx).await.unwrap();
+    sqlx::query("RESET ROLE").execute(&mut *tx).await.unwrap();
+    sqlx::query(&format!("REVOKE CREATE ON SCHEMA identity FROM {executor}"))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "REVOKE {executor} FROM rsuite_provisioner GRANTED BY rsuite_provisioner"
+    ))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
 #[test]
 fn application_role_names_are_fixed_and_tenant_scoped() {
     let a = OrganizationId::from_bytes([81; 16]).unwrap();
@@ -566,16 +600,15 @@ async fn application_roles_isolate_schemas_and_organizations() {
         verify_relay(&mut relay, a).await,
         Err(AccessError::IdentityMismatch)
     );
-    // Bootstrap-only fixture setup; production ownership transfer remains
-    // a separate gate. Do not grant the provisioner permanent SET membership.
-    let bootstrap_options =
-        PgConnectOptions::from_str(&std::env::var("R_SUITE_TEST_BOOTSTRAP_URL").unwrap())
-            .unwrap()
-            .database(DatabaseNames::new(a).database());
-    let mut bootstrap = PgConnection::connect_with(&bootstrap_options)
-        .await
-        .unwrap();
-    let mut ownership = bootstrap.begin().await.unwrap();
+    // The catalog fixture deliberately removes the bootstrap DSN before
+    // this test. Use the existing non-superuser provisioner exclusively.
+    let mut ownership = conn.begin().await.unwrap();
+    sqlx::query(&format!(
+        "GRANT {executor} TO rsuite_provisioner WITH SET TRUE, INHERIT FALSE, ADMIN FALSE"
+    ))
+    .execute(&mut *ownership)
+    .await
+    .unwrap();
     for routine in routines {
         sqlx::query(&format!("ALTER FUNCTION {routine} SECURITY DEFINER"))
             .execute(&mut *ownership)
@@ -590,7 +623,26 @@ async fn application_roles_isolate_schemas_and_organizations() {
         .execute(&mut *ownership)
         .await
         .unwrap();
+    sqlx::query(&format!(
+        "REVOKE {executor} FROM rsuite_provisioner GRANTED BY rsuite_provisioner"
+    ))
+    .execute(&mut *ownership)
+    .await
+    .unwrap();
     ownership.commit().await.unwrap();
+    // Assert the original ADMIN-only membership survived and no SET grant
+    // remains, even if a future verifier accidentally omits this check.
+    let membership_safe: bool = sqlx::query_scalar(
+        "SELECT count(*)=1 AND bool_and(m.admin_option AND NOT m.set_option AND NOT m.inherit_option)
+         FROM pg_auth_members m JOIN pg_roles r ON r.oid=m.roleid
+         JOIN pg_roles u ON u.oid=m.member
+         WHERE r.rolname=$1 AND u.rolname=current_user",
+    )
+    .bind(&executor)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert!(membership_safe);
     verify_relay(&mut relay, a).await.unwrap();
     assert_eq!(
         verify_relay(&mut relay, b).await,
@@ -646,24 +698,31 @@ async fn application_roles_isolate_schemas_and_organizations() {
         .execute(&mut conn)
         .await
         .unwrap();
-    // Deliberate ACL drift uses the isolated bootstrap connection, never
-    // a service login or a committed temporary role elevation.
-    sqlx::query("GRANT EXECUTE ON FUNCTION identity.claim_outbox(uuid,integer) TO PUBLIC")
-        .execute(&mut bootstrap)
-        .await
-        .unwrap();
+    // Deliberate ACL drift commits only the intended routine change.
+    change_outbox_routine(
+        &mut conn,
+        &executor,
+        "GRANT EXECUTE ON FUNCTION identity.claim_outbox(uuid,integer) TO PUBLIC",
+    )
+    .await;
     assert_eq!(
         verify_relay(&mut relay, a).await,
         Err(AccessError::IdentityMismatch)
     );
-    sqlx::query("REVOKE EXECUTE ON FUNCTION identity.claim_outbox(uuid,integer) FROM PUBLIC")
-        .execute(&mut bootstrap)
-        .await
-        .unwrap();
+    change_outbox_routine(
+        &mut conn,
+        &executor,
+        "REVOKE EXECUTE ON FUNCTION identity.claim_outbox(uuid,integer) FROM PUBLIC",
+    )
+    .await;
     verify_relay(&mut relay, a).await.unwrap();
     // Same signature, owner and ACLs are insufficient if the SQL body drifts.
-    sqlx::query("CREATE OR REPLACE FUNCTION identity.claim_outbox(p_org uuid,p_seconds integer) RETURNS SETOF identity.event_outbox LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path=pg_catalog AS $$ SELECT * FROM identity.event_outbox WHERE false $$")
-        .execute(&mut bootstrap).await.unwrap();
+    change_outbox_routine(
+        &mut conn,
+        &executor,
+        "CREATE OR REPLACE FUNCTION identity.claim_outbox(p_org uuid,p_seconds integer) RETURNS SETOF identity.event_outbox LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path=pg_catalog AS $$ SELECT * FROM identity.event_outbox WHERE false $$",
+    )
+    .await;
     assert_eq!(
         verify_relay(&mut relay, a).await,
         Err(AccessError::IdentityMismatch)
@@ -675,9 +734,8 @@ async fn application_roles_isolate_schemas_and_organizations() {
     let (definition, _) = claim.split_once("$$;").unwrap();
     let restore = format!("CREATE OR REPLACE FUNCTION identity.claim_outbox({definition}$$;")
         .replace("SECURITY INVOKER", "SECURITY DEFINER");
-    sqlx::query(&restore).execute(&mut bootstrap).await.unwrap();
+    change_outbox_routine(&mut conn, &executor, &restore).await;
     verify_relay(&mut relay, a).await.unwrap();
-    bootstrap.close().await.unwrap();
     relay.close().await.unwrap();
     sqlx::query("UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id=$1::uuid")
         .bind(a.to_string())
