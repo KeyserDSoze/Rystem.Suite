@@ -382,6 +382,21 @@ async fn application_roles_isolate_schemas_and_organizations() {
         provisioner.revoke_suspended_access(unknown).await,
         Err(ProvisioningError::NotRoutable)
     ));
+    // Fixture-only future outbox logins. No production enrollment exists yet.
+    let outbox_secret = "outbox-fixture-secret-012345678901234567890";
+    let outbox_writer = format!("rs_ow_{}", a.to_string().replace('-', ""));
+    let outbox_relay = format!("rs_or_{}", a.to_string().replace('-', ""));
+    for role in [&outbox_writer, &outbox_relay] {
+        sqlx::query(&format!("CREATE ROLE {role} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '{outbox_secret}'"))
+            .execute(&mut conn).await.unwrap();
+        sqlx::query(&format!(
+            "GRANT CONNECT ON DATABASE {} TO {role}",
+            DatabaseNames::new(a).database()
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
     sqlx::query("UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id=$1::uuid")
         .bind(a.to_string())
         .execute(&lifecycle_owner)
@@ -400,6 +415,8 @@ async fn application_roles_isolate_schemas_and_organizations() {
         (Application::Mail.role(a), re),
         (Application::Drive.role(a), rd),
         (Application::Connect.role(a), rc),
+        (outbox_writer.clone(), outbox_secret),
+        (outbox_relay.clone(), outbox_secret),
     ];
     let mut held = Vec::new();
     for (role, secret) in &roles {
@@ -530,7 +547,7 @@ async fn application_roles_isolate_schemas_and_organizations() {
             .database(names.database())
             .username(role)
             .password(secret);
-        if role == &Application::Drive.role(a) {
+        if role == &Application::Drive.role(a) || role == &outbox_writer || role == &outbox_relay {
             assert!(PgConnection::connect_with(&options).await.is_err());
         } else {
             PgConnection::connect_with(&options)
@@ -943,6 +960,31 @@ async fn application_roles_isolate_schemas_and_organizations() {
             .is_err());
     }
     sqlx::query("SELECT 1").execute(&mut other).await.unwrap();
+    // Future service logins must also be drained on terminal archival.
+    let b_names = DatabaseNames::new(b);
+    let mut b_owner = PgConnection::connect_with(&admin.clone().database(b_names.database()))
+        .await
+        .unwrap();
+    let mut outbox_sessions = Vec::new();
+    for prefix in ["rs_ow_", "rs_or_"] {
+        let role = format!("{prefix}{}", b.to_string().replace('-', ""));
+        sqlx::query(&format!("CREATE ROLE {role} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '{outbox_secret}'"))
+            .execute(&mut b_owner).await.unwrap();
+        sqlx::query(&format!(
+            "GRANT CONNECT ON DATABASE {} TO {role}",
+            b_names.database()
+        ))
+        .execute(&mut b_owner)
+        .await
+        .unwrap();
+        let options = admin
+            .clone()
+            .database(b_names.database())
+            .username(&role)
+            .password(outbox_secret);
+        let held = PgConnection::connect_with(&options).await.unwrap();
+        outbox_sessions.push((options, held));
+    }
     // Archival must supersede an incomplete suspension revocation.
     sqlx::query("UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id=$1::uuid")
         .bind(b.to_string())
@@ -981,6 +1023,10 @@ async fn application_roles_isolate_schemas_and_organizations() {
     sqlx::query("SELECT 1").execute(&mut other).await.unwrap();
     provisioner.revoke_archived_access(b).await.unwrap();
     assert!(sqlx::query("SELECT 1").execute(&mut other).await.is_err());
+    for (options, session) in &mut outbox_sessions {
+        assert!(sqlx::query("SELECT 1").execute(session).await.is_err());
+        assert!(PgConnection::connect_with(options).await.is_err());
+    }
     let archived_login = admin
         .clone()
         .database(DatabaseNames::new(b).database())
