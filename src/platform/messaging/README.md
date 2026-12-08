@@ -451,3 +451,27 @@ is introduced.
 ## Organization schema release 3 (#203)
 
 The reviewed outbox schema is now registered as immutable identity migration 0003 in the PostgreSQL platform. The migration adds uniqueness to the singleton organization marker so the outbox foreign key is enforceable, and installs only owner-controlled table and SECURITY INVOKER functions. The prior fixture remains separate, including its experimental role ACLs and SQLx adapter. Runtime grants, SECURITY DEFINER deployment, pool verification, and relay wiring are not adopted. Existing organization upgrade compatibility requires stopping/draining older binaries and applying the fleet upgrade before routing on release 3. No production migration has been executed by this change.
+
+
+## Combined remediated PostgreSQL + Serde + NATS candidate (#209)
+
+The Serde remediation under #208 resolved the exact triplet at 1.0.228
+in a disposable PostgreSQL-only workspace (204 packages, candidate
+SHA-256 7772dd60349d7f74c5c4b3081a1b93138ca0f2d5909d7cfbfaa859386106a38f).
+Run 48185957641 audit job 147901578836 passed strict RustSec; Windows
+and macOS replay passed. Linux real catalog replay was still running
+when this evidence was recorded.
+
+The combined NATS workflow now starts with the remediated Serde seed.
+The explicit --serde-seed mode validates the original committed lock,
+PostgreSQL transformation, exact three-package Serde delta, commit and
+source/license metadata, including the candidate API manifest. It
+preserves the full seed bundle with the combined artifact and rechecks
+that chain before strict audit. The original seed mode remains available
+for historical diagnostics, not as a substitute for this gate.
+The existing pinned async-nats 0.53.0 graph checks and real scoped
+producer/consumer contracts are retained. The candidate must preserve
+all remediated seed identities/checksums and exclude unrelated database
+drivers. The combined audit must independently pass on that exact lock.
+No production dependency, manifest, role or migration change is made.
+Owner-reviewed coordinated adoption (#47/#153) remains required.
