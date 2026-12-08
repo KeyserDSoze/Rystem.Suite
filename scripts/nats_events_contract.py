@@ -251,20 +251,29 @@ def consumer_replay(port, a, b):
         assert info["num_ack_pending"] == 0 and info["num_pending"] == 0, info
 
 
-def producer_inbox_contract(client, user, other):
+def producer_inbox_contract(client, admin, user, other):
     # async-nats multiplexes requests under a per-connection random token.
-    # Allow exactly this extra depth, not other users or arbitrary descendants.
     client.send(f"SUB _INBOX.{user}.connection.* 910\r\nUNSUB 910\r\n".encode())
     client.flush()
+    client.send(f"SUB _INBOX.{user}.single 911\r\nUNSUB 911\r\n".encode())
+    client.flush()
     for subject in (f"_INBOX.{other}.connection.*", "_INBOX.>",
-                    f"_INBOX.{user}.>", f"_INBOX.{user}.a.b.*",
-                    f"_INBOX.{user}.a"):
-        # Single-token replies remain allowed for the existing raw fixture.
-        if subject == f"_INBOX.{user}.a":
-            client.send(f"SUB {subject} 911\r\nUNSUB 911\r\n".encode())
-            client.flush()
-        else:
-            client.denied(f"SUB {subject} 912".encode(), b"permissions violation")
+                    f"_INBOX.{user}.a.b.c", f"_INBOX.{user}.a.b.*"):
+        client.denied(f"SUB {subject} 912".encode(), b"permissions violation")
+
+    # The server may accept a wildcard intersecting an allowed subject.
+    # Prove delivery is filtered, not merely that the SUB command succeeds.
+    client.send(f"SUB _INBOX.{user}.> 913\r\n".encode())
+    client.flush()
+    for suffix in ("one.two.three", "one.two"):
+        admin.send(f"PUB _INBOX.{user}.{suffix} 1\r\nx\r\n".encode())
+    admin.flush()
+    client.send(b"PING\r\n")
+    assert client.line().split() == [b"MSG", f"_INBOX.{user}.one.two".encode(), b"913", b"1"]
+    assert client.reader.read(3) == b"x\r\n"
+    assert client.line() == b"PONG\r\n"
+    client.send(b"UNSUB 913\r\n")
+    client.flush()
 
 
 def write(port):
@@ -276,7 +285,7 @@ def write(port):
             for subject in (route(ORG_B), route(ORG_A, "mail"), "$JS.API.STREAM.DELETE.EVENTS"):
                 p.denied(f"PUB {subject} 0\r\n".encode(), b"permissions violation")
             p.denied(b"SUB rsuite.events.v1.> 900", b"permissions violation")
-            producer_inbox_contract(p, "producer-a", "producer-b")
+            producer_inbox_contract(p, a, "producer-a", "producer-b")
             publish(p, ORG_A, 1, b"first", 1)
             publish(p, ORG_A, 1, b"first", 1, duplicate=True)
             # Oversize rejected by stream before capacity is reached.
@@ -287,7 +296,7 @@ def write(port):
             assert "error" in result, result
         with connection(port, "producer-b", "fixture-producer-b") as p:
             p.denied(f"PUB {route(ORG_A)} 0\r\n".encode(), b"permissions violation")
-            producer_inbox_contract(p, "producer-b", "producer-a")
+            producer_inbox_contract(p, b, "producer-b", "producer-a")
             publish(p, ORG_B, 4, b"other", 1)
         check_state(a, ORG_A, [(1, b"first"), (2, b"second")])
         check_state(b, ORG_B, [(4, b"other")])
