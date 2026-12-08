@@ -566,14 +566,16 @@ async fn application_roles_isolate_schemas_and_organizations() {
         verify_relay(&mut relay, a).await,
         Err(AccessError::IdentityMismatch)
     );
-    // The provisioner is role administrator, not permanent executor member.
-    let mut ownership = conn.begin().await.unwrap();
-    sqlx::query(&format!(
-        "GRANT {executor} TO rsuite_provisioner WITH SET TRUE, INHERIT FALSE, ADMIN TRUE"
-    ))
-    .execute(&mut *ownership)
-    .await
-    .unwrap();
+    // Bootstrap-only fixture setup; production ownership transfer remains
+    // a separate gate. Do not grant the provisioner permanent SET membership.
+    let bootstrap_options =
+        PgConnectOptions::from_str(&std::env::var("R_SUITE_TEST_BOOTSTRAP_URL").unwrap())
+            .unwrap()
+            .database(DatabaseNames::new(a).database());
+    let mut bootstrap = PgConnection::connect_with(&bootstrap_options)
+        .await
+        .unwrap();
+    let mut ownership = bootstrap.begin().await.unwrap();
     for routine in routines {
         sqlx::query(&format!("ALTER FUNCTION {routine} SECURITY DEFINER"))
             .execute(&mut *ownership)
@@ -584,12 +586,6 @@ async fn application_roles_isolate_schemas_and_organizations() {
             .await
             .unwrap();
     }
-    sqlx::query(&format!(
-        "GRANT {executor} TO rsuite_provisioner WITH SET FALSE, INHERIT FALSE, ADMIN TRUE"
-    ))
-    .execute(&mut *ownership)
-    .await
-    .unwrap();
     sqlx::query(&format!("REVOKE CREATE ON SCHEMA identity FROM {executor}"))
         .execute(&mut *ownership)
         .await
@@ -650,66 +646,22 @@ async fn application_roles_isolate_schemas_and_organizations() {
         .execute(&mut conn)
         .await
         .unwrap();
-    // Alter routines as their owner only within a test transaction.
-    let mut drift = conn.begin().await.unwrap();
-    sqlx::query(&format!(
-        "GRANT {executor} TO rsuite_provisioner WITH SET TRUE, INHERIT FALSE, ADMIN TRUE"
-    ))
-    .execute(&mut *drift)
-    .await
-    .unwrap();
-    sqlx::query(&format!("SET LOCAL ROLE {executor}"))
-        .execute(&mut *drift)
-        .await
-        .unwrap();
+    // Deliberate ACL drift uses the isolated bootstrap connection, never
+    // a service login or a committed temporary role elevation.
     sqlx::query("GRANT EXECUTE ON FUNCTION identity.claim_outbox(uuid,integer) TO PUBLIC")
-        .execute(&mut *drift)
+        .execute(&mut bootstrap)
         .await
         .unwrap();
-    // Uncommitted catalog changes are not visible to a different connection.
-    // Restore the trusted session before committing the deliberate drift.
-    sqlx::query("RESET ROLE")
-        .execute(&mut *drift)
-        .await
-        .unwrap();
-    sqlx::query(&format!(
-        "GRANT {executor} TO rsuite_provisioner WITH SET FALSE, INHERIT FALSE, ADMIN TRUE"
-    ))
-    .execute(&mut *drift)
-    .await
-    .unwrap();
-    drift.commit().await.unwrap();
     assert_eq!(
         verify_relay(&mut relay, a).await,
         Err(AccessError::IdentityMismatch)
     );
-    let mut repair = conn.begin().await.unwrap();
-    sqlx::query(&format!(
-        "GRANT {executor} TO rsuite_provisioner WITH SET TRUE, INHERIT FALSE, ADMIN TRUE"
-    ))
-    .execute(&mut *repair)
-    .await
-    .unwrap();
-    sqlx::query(&format!("SET LOCAL ROLE {executor}"))
-        .execute(&mut *repair)
-        .await
-        .unwrap();
     sqlx::query("REVOKE EXECUTE ON FUNCTION identity.claim_outbox(uuid,integer) FROM PUBLIC")
-        .execute(&mut *repair)
+        .execute(&mut bootstrap)
         .await
         .unwrap();
-    sqlx::query("RESET ROLE")
-        .execute(&mut *repair)
-        .await
-        .unwrap();
-    sqlx::query(&format!(
-        "GRANT {executor} TO rsuite_provisioner WITH SET FALSE, INHERIT FALSE, ADMIN TRUE"
-    ))
-    .execute(&mut *repair)
-    .await
-    .unwrap();
-    repair.commit().await.unwrap();
     verify_relay(&mut relay, a).await.unwrap();
+    bootstrap.close().await.unwrap();
     relay.close().await.unwrap();
     sqlx::query("UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id=$1::uuid")
         .bind(a.to_string())
