@@ -5,7 +5,10 @@ use r_suite_messaging::{
 };
 
 fn scope(org: u8) -> EventScope {
-    EventScope::new(OrganizationId::new([org; 16]).unwrap(), Application::Identity)
+    EventScope::new(
+        OrganizationId::new([org; 16]).unwrap(),
+        Application::Identity,
+    )
 }
 
 fn event(scope: EventScope, id: u8) -> EventEnvelope {
@@ -43,7 +46,10 @@ fn retry_after_crash_preserves_frame_and_fences_old_lease() {
     let second = record.claim(110, 10).unwrap();
     assert_ne!(first, second);
     assert_eq!(record.envelope().encode(), bytes);
-    assert_eq!(record.release(&first, 111, 130), Err(OutboxError::LeaseLost));
+    assert_eq!(
+        record.release(&first, 111, 130),
+        Err(OutboxError::LeaseLost)
+    );
     record.release(&second, 111, 130).unwrap();
     assert_eq!(record.status(), OutboxStatus::Pending);
     assert_eq!(record.claim(129, 10).unwrap_err(), OutboxError::NotDue);
@@ -77,7 +83,10 @@ fn completion_and_leases_are_bound_to_event_and_scope() {
         );
     }
     assert_eq!(record.status(), OutboxStatus::Leased);
-    assert_eq!(record.release(&lease, 99, 120), Err(OutboxError::InvalidTime));
+    assert_eq!(
+        record.release(&lease, 99, 120),
+        Err(OutboxError::InvalidTime)
+    );
     record.complete(&lease, 101, &receipt(a, 1, false)).unwrap();
     assert!(!format!("{record:?}").contains("sensitive payload"));
     assert!(!format!("{lease:?}").contains("020202"));
@@ -92,11 +101,17 @@ fn invalid_times_leave_record_unchanged() {
     );
     let mut record = OutboxRecord::new(a, event(a, 1), 100).unwrap();
     for (now, duration) in [(0, 10), (100, 0), (100, 301), (i64::MAX as u64, 1)] {
-        assert_eq!(record.claim(now, duration).unwrap_err(), OutboxError::InvalidTime);
+        assert_eq!(
+            record.claim(now, duration).unwrap_err(),
+            OutboxError::InvalidTime
+        );
         assert_eq!(record.status(), OutboxStatus::Pending);
     }
     let lease = record.claim(100, 10).unwrap();
-    assert_eq!(record.release(&lease, 101, 100), Err(OutboxError::InvalidTime));
+    assert_eq!(
+        record.release(&lease, 101, 100),
+        Err(OutboxError::InvalidTime)
+    );
     assert_eq!(record.status(), OutboxStatus::Leased);
     record.release(&lease, 101, 101).unwrap();
 }
