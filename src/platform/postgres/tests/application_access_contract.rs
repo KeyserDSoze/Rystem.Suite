@@ -459,10 +459,12 @@ async fn application_roles_isolate_schemas_and_organizations() {
             Err(AccessError::IdentityMismatch),
             "unexpected privilege: {privilege} on {object}"
         );
-        sqlx::query(&format!("REVOKE {privilege} ON {object} FROM {outbox_writer}"))
-            .execute(&mut conn)
-            .await
-            .unwrap();
+        sqlx::query(&format!(
+            "REVOKE {privilege} ON {object} FROM {outbox_writer}"
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
         // Table-wide REVOKE also clears the original column INSERT grants.
         if privilege == "INSERT" {
             sqlx::query(&format!("GRANT INSERT (organization_id,event_id,frame) ON identity.event_outbox TO {outbox_writer}"))
@@ -470,33 +472,57 @@ async fn application_roles_isolate_schemas_and_organizations() {
         }
         verify_writer(&mut writer, a).await.unwrap();
     }
-    sqlx::query(&format!("GRANT INSERT (frame) ON identity.event_outbox TO {outbox_writer} WITH GRANT OPTION"))
-        .execute(&mut conn).await.unwrap();
+    sqlx::query(&format!(
+        "GRANT INSERT (frame) ON identity.event_outbox TO {outbox_writer} WITH GRANT OPTION"
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
     assert_eq!(
         verify_writer(&mut writer, a).await,
         Err(AccessError::IdentityMismatch)
     );
-    sqlx::query(&format!("REVOKE GRANT OPTION FOR INSERT (frame) ON identity.event_outbox FROM {outbox_writer}"))
-        .execute(&mut conn).await.unwrap();
-    sqlx::query(&format!("REVOKE INSERT (frame) ON identity.event_outbox FROM {outbox_writer}"))
-        .execute(&mut conn).await.unwrap();
+    sqlx::query(&format!(
+        "REVOKE GRANT OPTION FOR INSERT (frame) ON identity.event_outbox FROM {outbox_writer}"
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "REVOKE INSERT (frame) ON identity.event_outbox FROM {outbox_writer}"
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
     assert_eq!(
         verify_writer(&mut writer, a).await,
         Err(AccessError::IdentityMismatch)
     );
-    sqlx::query(&format!("GRANT INSERT (frame) ON identity.event_outbox TO {outbox_writer}"))
-        .execute(&mut conn)
-        .await
-        .unwrap();
+    sqlx::query(&format!(
+        "GRANT INSERT (frame) ON identity.event_outbox TO {outbox_writer}"
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
     let other_db = DatabaseNames::new(b);
-    sqlx::query(&format!("GRANT CONNECT ON DATABASE {} TO {outbox_writer}", other_db.database()))
-        .execute(&mut conn).await.unwrap();
+    sqlx::query(&format!(
+        "GRANT CONNECT ON DATABASE {} TO {outbox_writer}",
+        other_db.database()
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
     assert_eq!(
         verify_writer(&mut writer, a).await,
         Err(AccessError::IdentityMismatch)
     );
-    sqlx::query(&format!("REVOKE CONNECT ON DATABASE {} FROM {outbox_writer}", other_db.database()))
-        .execute(&mut conn).await.unwrap();
+    sqlx::query(&format!(
+        "REVOKE CONNECT ON DATABASE {} FROM {outbox_writer}",
+        other_db.database()
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
     verify_writer(&mut writer, a).await.unwrap();
     writer.close().await.unwrap();
     sqlx::query("UPDATE identity.organizations SET lifecycle_state='suspended' WHERE id=$1::uuid")
