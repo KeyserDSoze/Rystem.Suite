@@ -32,6 +32,14 @@ pub enum TerminalOutcome {
     Quarantined,
 }
 
+/// Durable exhaustion resolution, not broker acknowledgement authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExhaustionResolution {
+    AlreadyApplied,
+    AlreadyQuarantined,
+    Stored,
+}
+
 pub type EffectFuture<'a> = Pin<Box<dyn Future<Output = Result<(), InboxError>> + Send + 'a>>;
 
 /// A trusted caller supplies a DB-local handler and authenticated pool.
@@ -225,6 +233,40 @@ impl InboxRepository {
                 "missing" => Ok(TerminalOutcome::Missing),
                 "applied" => Ok(TerminalOutcome::Applied),
                 "quarantined" => Ok(TerminalOutcome::Quarantined),
+                _ => Err(InboxError::Storage),
+            }
+        }.await;
+        let outcome = match result {
+            Ok(value) => value,
+            Err(error) => {
+                tx.rollback().await.map_err(|_| InboxError::Storage)?;
+                return Err(error);
+            }
+        };
+        tx.commit().await.map_err(|_| InboxError::Storage)?;
+        Ok(outcome)
+    }
+
+    /// Resolve trusted exhausted evidence atomically; never invoke a handler or ACK.
+    /// Broker provenance and stream incarnation must be verified by the caller.
+    pub async fn resolve_exhausted(
+        &self, pool: &PgPool, subject: &str, frame: &[u8], stream_sequence: u64,
+    ) -> Result<ExhaustionResolution, InboxError> {
+        let sequence = i64::try_from(stream_sequence).ok().filter(|n| *n > 0)
+            .ok_or(InboxError::InvalidTerminalDecision)?;
+        let event = self.validate_frame(subject, frame)?;
+        let mut tx = pool.begin().await.map_err(|_| InboxError::Storage)?;
+        let result = async {
+            self.verify_marker(&mut tx).await?;
+            let status: String = sqlx::query_scalar(
+                "SELECT identity.resolve_exhausted($1::uuid,$2,$3::uuid,$4,$5)",
+            ).bind(&self.organization).bind(self.consumer.as_str())
+                .bind(uuid(event.id().as_bytes())).bind(frame).bind(sequence)
+                .fetch_one(&mut *tx).await.map_err(registration_error)?;
+            match status.as_str() {
+                "stored" => Ok(ExhaustionResolution::Stored),
+                "applied" => Ok(ExhaustionResolution::AlreadyApplied),
+                "quarantined" => Ok(ExhaustionResolution::AlreadyQuarantined),
                 _ => Err(InboxError::Storage),
             }
         }.await;
