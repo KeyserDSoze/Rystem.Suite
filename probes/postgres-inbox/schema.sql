@@ -223,6 +223,8 @@ CREATE TABLE identity.recovery_checkpoint (
         octet_length(exhaustion_created) BETWEEN 20 AND 64),
     consumer_created text COLLATE "C" NOT NULL CHECK (
         octet_length(consumer_created) BETWEEN 20 AND 64),
+    generation bigint NOT NULL DEFAULT 1 CHECK (generation > 0),
+    sealed boolean NOT NULL DEFAULT false,
     last_advisory bigint NOT NULL DEFAULT 0 CHECK (last_advisory >= 0),
     PRIMARY KEY (organization_id,consumer)
 );
@@ -233,13 +235,14 @@ REVOKE ALL ON identity.recovery_checkpoint FROM PUBLIC;
 CREATE TABLE identity.recovery_journal (
     organization_id uuid NOT NULL,
     consumer text COLLATE "C" NOT NULL,
+    generation bigint NOT NULL CHECK (generation > 0),
     advisory_sequence bigint NOT NULL CHECK (advisory_sequence > 0),
     event_id uuid NOT NULL CHECK (event_id <> '00000000-0000-0000-0000-000000000000'),
     stream_sequence bigint NOT NULL CHECK (stream_sequence > 0),
     frame bytea NOT NULL CHECK (octet_length(frame) BETWEEN 53 AND 65636),
     outcome text COLLATE "C" NOT NULL CHECK (outcome IN ('stored','applied','quarantined')),
     resolved_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-    PRIMARY KEY (organization_id,consumer,advisory_sequence),
+    PRIMARY KEY (organization_id,consumer,generation,advisory_sequence),
     FOREIGN KEY (organization_id,consumer)
         REFERENCES identity.recovery_checkpoint(organization_id,consumer)
 );
@@ -269,7 +272,7 @@ BEGIN
     END IF;
     SELECT c.* INTO cursor_row FROM identity.recovery_checkpoint c
         WHERE c.organization_id=p_org AND c.consumer=p_consumer FOR UPDATE;
-    IF NOT FOUND OR cursor_row.events_created IS DISTINCT FROM p_events_created
+    IF NOT FOUND OR cursor_row.sealed OR cursor_row.events_created IS DISTINCT FROM p_events_created
        OR cursor_row.exhaustion_created IS DISTINCT FROM p_exhaustion_created
        OR cursor_row.consumer_created IS DISTINCT FROM p_consumer_created THEN
         RAISE EXCEPTION 'recovery checkpoint not enrolled or pin mismatch' USING ERRCODE='55000';
@@ -277,7 +280,7 @@ BEGIN
     IF p_advisory <= cursor_row.last_advisory THEN
         SELECT j.* INTO entry FROM identity.recovery_journal j
             WHERE j.organization_id=p_org AND j.consumer=p_consumer
-                AND j.advisory_sequence=p_advisory;
+                AND j.generation=cursor_row.generation AND j.advisory_sequence=p_advisory;
         IF NOT FOUND THEN
             RAISE EXCEPTION 'missing recovery journal evidence' USING ERRCODE='55000';
         END IF;
@@ -298,11 +301,121 @@ BEGIN
     END IF;
     outcome := identity.resolve_exhausted(p_org,p_consumer,p_event,p_frame,p_sequence);
     INSERT INTO identity.recovery_journal(
-        organization_id,consumer,advisory_sequence,event_id,stream_sequence,frame,outcome)
-        VALUES(p_org,p_consumer,p_advisory,p_event,p_sequence,p_frame,outcome);
+        organization_id,consumer,generation,advisory_sequence,event_id,stream_sequence,frame,outcome)
+        VALUES(p_org,p_consumer,cursor_row.generation,p_advisory,p_event,p_sequence,p_frame,outcome);
     UPDATE identity.recovery_checkpoint SET last_advisory=p_advisory
         WHERE organization_id=p_org AND consumer=p_consumer;
     RETURN outcome;
 END;
 $body$;
 REVOKE ALL ON FUNCTION identity.resolve_checkpointed(uuid,text,uuid,bytea,bigint,bigint,text,text,text) FROM PUBLIC;
+
+
+-- Retired generations are never reused. Journal entries remain intact.
+CREATE TABLE identity.recovery_retired (
+    organization_id uuid NOT NULL,
+    consumer text COLLATE "C" NOT NULL,
+    generation bigint NOT NULL CHECK (generation > 0),
+    events_created text COLLATE "C" NOT NULL,
+    exhaustion_created text COLLATE "C" NOT NULL,
+    consumer_created text COLLATE "C" NOT NULL,
+    last_advisory bigint NOT NULL CHECK (last_advisory >= 0),
+    retired_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (organization_id,consumer,generation),
+    FOREIGN KEY (organization_id,consumer)
+        REFERENCES identity.recovery_checkpoint(organization_id,consumer)
+);
+REVOKE ALL ON identity.recovery_retired FROM PUBLIC;
+
+-- Caller must independently fence admissions and attest broker drain.
+-- This routine establishes a database-side fence only.
+CREATE FUNCTION identity.seal_recovery_checkpoint(
+    p_org uuid,p_consumer text,p_final bigint,
+    p_events text,p_exhaustion text,p_durable text
+) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    c identity.recovery_checkpoint%ROWTYPE;
+    entries bigint;
+    highest bigint;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'seal requires read committed' USING ERRCODE='25000';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity
+                   WHERE singleton AND organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign recovery scope' USING ERRCODE='23503';
+    END IF;
+    SELECT r.* INTO c FROM identity.recovery_checkpoint r
+        WHERE r.organization_id=p_org AND r.consumer=p_consumer FOR UPDATE;
+    IF NOT FOUND OR c.last_advisory IS DISTINCT FROM p_final
+       OR c.events_created IS DISTINCT FROM p_events
+       OR c.exhaustion_created IS DISTINCT FROM p_exhaustion
+       OR c.consumer_created IS DISTINCT FROM p_durable THEN
+        RAISE EXCEPTION 'seal identity or watermark mismatch' USING ERRCODE='55000';
+    END IF;
+    SELECT count(*),coalesce(max(j.advisory_sequence),0) INTO entries,highest
+        FROM identity.recovery_journal j
+        WHERE j.organization_id=p_org AND j.consumer=p_consumer AND j.generation=c.generation;
+    IF entries<>c.last_advisory OR highest<>c.last_advisory THEN
+        RAISE EXCEPTION 'incomplete recovery journal' USING ERRCODE='55000';
+    END IF;
+    UPDATE identity.recovery_checkpoint SET sealed=true
+        WHERE organization_id=p_org AND consumer=p_consumer;
+    RETURN 'sealed';
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.seal_recovery_checkpoint(uuid,text,bigint,text,text,text) FROM PUBLIC;
+
+-- Requires a committed seal and independently reviewed fresh topology.
+-- No partial repinning: all three creation markers must be fresh.
+CREATE FUNCTION identity.rotate_recovery_checkpoint(
+    p_org uuid,p_consumer text,p_final bigint,
+    p_events text,p_exhaustion text,p_durable text,
+    p_new_events text,p_new_exhaustion text,p_new_durable text
+) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    c identity.recovery_checkpoint%ROWTYPE;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'rotation requires read committed' USING ERRCODE='25000';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity
+                   WHERE singleton AND organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign recovery scope' USING ERRCODE='23503';
+    END IF;
+    SELECT r.* INTO c FROM identity.recovery_checkpoint r
+        WHERE r.organization_id=p_org AND r.consumer=p_consumer FOR UPDATE;
+    IF NOT FOUND OR NOT c.sealed OR c.last_advisory IS DISTINCT FROM p_final
+       OR c.events_created IS DISTINCT FROM p_events
+       OR c.exhaustion_created IS DISTINCT FROM p_exhaustion
+       OR c.consumer_created IS DISTINCT FROM p_durable
+       OR c.generation=9223372036854775807 THEN
+        RAISE EXCEPTION 'rotation requires exact sealed generation' USING ERRCODE='55000';
+    END IF;
+    IF p_new_events IS NULL OR p_new_exhaustion IS NULL OR p_new_durable IS NULL
+       OR octet_length(p_new_events) NOT BETWEEN 20 AND 64
+       OR octet_length(p_new_exhaustion) NOT BETWEEN 20 AND 64
+       OR octet_length(p_new_durable) NOT BETWEEN 20 AND 64 THEN
+        RAISE EXCEPTION 'invalid creation markers' USING ERRCODE='23514';
+    END IF;
+    IF p_new_events=c.events_created OR p_new_exhaustion=c.exhaustion_created
+       OR p_new_durable=c.consumer_created OR EXISTS (
+        SELECT 1 FROM identity.recovery_retired r
+        WHERE r.organization_id=p_org AND r.consumer=p_consumer
+          AND (r.events_created=p_new_events OR r.exhaustion_created=p_new_exhaustion
+               OR r.consumer_created=p_new_durable)) THEN
+        RAISE EXCEPTION 'reused recovery incarnation' USING ERRCODE='55000';
+    END IF;
+    INSERT INTO identity.recovery_retired(
+        organization_id,consumer,generation,events_created,exhaustion_created,consumer_created,last_advisory)
+        VALUES(p_org,p_consumer,c.generation,c.events_created,c.exhaustion_created,c.consumer_created,c.last_advisory);
+    UPDATE identity.recovery_checkpoint SET generation=c.generation+1,
+        events_created=p_new_events,exhaustion_created=p_new_exhaustion,
+        consumer_created=p_new_durable,last_advisory=0,sealed=false
+        WHERE organization_id=p_org AND consumer=p_consumer;
+    RETURN 'rotated';
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.rotate_recovery_checkpoint(uuid,text,bigint,text,text,text,text,text,text) FROM PUBLIC;
