@@ -591,3 +591,40 @@ SLA tuning. No actual delayed NAK, quarantine schema, advisory handling,
 retention policy or external effect guarantee is implemented here.
 JetStream's max-deliver limit alone does not establish a durable DLQ;
 the exhausted/uncertain cases must remain discoverable for recovery.
+
+
+## Durable quarantine and exclusive terminal decisions (#214)
+
+The disposable identity inbox candidate now includes an owner-only
+event_quarantine table. It retains the bounded original frame, tenant,
+consumer, event ID, positive broker stream sequence, first delivery
+attempt (1–5), terminal reason and database timestamp. Permanent
+failures may be quarantined on any valid attempt; exhaustion is
+accepted only on attempt five. A commit-uncertain decision must
+instead be reconciled, not automatically quarantined.
+
+The registration routine is idempotent on the same scoped event,
+frame and stream sequence. It preserves the first classification and
+attempt even if a later valid delivery receives a different terminal
+classification. A changed frame or stream sequence with the same
+key is rejected rather than silently overwritten. No delete, reset,
+or replay operation is introduced.
+
+Inbox and quarantine registration share the same transaction-scoped
+PostgreSQL advisory lock derived from the canonical scoped key. In
+READ COMMITTED, each checks the opposite table after acquiring the
+lock. An opposing committed terminal outcome is rejected; rollback
+allows the contender to proceed. Hash collisions only serialize
+unrelated keys. The integration contract observes actual lock waits
+for both directions and commit/rollback outcomes. The earlier inbox
+duplicate and atomic effect tests remain in the suite.
+
+This is an isolated SQL routine boundary, not a database-wide
+constraint against a trusted owner bypassing the routines with
+direct DML. Existing outbox roles receive no quarantine permissions.
+The candidate still requires trusted broker metadata, full Rust
+canonical decoding, a production privilege boundary, durable
+quarantine receipt integration and confirmed terminal ACK. Invalid
+raw frames and exhausted broker deliveries that never reach this
+routine require a separate recovery path. No operational migration
+or dependency changes are introduced.
