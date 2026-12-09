@@ -121,6 +121,13 @@ async fn real_commit_before_ack_and_redelivery() {
     let original_b = event(b, 40);
     assert_eq!(producer_b.publish(&original_b).await.unwrap().sequence(), 2);
     let delivery = next(&mut consumer_b).await;
+    assert_eq!(delivery.delivery_count(), 1);
+    let wrong_consumer = InboxRepository::new(b, "unrelated-handler").unwrap();
+    assert_eq!(commit_delivery(&wrong_consumer, &other, delivery, forbidden).await.unwrap_err(),
+        ProcessError::ReceiptMismatch);
+    assert_eq!(state(&other).await, (0, 0));
+    let delivery = next(&mut consumer_b).await;
+    assert_eq!(delivery.delivery_count(), 2);
     let pending = commit_delivery(&repo_b, &other, delivery, effect).await.unwrap();
     assert_eq!(pending.receipt().scope(), b);
     pending.acknowledge().await.unwrap();
