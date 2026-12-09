@@ -204,7 +204,19 @@ def run(workspace, bundle, evidence):
         with connection(recovery_port, "producer-a", "fixture-producer-a") as p:
             publish(p, ORG_A, 73, b"replacement", 1)
         reject_stale_pin()
-        print("Real recovery rejected recreated durable and source stream with reused sequence.")
+        # Isolate EXHAUSTION replacement too; these refreshed pins are
+        # test-only and never used to resolve old retained evidence.
+        with connection(recovery_port, "admin-a", "fixture-admin-a") as admin:
+            values = json.loads(pins["RSUITE_RECOVERY_PIN_A"])
+            values[0] = admin.api("STREAM.INFO")["created"]
+            pins["RSUITE_RECOVERY_PIN_A"] = json.dumps(values)
+            config = admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["config"]
+            assert admin.request("$JS.API.STREAM.DELETE.EXHAUSTION", b"")["success"]
+            result = admin.request("$JS.API.STREAM.CREATE.EXHAUSTION", json.dumps(config).encode())
+            assert "error" not in result, result
+            assert result["created"] != values[1]
+        reject_stale_pin()
+        print("Real recovery rejected recreated durable, source and advisory streams.")
 
         if lockfile.read_bytes() != derived:
             raise ValueError("locked fixture modified test lock")
