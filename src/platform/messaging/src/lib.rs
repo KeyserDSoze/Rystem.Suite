@@ -654,7 +654,9 @@ pub mod retry {
     /// record before a later terminal acknowledgement may be considered.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum FailureAction {
-        RetryAfter { seconds: u64 },
+        RetryAfter {
+            seconds: u64,
+        },
         Quarantine(QuarantineReason),
         /// No automatic retry budget remains and the commit outcome is
         /// uncertain. Reconcile persisted state; do not ACK or discard.
