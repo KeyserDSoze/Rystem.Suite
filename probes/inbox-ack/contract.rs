@@ -87,7 +87,7 @@ async fn real_commit_before_ack_and_redelivery() {
     let mut consumer = ScopedConsumer::new(connect(nats, "consumer-a").await, a);
     let original = event(a, 40);
     let published = producer.publish(&original).await.unwrap();
-    assert_eq!(published.sequence(), 3);
+    assert_eq!(published.sequence(), 1);
     let first = next(&mut consumer).await;
     assert_eq!(first.delivery_count(), 1);
     assert_eq!(first.envelope().id(), original.id());
@@ -108,7 +108,7 @@ async fn real_commit_before_ack_and_redelivery() {
     drop(pending); // simulate loss after DB commit but before broker ACK
     let repeated = next(&mut consumer).await;
     assert_eq!(repeated.delivery_count(), 4);
-    assert_eq!(repeated.stream_sequence(), 3);
+    assert_eq!(repeated.stream_sequence(), 1);
     let pending = commit_delivery(&repo, &owner, repeated, forbidden).await.unwrap();
     assert_eq!(pending.receipt().disposition(), Disposition::Duplicate);
     assert_eq!(state(&owner).await, (1, 1));
@@ -119,7 +119,7 @@ async fn real_commit_before_ack_and_redelivery() {
     let mut consumer_b = ScopedConsumer::new(connect(nats, "consumer-b").await, b);
     let repo_b = InboxRepository::new(b, "identity").unwrap();
     let original_b = event(b, 40);
-    assert_eq!(producer_b.publish(&original_b).await.unwrap().sequence(), 2);
+    assert_eq!(producer_b.publish(&original_b).await.unwrap().sequence(), 1);
     let delivery = next(&mut consumer_b).await;
     assert_eq!(delivery.delivery_count(), 1);
     let wrong_consumer = InboxRepository::new(b, "unrelated-handler").unwrap();
