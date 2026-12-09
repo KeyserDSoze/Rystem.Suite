@@ -561,3 +561,33 @@ process-kill test, a guarantee of external effects, a production pool
 authorization boundary, or the final retry/DLQ policy. The existing
 low-level candidate consumer still exposes its ACK method; callers
 must use the coordinator for this transaction contract.
+
+
+### Combined fixture isolation correction (#212)
+
+The initial combined GREEN attempt failed on producer publish, before
+the inbox contract, because the earlier producer fixture had filled the
+two-message discard-new stream. The inbox test now uses a fresh broker
+with the same limits and permissions. Both independent tenant streams
+start at sequence 1. No capacity, retention, deduplication or ACL
+restriction is weakened. Both broker containers and the database are
+removed in the fixture cleanup path.
+
+## Bounded failure decisions (#213)
+
+The dependency-free retry module matches the reviewed durable maximum
+of five deliveries. Only trusted counts 1 through 5 are accepted;
+zero and greater counts fail closed. Transient failures on deliveries
+1–4 yield delays of 1, 2, 4 and 8 seconds. Permanent failures require
+quarantine immediately; a transient failure at the last delivery
+requires quarantine with reason Exhausted. An uncertain commit may
+be retried only through the durable inbox; at the final delivery it
+requires reconciliation instead of automatic discard. This is a
+decision contract, not a transport operation. No decision authorizes
+an ACK or TERM before durable handling or quarantine has succeeded.
+
+The delay schedule is a deterministic initial policy, not operational
+SLA tuning. No actual delayed NAK, quarantine schema, advisory handling,
+retention policy or external effect guarantee is implemented here.
+JetStream's max-deliver limit alone does not establish a durable DLQ;
+the exhausted/uncertain cases must remain discoverable for recovery.
