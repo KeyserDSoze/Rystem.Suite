@@ -180,3 +180,31 @@ BEGIN
 END;
 $body$;
 REVOKE ALL ON FUNCTION identity.reconcile_inbox(uuid,text,uuid,bytea,bigint) FROM PUBLIC;
+
+
+-- Trusted retained exhaustion evidence, not a broker ACK or handler replay.
+-- Reconciliation acquires the key lock; it is held through registration and
+-- the caller's commit, so Missing cannot race another terminal writer.
+CREATE FUNCTION identity.resolve_exhausted(
+    p_org uuid,p_consumer text,p_event uuid,p_frame bytea,p_sequence bigint
+) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    outcome text;
+BEGIN
+    outcome := identity.reconcile_inbox(p_org,p_consumer,p_event,p_frame,p_sequence);
+    IF outcome IN ('applied','quarantined') THEN
+        RETURN outcome;
+    END IF;
+    IF outcome <> 'missing' THEN
+        RAISE EXCEPTION 'unexpected reconciliation outcome' USING ERRCODE='55000';
+    END IF;
+    outcome := identity.register_quarantine(
+        p_org,p_consumer,p_event,p_frame,p_sequence,5,'exhausted');
+    IF outcome <> 'new' THEN
+        RAISE EXCEPTION 'unexpected quarantine outcome' USING ERRCODE='55000';
+    END IF;
+    RETURN 'stored';
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.resolve_exhausted(uuid,text,uuid,bytea,bigint) FROM PUBLIC;
