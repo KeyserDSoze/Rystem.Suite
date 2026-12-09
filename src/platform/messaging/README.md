@@ -980,3 +980,38 @@ database/broker host failure, power loss, arbitrary network partitions,
 administrative replacement races or production enrollment. Topology
 rotation, bounded retention and operational privileges remain separate.
 No live migration, dependency or operational configuration is changed.
+
+
+## Sealed recovery generation rotation (#226)
+
+The owner-only checkpoint candidate now records a positive generation
+and a sealed flag. The journal key includes the generation; historical
+rows are retained. The administrator must stop admissions, drain all
+old broker evidence, verify the final advisory watermark and commit
+seal_recovery_checkpoint with the exact current creation markers.
+The routine locks the checkpoint row and checks its watermark and
+contiguous journal count. Sealed checkpoints reject both historical
+replays and new resolutions; Rust cursor reads also refuse them.
+The seal is idempotent for the same identity and watermark.
+
+After stopping all old workers and provisioning a fresh empty EVENTS
+stream, EXHAUSTION stream and IDENTITY durable, the administrator may
+call rotate_recovery_checkpoint with the exact sealed pin and watermark
+and the three new creation markers. All three corresponding markers
+must differ from both current and retired markers. Rotation archives
+the old pin and final watermark in recovery_retired, increments the
+generation and activates cursor zero atomically. Old evidence cannot
+advance the new cursor. Historical journal and terminal receipts are
+not deleted. Rotation rollback leaves the sealed generation intact.
+
+The real SQL and Rust tests cover wrong watermark, premature rotation,
+rollback, partial/reused pins, sealed read/write refusal, exact replay
+in the new generation, old pin refusal and retained history. The
+database fence is not a distributed lock: broker drain, empty fresh
+topology, and serialization of administrative actions remain trusted
+administrative preconditions, and the seal must be committed separately
+before changing broker topology. The SQL routines cannot enforce that
+external order or certify broker drain. No live migrations, production
+ACLs, automated topology replacement or journal pruning are introduced.
+Terminal event IDs remain scoped across generations; a replacement
+stream must not reuse event identities for different payloads.
