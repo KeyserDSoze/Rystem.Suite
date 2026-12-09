@@ -101,6 +101,97 @@ def contract(f):
     print("Atomic inbox rollback, replay, collision, handler isolation and concurrent single effect verified.")
 
 
+def quarantine(org, number, consumer="settings-projection", payload=b"fixture",
+               sequence=42, attempt=5, reason="exhausted"):
+    return (f"identity.register_quarantine('{org}','{consumer}','{event_id(number)}',"
+            f"decode('{envelope(org, number, payload).hex()}','hex'),"
+            f"{sequence},{attempt},'{reason}')")
+
+
+def terminal_race(f, number, first_quarantine, end):
+    db = "outbox_a"
+    receipt = register(ORG_A, number)
+    rejected = quarantine(ORG_A, number)
+    first_call, second_call = (rejected, receipt) if first_quarantine else (receipt, rejected)
+    first = subprocess.Popen(f.command(db), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, bufsize=1)
+    try:
+        first.stdin.write(f"BEGIN; SET LOCAL statement_timeout='10s'; SELECT {first_call};\n")
+        first.stdin.flush()
+        assert select.select([first.stdout], [], [], 10)[0], "first terminal decision did not respond"
+        assert first.stdout.readline().strip() == "new"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            second = pool.submit(
+                f.sql, db, "SET application_name='terminal-contender'; "
+                f"SET statement_timeout='10s'; SELECT {second_call};",
+                fail="55000" if end == "COMMIT" else None,
+            )
+            try:
+                for _ in range(50):
+                    if f.sql(db, """SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                        WHERE application_name='terminal-contender' AND wait_event_type='Lock');""") == "t":
+                        break
+                    assert not second.done(), "opposing terminal decision did not wait"
+                    time.sleep(0.1)
+                else:
+                    raise AssertionError("opposing terminal decision did not reach lock")
+            finally:
+                first.stdin.write(end + ";\n\\q\n")
+                first.stdin.flush()
+            assert first.wait(timeout=10) == 0, first.stderr.read()
+            assert second.result(timeout=15) == (None if end == "COMMIT" else "new")
+        quarantined = first_quarantine == (end == "COMMIT")
+        assert f.sql(db, f"SELECT (SELECT count(*) FROM identity.event_inbox WHERE event_id='{event_id(number)}'),"
+                         f"(SELECT count(*) FROM identity.event_quarantine WHERE event_id='{event_id(number)}');") == (
+                             "0|1" if quarantined else "1|0")
+    finally:
+        if first.poll() is None:
+            first.kill()
+            first.wait(timeout=10)
+
+
+def quarantine_contract(f):
+    a, b = "outbox_a", "outbox_b"
+    q = quarantine(ORG_A, 50)
+    assert f.sql(a, "BEGIN; SELECT " + q + "; ROLLBACK;") == "new"
+    assert f.sql(a, "SELECT count(*) FROM identity.event_quarantine;") == "0"
+    assert f.sql(a, "SELECT " + q + ";") == "new"
+    assert f.sql(a, "SELECT " + q + ";") == "duplicate"
+    assert f.sql(a, "SELECT " + quarantine(ORG_A, 50, attempt=3, reason="permanent") + ";") == "duplicate"
+    assert f.sql(a, "SELECT stream_sequence,delivery_attempt,reason,encode(frame,'hex') "
+                    "FROM identity.event_quarantine;") == f"42|5|exhausted|{envelope(ORG_A, 50).hex()}"
+    for altered in (quarantine(ORG_A, 50, payload=b"changed"), quarantine(ORG_A, 50, sequence=43)):
+        f.sql(a, "SELECT " + altered + ";", fail="23505")
+    f.sql(a, "SELECT " + register(ORG_A, 50) + ";", fail="55000")
+    f.sql(a, "SELECT " + quarantine(ORG_A, 20) + ";", fail="55000")
+    assert f.sql(a, "SELECT " + quarantine(ORG_A, 50, consumer="audit-projection") + ";") == "new"
+    assert f.sql(b, "SELECT " + quarantine(ORG_B, 50) + ";") == "new"
+    f.sql(a, "SELECT " + quarantine(ORG_B, 51) + ";", fail="23503")
+    for invalid in (
+        quarantine(ORG_A, 51, sequence=0),
+        quarantine(ORG_A, 51, attempt=0),
+        quarantine(ORG_A, 51, attempt=6, reason="permanent"),
+        quarantine(ORG_A, 51, attempt=4),
+        quarantine(ORG_A, 51, reason="uncertain"),
+        quarantine(ORG_A, 51, consumer="Bad"),
+    ):
+        f.sql(a, "SELECT " + invalid + ";", fail="23514")
+    f.sql(a, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT " + q + ";", fail="25000")
+    for number, first_quarantine, end in (
+        (52, True, "COMMIT"), (53, False, "COMMIT"),
+        (54, True, "ROLLBACK"), (55, False, "ROLLBACK"),
+    ):
+        terminal_race(f, number, first_quarantine, end)
+    for role in ("outbox_a_writer", "outbox_a_relay"):
+        for statement in (
+            "SELECT * FROM identity.event_quarantine;",
+            "DELETE FROM identity.event_quarantine;",
+            "SELECT " + q + ";",
+        ):
+            f.sql(a, statement, role=role, fail="42501")
+    print("Durable quarantine replay, collision, scope and mutually exclusive terminal decisions verified.")
+
+
 def rust_contract(f):
     with tempfile.TemporaryDirectory(prefix="rsuite-inbox-repository-") as directory:
         workspace = Path(directory)
@@ -150,6 +241,7 @@ def main():
         f = Fixture(cid)
         f.bootstrap()
         contract(f)
+        quarantine_contract(f)
         rust_contract(f)
     finally:
         subprocess.run(["docker", "rm", "-f", "-v", cid], check=False,
