@@ -220,3 +220,58 @@ async fn real_commit_before_ack_and_redelivery() {
     assert_eq!(state(&owner).await, (1, 1));
     assert_eq!(state(&other).await, (1, 1));
 }
+
+
+#[path = "inbox_ack_candidate/recovery.rs"]
+mod recovery;
+
+#[tokio::test]
+async fn real_exhaustion_discovery_to_resolution() {
+    use recovery::{ScopedRecovery, RecoveryError};
+    use repository::ExhaustionResolution;
+    let nats = std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
+    let pg = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
+    let a = scope(2);
+    let b = scope(3);
+    let owner = pool(pg, "outbox_a").await;
+    let other = pool(pg, "outbox_b").await;
+    let repo_a = InboxRepository::new(a, "identity").unwrap();
+    let repo_b = InboxRepository::new(b, "identity").unwrap();
+    let recovery_a = ScopedRecovery::new(connect(nats, "recovery-a").await, a).unwrap();
+    let recovery_b = ScopedRecovery::new(connect(nats, "recovery-b").await, b).unwrap();
+    let wrong = ScopedRecovery::new(connect(nats, "recovery-a").await, b).unwrap();
+    assert_eq!(wrong.discover(1).await.unwrap_err(), RecoveryError::InvalidEvidence);
+    assert_eq!(recovery_a.discover(0).await.unwrap_err(), RecoveryError::InvalidEvidence);
+    assert_eq!(recovery_a.discover(2).await.unwrap_err(), RecoveryError::Unavailable);
+    let evidence_a = recovery_a.discover(1).await.unwrap();
+    let evidence_b = recovery_b.discover(1).await.unwrap();
+    assert_eq!(evidence_a.sequence(), 1);
+    assert_eq!(evidence_b.sequence(), 1);
+    assert_eq!(evidence_a.envelope().id(), EventId::new([71;16]).unwrap());
+    assert_eq!(evidence_b.envelope().id(), EventId::new([72;16]).unwrap());
+    assert_eq!(evidence_a.envelope().scope(), a);
+    assert_eq!(evidence_b.envelope().scope(), b);
+    let unrelated = InboxRepository::new(a, "unrelated-handler").unwrap();
+    assert_eq!(evidence_a.resolve(&unrelated, &owner).await.unwrap_err(), RecoveryError::InvalidEvidence);
+    assert_eq!(evidence_a.resolve(&repo_a, &other).await.unwrap_err(), RecoveryError::Inbox(InboxError::ScopeMismatch));
+    assert_eq!(evidence_a.resolve(&repo_b, &other).await.unwrap_err(), RecoveryError::Inbox(InboxError::ScopeMismatch));
+    // Simulate prior committed domain effect whose ACK never reached the broker.
+    let before_a = state(&owner).await;
+    let before_b = state(&other).await;
+    let event_b = evidence_b.envelope();
+    repo_b.process(&other, &event_b.subject(), &event_b.encode(), effect).await.unwrap();
+    assert_eq!(evidence_b.resolve(&repo_b, &other).await.unwrap(), ExhaustionResolution::AlreadyApplied);
+    assert_eq!(evidence_a.resolve(&repo_a, &owner).await.unwrap(), ExhaustionResolution::Stored);
+    let repeated = recovery_a.discover(1).await.unwrap();
+    assert_eq!(repeated.resolve(&repo_a, &owner).await.unwrap(), ExhaustionResolution::AlreadyQuarantined);
+    assert_eq!(recovery_b.discover(1).await.unwrap().resolve(&repo_b, &other).await.unwrap(),
+        ExhaustionResolution::AlreadyApplied);
+    assert_eq!(state(&owner).await, before_a);
+    assert_eq!(state(&other).await, (before_b.0 + 1, before_b.1 + 1));
+    let frame: Vec<u8> = sqlx::query_scalar("SELECT frame FROM identity.event_quarantine WHERE event_id='47474747-4747-4747-4747-474747474747'")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(frame, evidence_a.envelope().encode());
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.event_quarantine WHERE event_id='48484848-4848-4848-4848-484848484848'")
+        .fetch_one(&other).await.unwrap();
+    assert_eq!(count, 0);
+}
