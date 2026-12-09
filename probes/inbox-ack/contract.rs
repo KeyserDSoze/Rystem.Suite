@@ -322,3 +322,45 @@ async fn real_recovery_rejects_recreated_topology() {
     let recovery = ScopedRecovery::new(connect(nats, "recovery-a").await, scope(2), recovery_pin("a")).unwrap();
     assert_eq!(recovery.discover(1).await.unwrap_err(), RecoveryError::IncarnationMismatch);
 }
+
+
+// Invoked directly as a separate test executable by the Linux fixture.
+// No production fault hook: the parent controls the database barrier and
+// kills this process, not the cargo wrapper.
+#[tokio::test]
+#[ignore = "requires parent process crash fixture"]
+async fn real_recovery_crash_worker() {
+    use recovery::{ScopedRecovery, RecoveryError};
+    use repository::CheckpointResolution;
+    let nats = std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
+    let pg: u16 = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
+    let mode = std::env::var("RSUITE_CRASH_MODE").unwrap();
+    let owner = PgPoolOptions::new().max_connections(1)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(&format!("postgres://outbox_fixture_owner:fixture-outbox-owner@127.0.0.1:{pg}/outbox_a?sslmode=disable"))
+        .await.unwrap();
+    sqlx::query("SET application_name='rsuite-crash-worker'").execute(&owner).await.unwrap();
+    let a = scope(2);
+    let repo = InboxRepository::new(a, "identity").unwrap();
+    let recovery = ScopedRecovery::new(connect(nats, "recovery-a").await, a, recovery_pin("a")).unwrap();
+    match mode.as_str() {
+        "before" | "after" => {
+            assert_eq!(recovery.next_advisory(&repo, &owner).await.unwrap(), 2);
+            let result = recovery.recover_next(&repo, &owner).await.unwrap();
+            assert_eq!(result, CheckpointResolution::Stored);
+            assert_eq!(mode, "after", "precommit worker escaped the database barrier");
+            // Marker is written only after recover_next returned from commit.
+            std::fs::write(std::env::var("RSUITE_CRASH_MARKER").unwrap(), b"committed").unwrap();
+            std::future::pending::<()>().await;
+        }
+        "restart" => {
+            assert_eq!(recovery.next_advisory(&repo, &owner).await.unwrap(), 3);
+            let prior = recovery.discover(2).await.unwrap();
+            assert_eq!(prior.envelope().id(), EventId::new([74;16]).unwrap());
+            assert_eq!(recovery.resolve(&prior, &repo, &owner).await.unwrap(), CheckpointResolution::Duplicate);
+            assert_eq!(recovery.recover_next(&repo, &owner).await.unwrap_err(), RecoveryError::Unavailable);
+            assert_eq!(recovery.next_advisory(&repo, &owner).await.unwrap(), 3);
+        }
+        _ => panic!("unknown crash fixture mode"),
+    }
+}
