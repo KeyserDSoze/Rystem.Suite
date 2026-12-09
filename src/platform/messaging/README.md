@@ -847,3 +847,37 @@ identify a stream recreated under the same name. Durable checkpoint,
 saturation handling, stream incarnation binding and actual crash
 recovery remain open. No operational configuration, privileges or
 migrations are introduced.
+
+
+## Pinned recovery topology (#222)
+
+ScopedRecovery now requires the trusted administrator's expected
+creation identities for EVENTS, EXHAUSTION and the IDENTITY durable.
+It checks exact server-created values, stream subjects, consumer
+filter, explicit ACK and five-delivery limit before and after
+discovery and immediately before resolving retained evidence.
+Evidence is bound to the same pin and scope; the standalone
+RetainedEvidence::resolve entrypoint is removed. Only the scoped
+recovery instance can pass it to the repository. The fixture
+recovery account receives exactly three additional read-only INFO
+subjects and no mutation authority.
+
+The combined fixture records expected pins through a separate
+trusted administrator connection. After the ordinary recovery test,
+the administrator recreates the durable, then the source stream
+with a different frame at sequence one, then the advisory stream.
+The old pin must be rejected in each isolated case. Refreshed
+partial pins in these negative tests are test-only, not an
+operational repinning procedure.
+
+Creation timestamps are server identity markers, not cryptographic
+proofs. The administrator must persist reviewed pins at provisioning,
+serialize replacement against all active discovery/resolution,
+and rotate or drain the advisory stream with the source/durable.
+Never repin a replacement while old advisories are still eligible.
+The INFO checks and PostgreSQL commit are not a cross-system atomic
+fence; concurrent administrative mutation or restore of the same
+creation metadata is outside this proof. A durable checkpoint tied
+to an approved incarnation, explicit rotation protocol and
+process-crash recovery are still required. No operational
+configuration, migration or dependency changes are introduced.
