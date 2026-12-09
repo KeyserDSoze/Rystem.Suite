@@ -225,6 +225,12 @@ async fn real_commit_before_ack_and_redelivery() {
 #[path = "inbox_ack_candidate/recovery.rs"]
 mod recovery;
 
+fn recovery_pin(suffix: &str) -> recovery::Incarnation {
+    let raw = std::env::var(format!("RSUITE_RECOVERY_PIN_{}", suffix.to_uppercase())).unwrap();
+    let values: Vec<String> = serde_json::from_str(&raw).unwrap();
+    recovery::Incarnation::new(&values[0], &values[1], &values[2]).unwrap()
+}
+
 #[tokio::test]
 async fn real_exhaustion_discovery_to_resolution() {
     use recovery::{ScopedRecovery, RecoveryError};
@@ -237,10 +243,10 @@ async fn real_exhaustion_discovery_to_resolution() {
     let other = pool(pg, "outbox_b").await;
     let repo_a = InboxRepository::new(a, "identity").unwrap();
     let repo_b = InboxRepository::new(b, "identity").unwrap();
-    let recovery_a = ScopedRecovery::new(connect(nats, "recovery-a").await, a).unwrap();
-    let recovery_b = ScopedRecovery::new(connect(nats, "recovery-b").await, b).unwrap();
-    let wrong = ScopedRecovery::new(connect(nats, "recovery-a").await, b).unwrap();
-    assert_eq!(wrong.discover(1).await.unwrap_err(), RecoveryError::InvalidEvidence);
+    let recovery_a = ScopedRecovery::new(connect(nats, "recovery-a").await, a, recovery_pin("a")).unwrap();
+    let recovery_b = ScopedRecovery::new(connect(nats, "recovery-b").await, b, recovery_pin("b")).unwrap();
+    let wrong = ScopedRecovery::new(connect(nats, "recovery-a").await, b, recovery_pin("b")).unwrap();
+    assert_eq!(wrong.discover(1).await.unwrap_err(), RecoveryError::IncarnationMismatch);
     assert_eq!(recovery_a.discover(0).await.unwrap_err(), RecoveryError::InvalidEvidence);
     assert_eq!(recovery_a.discover(2).await.unwrap_err(), RecoveryError::Unavailable);
     let evidence_a = recovery_a.discover(1).await.unwrap();
@@ -251,20 +257,21 @@ async fn real_exhaustion_discovery_to_resolution() {
     assert_eq!(evidence_b.envelope().id(), EventId::new([72;16]).unwrap());
     assert_eq!(evidence_a.envelope().scope(), a);
     assert_eq!(evidence_b.envelope().scope(), b);
+    assert_eq!(recovery_b.resolve(&evidence_a, &repo_b, &other).await.unwrap_err(), RecoveryError::IncarnationMismatch);
     let unrelated = InboxRepository::new(a, "unrelated-handler").unwrap();
-    assert_eq!(evidence_a.resolve(&unrelated, &owner).await.unwrap_err(), RecoveryError::InvalidEvidence);
-    assert_eq!(evidence_a.resolve(&repo_a, &other).await.unwrap_err(), RecoveryError::Inbox(InboxError::ScopeMismatch));
-    assert_eq!(evidence_a.resolve(&repo_b, &other).await.unwrap_err(), RecoveryError::Inbox(InboxError::ScopeMismatch));
+    assert_eq!(recovery_a.resolve(&evidence_a, &unrelated, &owner).await.unwrap_err(), RecoveryError::InvalidEvidence);
+    assert_eq!(recovery_a.resolve(&evidence_a, &repo_a, &other).await.unwrap_err(), RecoveryError::Inbox(InboxError::ScopeMismatch));
+    assert_eq!(recovery_a.resolve(&evidence_a, &repo_b, &other).await.unwrap_err(), RecoveryError::Inbox(InboxError::ScopeMismatch));
     // Simulate prior committed domain effect whose ACK never reached the broker.
     let before_a = state(&owner).await;
     let before_b = state(&other).await;
     let event_b = evidence_b.envelope();
     repo_b.process(&other, &event_b.subject(), &event_b.encode(), effect).await.unwrap();
-    assert_eq!(evidence_b.resolve(&repo_b, &other).await.unwrap(), ExhaustionResolution::AlreadyApplied);
-    assert_eq!(evidence_a.resolve(&repo_a, &owner).await.unwrap(), ExhaustionResolution::Stored);
+    assert_eq!(recovery_b.resolve(&evidence_b, &repo_b, &other).await.unwrap(), ExhaustionResolution::AlreadyApplied);
+    assert_eq!(recovery_a.resolve(&evidence_a, &repo_a, &owner).await.unwrap(), ExhaustionResolution::Stored);
     let repeated = recovery_a.discover(1).await.unwrap();
-    assert_eq!(repeated.resolve(&repo_a, &owner).await.unwrap(), ExhaustionResolution::AlreadyQuarantined);
-    assert_eq!(recovery_b.discover(1).await.unwrap().resolve(&repo_b, &other).await.unwrap(),
+    assert_eq!(recovery_a.resolve(&repeated, &repo_a, &owner).await.unwrap(), ExhaustionResolution::AlreadyQuarantined);
+    assert_eq!(recovery_b.resolve(&recovery_b.discover(1).await.unwrap(), &repo_b, &other).await.unwrap(),
         ExhaustionResolution::AlreadyApplied);
     assert_eq!(state(&owner).await, before_a);
     assert_eq!(state(&other).await, (before_b.0 + 1, before_b.1 + 1));
@@ -274,4 +281,13 @@ async fn real_exhaustion_discovery_to_resolution() {
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.event_quarantine WHERE event_id='48484848-4848-4848-4848-484848484848'")
         .fetch_one(&other).await.unwrap();
     assert_eq!(count, 0);
+}
+
+
+#[tokio::test]
+async fn real_recovery_rejects_recreated_topology() {
+    use recovery::{ScopedRecovery, RecoveryError};
+    let nats = std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
+    let recovery = ScopedRecovery::new(connect(nats, "recovery-a").await, scope(2), recovery_pin("a")).unwrap();
+    assert_eq!(recovery.discover(1).await.unwrap_err(), RecoveryError::IncarnationMismatch);
 }
