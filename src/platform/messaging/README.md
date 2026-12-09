@@ -781,3 +781,35 @@ after missing advisory or source data, and reconciliation into a
 durable terminal outcome remain required. Fixture credentials
 and permissions are not production grants. No live dependency or
 configuration changes are introduced.
+
+
+### Exhaustion fixture correction (#219)
+
+The initial GREEN attempt stopped on malformed negative PUB commands:
+a zero-length payload still requires its terminating CRLF before
+PING. The fixture now emits the complete wire frame and continues
+to require an actual permissions violation, without weakening ACLs.
+
+## Atomic exhausted event resolution (#220)
+
+The isolated resolve_exhausted routine composes reconciliation and
+quarantine registration inside one transaction. The reconciliation
+key lock stays held until the transaction ends. Exact existing inbox
+or quarantine evidence is preserved; only Missing registers a new
+exhausted quarantine (attempt five). A conflicting frame, mismatched
+quarantine sequence or ambiguous terminal state fails closed. The
+Rust repository validates the canonical frame and actual tenant
+marker and returns AlreadyApplied, AlreadyQuarantined or Stored
+only after successful commit. There is no domain handler invocation,
+broker ACK, requeue or deletion.
+
+The real SQL contract checks rollback and competing terminal
+writer commit/rollback; the Rust contract checks repeated resolution,
+first classification preservation and wrong tenant/role rejection.
+The caller must supply trusted retained exhaustion evidence: this
+method alone does not authenticate advisory provenance or the stream
+incarnation, and must not be used for a mere transient failure or
+unproven missing receipt. Connecting the discovery helper to this
+repository, durable advisory checkpointing, retention saturation and
+process-crash recovery are still required. No operational migration,
+dependency, configuration or grants are changed.
