@@ -10,9 +10,10 @@ mod coordinator;
 
 use async_nats::ConnectOptions;
 use consumer::{Delivery, ScopedConsumer};
-use coordinator::{commit_delivery, ProcessError};
+use coordinator::{commit_delivery, quarantine_delivery, ProcessError};
 use producer::ScopedProducer;
-use repository::{Disposition, EffectFuture, InboxError, InboxRepository};
+use repository::{Disposition, EffectFuture, InboxError, InboxRepository, QuarantineDisposition};
+use r_suite_messaging::retry::FailureKind;
 use r_suite_messaging::{Application, EventEnvelope, EventId, EventKind, EventScope, EventVersion, OrganizationId};
 use sqlx::{postgres::PgPoolOptions, PgConnection, PgPool};
 use std::time::Duration;
@@ -130,6 +131,64 @@ async fn real_commit_before_ack_and_redelivery() {
     assert_eq!(delivery.delivery_count(), 2);
     let pending = commit_delivery(&repo_b, &other, delivery, effect).await.unwrap();
     assert_eq!(pending.receipt().scope(), b);
+    pending.acknowledge().await.unwrap();
+    assert!(consumer_b.pull().await.unwrap().is_none());
+    assert_eq!(state(&owner).await, (1, 1));
+    assert_eq!(state(&other).await, (1, 1));
+
+    // One remaining slot in each bounded stream; do not purge or expand it.
+    let poison = event(a, 41);
+    assert_eq!(producer.publish(&poison).await.unwrap().sequence(), 2);
+    let first = next(&mut consumer).await;
+    assert_eq!(first.delivery_count(), 1);
+    assert_eq!(quarantine_delivery(&repo, &owner, first, FailureKind::Transient).await.unwrap_err(),
+        ProcessError::Inbox(InboxError::InvalidTerminalDecision));
+    let second = next(&mut consumer).await;
+    assert_eq!(second.delivery_count(), 2);
+    assert_eq!(quarantine_delivery(&repo, &other, second, FailureKind::Permanent).await.unwrap_err(),
+        ProcessError::Inbox(InboxError::ScopeMismatch));
+    let third = next(&mut consumer).await;
+    assert_eq!(third.delivery_count(), 3);
+    let unrelated = InboxRepository::new(a, "unrelated-handler").unwrap();
+    assert_eq!(quarantine_delivery(&unrelated, &owner, third, FailureKind::Permanent).await.unwrap_err(),
+        ProcessError::ReceiptMismatch);
+    let fourth = next(&mut consumer).await;
+    assert_eq!(fourth.delivery_count(), 4);
+    let pending = quarantine_delivery(&repo, &owner, fourth, FailureKind::Permanent).await.unwrap();
+    assert_eq!(pending.receipt().disposition(), QuarantineDisposition::Stored);
+    assert_eq!(pending.receipt().scope(), a);
+    assert_eq!(pending.receipt().consumer(), "identity");
+    assert_eq!(pending.receipt().event_id(), poison.id());
+    assert_eq!(pending.receipt().stream_sequence(), 2);
+    let query = "SELECT reason,delivery_attempt,stream_sequence,frame FROM identity.event_quarantine";
+    let recorded: (String, i32, i64, Vec<u8>) = sqlx::query_as(query).fetch_one(&owner).await.unwrap();
+    assert_eq!(recorded, ("permanent".to_owned(), 4, 2, poison.encode()));
+    assert_eq!(state(&owner).await, (1, 1));
+    drop(pending);
+    let last = next(&mut consumer).await;
+    assert_eq!(last.delivery_count(), 5);
+    // Changed terminal classification must not replace the first evidence.
+    let pending = quarantine_delivery(&repo, &owner, last, FailureKind::Transient).await.unwrap();
+    assert_eq!(pending.receipt().disposition(), QuarantineDisposition::Duplicate);
+    pending.acknowledge().await.unwrap();
+    assert!(consumer.pull().await.unwrap().is_none());
+    let retained: (String, i32, i64, Vec<u8>) = sqlx::query_as(query).fetch_one(&owner).await.unwrap();
+    assert_eq!(retained, recorded);
+
+    let poison_b = event(b, 41);
+    assert_eq!(producer_b.publish(&poison_b).await.unwrap().sequence(), 2);
+    for attempt in 1..=4 {
+        let delivery = next(&mut consumer_b).await;
+        assert_eq!(delivery.delivery_count(), attempt);
+        assert_eq!(quarantine_delivery(&repo_b, &other, delivery, FailureKind::Transient).await.unwrap_err(),
+            ProcessError::Inbox(InboxError::InvalidTerminalDecision));
+    }
+    let final_delivery = next(&mut consumer_b).await;
+    assert_eq!(final_delivery.delivery_count(), 5);
+    let pending = quarantine_delivery(&repo_b, &other, final_delivery, FailureKind::Transient).await.unwrap();
+    assert_eq!(pending.receipt().disposition(), QuarantineDisposition::Stored);
+    let exhausted: (String, i32, i64, Vec<u8>) = sqlx::query_as(query).fetch_one(&other).await.unwrap();
+    assert_eq!(exhausted, ("exhausted".to_owned(), 5, 2, poison_b.encode()));
     pending.acknowledge().await.unwrap();
     assert!(consumer_b.pull().await.unwrap().is_none());
     assert_eq!(state(&owner).await, (1, 1));
