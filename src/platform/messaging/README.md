@@ -881,3 +881,36 @@ creation metadata is outside this proof. A durable checkpoint tied
 to an approved incarnation, explicit rotation protocol and
 process-crash recovery are still required. No operational
 configuration, migration or dependency changes are introduced.
+
+
+## Atomic incarnation-bound recovery checkpoint (#223)
+
+The owner-only candidate adds recovery_checkpoint and recovery_journal.
+The checkpoint must be explicitly enrolled for a tenant and consumer
+with the three approved creation identities and initial cursor zero.
+No implicit enrollment or automatic repinning is performed. A new
+advisory must be exactly last_advisory + 1; gaps, missing enrollment
+and stale pins are rejected. The journal stores the exact advisory
+sequence, source sequence, event ID, original frame and first
+resolution outcome. Historical replay is accepted only when the
+journal and current terminal evidence match; a collision or missing
+terminal evidence fails closed.
+
+resolve_checkpointed locks the checkpoint row before calling the
+existing terminal resolution routine. The terminal outcome, journal
+record and cursor advance commit or roll back together. The checkpoint
+row serializes competing workers; the existing event lock protects
+against competing normal inbox/quarantine writers. Callers must acquire
+locks in this order and not enter the checkpoint routine while holding
+an event key lock. The integration contract covers rollback, gaps,
+pin and frame collisions, cross-tenant scope, denied roles and
+actual concurrent commit/rollback contention.
+
+The journal is append-only through the reviewed routine, not against
+direct trusted owner DML. It intentionally retains a full frame for
+exact replay validation and is not yet a bounded operational retention
+scheme. The SQL caller supplies trusted broker evidence; Rust
+discovery-to-checkpoint wiring, durable provisioning/rotation, advisory
+cleanup/saturation and process crash proof remain separate. No broker
+ACK, deletion, automatic topology rotation or live migration/ACL
+change is introduced.
