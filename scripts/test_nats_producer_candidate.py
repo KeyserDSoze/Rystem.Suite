@@ -6,10 +6,11 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import time
 import tomllib
 
-from nats_events_contract import ORG_A, ORG_B, check_state, connection, create_stream, create_consumer, publish
+from nats_events_contract import ORG_A, ORG_B, check_state, connection, create_stream, create_consumer, publish, pull, raw_request, PULL
 from nats_exhaustion_contract import setup as setup_exhaustion
 from probe_nats import MANIFEST
 from probe_postgres_workspace import ROOT
@@ -34,6 +35,135 @@ def start_broker(name):
     else:
         raise RuntimeError("fixture broker not ready")
     return port
+
+
+
+def wait_until(predicate, child=None, timeout=15):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if child is not None and child.poll() is not None:
+            raise AssertionError(f"crash worker exited early: {child.returncode}")
+        if predicate():
+            return
+        time.sleep(0.1)
+    raise AssertionError("crash fixture barrier timed out")
+
+
+def crash_contract(fixture, executable, port, pg_port, pins):
+    # The first advisory was committed by the normal recovery contract.
+    # Fill the one remaining source slot with another genuinely exhausted event.
+    with connection(port, "producer-a", "fixture-producer-a") as p:
+        publish(p, ORG_A, 74, b"crash-window", 2)
+    with connection(port, "consumer-a", "fixture-consumer-a") as c, connection(
+        port, "admin-a", "fixture-admin-a"
+    ) as admin:
+        for attempt in range(1, 6):
+            pull(c, ORG_A, 74, b"crash-window", attempt, 2)
+        time.sleep(2.2)
+        for _ in range(30):
+            _, reply, headers, body = raw_request(c, PULL, b'{"batch":1,"no_wait":true}')
+            assert reply is None and headers.startswith(b"NATS/1.0 404") and not body
+            if admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["state"]["messages"] == 2:
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError("second exhaustion advisory unavailable")
+
+    db = "outbox_a"
+    event_id = "4a4a4a4a-4a4a-4a4a-4a4a-4a4a4a4a4a4a"
+
+    def snapshot():
+        return fixture.sql(db, f"""SELECT
+            (SELECT last_advisory FROM identity.recovery_checkpoint),
+            (SELECT count(*) FROM identity.recovery_journal),
+            (SELECT count(*) FROM identity.event_quarantine WHERE event_id='{event_id}'),
+            (SELECT applied FROM identity.inbox_effects);""")
+
+    def workers_gone():
+        return fixture.sql(db, """SELECT NOT EXISTS(SELECT 1 FROM pg_stat_activity
+            WHERE application_name='rsuite-crash-worker');""") == "t"
+
+    initial = snapshot()
+    assert initial == "1|1|0|1", initial
+    other_before = fixture.sql("outbox_b", "SELECT last_advisory FROM identity.recovery_checkpoint;")
+    assert other_before == "1"
+    fixture.sql(db, """
+        CREATE FUNCTION identity.fixture_crash_barrier() RETURNS trigger
+        LANGUAGE plpgsql SET search_path=pg_catalog AS $barrier$
+        BEGIN
+            IF NEW.last_advisory=2 THEN
+                PERFORM pg_advisory_xact_lock(225,2);
+            END IF;
+            RETURN NEW;
+        END;
+        $barrier$;
+        CREATE TRIGGER fixture_crash_barrier AFTER UPDATE ON identity.recovery_checkpoint
+            FOR EACH ROW EXECUTE FUNCTION identity.fixture_crash_barrier();
+    """)
+    command = [str(executable), "--ignored", "--exact", "real_recovery_crash_worker", "--nocapture"]
+    with tempfile.TemporaryDirectory(prefix="rsuite-recovery-crash-") as directory:
+        marker = Path(directory) / "committed"
+        env = {**os.environ, **pins, "RSUITE_NATS_FIXTURE_PORT": str(port),
+               "RSUITE_INBOX_FIXTURE_PORT": pg_port, "RSUITE_CRASH_MARKER": str(marker)}
+
+        def spawn(mode):
+            return subprocess.Popen(command, env={**env, "RSUITE_CRASH_MODE": mode})
+
+        holder = subprocess.Popen(fixture.command(db), stdin=subprocess.PIPE, text=True,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        child = None
+        try:
+            holder.stdin.write("BEGIN; SELECT pg_advisory_xact_lock(225,2);\n")
+            holder.stdin.flush()
+            wait_until(lambda: fixture.sql(db, """SELECT EXISTS(SELECT 1 FROM pg_locks
+                WHERE locktype='advisory' AND classid=225 AND objid=2
+                    AND objsubid=2 AND granted);""") == "t", holder)
+            child = spawn("before")
+            wait_until(lambda: fixture.sql(db, """SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                WHERE application_name='rsuite-crash-worker' AND wait_event_type='Lock'
+                    AND wait_event='advisory');""") == "t", child)
+            assert snapshot() == initial and not marker.exists()
+            child.kill()
+            assert child.wait(timeout=10) == -9
+            # The backend may not notice socket loss until its statement
+            # unblocks. Release only after the actual worker has been killed.
+            holder.stdin.write("ROLLBACK;\n\\q\n")
+            holder.stdin.flush()
+            assert holder.wait(timeout=10) == 0, holder.stderr.read()
+            wait_until(workers_gone)
+            assert snapshot() == initial and not marker.exists()
+            print("SIGKILL before checkpoint commit rolled back journal, cursor and quarantine.", flush=True)
+        finally:
+            if child is not None and child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+            if holder.poll() is None:
+                holder.kill()
+                holder.wait(timeout=10)
+
+        fixture.sql(db, "DROP TRIGGER fixture_crash_barrier ON identity.recovery_checkpoint;"
+                        "DROP FUNCTION identity.fixture_crash_barrier();")
+        child = spawn("after")
+        try:
+            wait_until(marker.exists, child)
+            assert marker.read_bytes() == b"committed"
+            assert snapshot() == "2|2|1|1"
+            child.kill()
+            assert child.wait(timeout=10) == -9
+            wait_until(workers_gone)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+        subprocess.run(command, env={**env, "RSUITE_CRASH_MODE": "restart"},
+                       check=True, timeout=30)
+        assert snapshot() == "2|2|1|1"
+        assert fixture.sql("outbox_b", "SELECT last_advisory FROM identity.recovery_checkpoint;") == other_before
+        with connection(port, "admin-a", "fixture-admin-a") as admin:
+            assert admin.api("STREAM.INFO")["state"]["messages"] == 2
+            assert admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["state"]["messages"] == 2
+        print("SIGKILL after checkpoint commit preserved exactly one outcome; fresh process resumed.", flush=True)
+
 
 
 def run(workspace, bundle, evidence):
@@ -94,7 +224,14 @@ def run(workspace, bundle, evidence):
             shutil.copyfile(candidate, inbox_target / candidate.name)
     inbox_command = ["cargo", "test", "--locked", "-p", "r-suite-messaging",
                      "--test", "inbox_ack_candidate"]
-    subprocess.run([*inbox_command, "--no-run"], cwd=workspace, check=True)
+    build = subprocess.check_output([*inbox_command, "--no-run", "--message-format=json"],
+                                    cwd=workspace, text=True)
+    executables = [item["executable"] for item in map(json.loads, build.splitlines())
+                   if item.get("reason") == "compiler-artifact"
+                   and item.get("target", {}).get("name") == "inbox_ack_candidate"
+                   and item.get("executable")]
+    assert len(executables) == 1, executables
+    crash_executable = Path(executables[0])
     name = f"rsuite-rust-producer-{os.getpid()}"
     pg = None
     inbox_broker = name + "-inbox"
@@ -178,6 +315,7 @@ def run(workspace, bundle, evidence):
                 info = admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")
                 assert info["state"]["messages"] == 1
         print("Real Rust exhaustion discovery-to-resolution verified without deleting retained evidence.")
+        crash_contract(fixture, crash_executable, recovery_port, pg_port, pins)
         def reject_stale_pin():
             subprocess.run([*inbox_command, "real_recovery_rejects_recreated_topology"],
                            cwd=workspace, check=True, timeout=30,
