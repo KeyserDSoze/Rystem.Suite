@@ -192,6 +192,66 @@ def quarantine_contract(f):
     print("Durable quarantine replay, collision, scope and mutually exclusive terminal decisions verified.")
 
 
+
+def reconcile(org, number, consumer="settings-projection", payload=b"fixture", sequence=42):
+    return (f"identity.reconcile_inbox('{org}','{consumer}','{event_id(number)}',"
+            f"decode('{envelope(org, number, payload).hex()}','hex'),{sequence})")
+
+
+def reconciliation_race(f, number, quarantined, end):
+    db = "outbox_a"
+    write = quarantine(ORG_A, number) if quarantined else register(ORG_A, number)
+    first = subprocess.Popen(f.command(db), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, bufsize=1)
+    try:
+        first.stdin.write(f"BEGIN; SET LOCAL statement_timeout='10s'; SELECT {write};\n")
+        first.stdin.flush()
+        assert select.select([first.stdout], [], [], 10)[0], "terminal writer did not respond"
+        assert first.stdout.readline().strip() == "new"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            second = pool.submit(
+                f.sql, db, "SET application_name='reconciliation-contender'; "
+                f"SET statement_timeout='10s'; SELECT {reconcile(ORG_A, number)};",
+            )
+            try:
+                for _ in range(50):
+                    if f.sql(db, """SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                        WHERE application_name='reconciliation-contender' AND wait_event_type='Lock');""") == "t":
+                        break
+                    assert not second.done(), "reconciliation did not wait for terminal writer"
+                    time.sleep(0.1)
+                else:
+                    raise AssertionError("reconciliation did not reach transaction lock")
+            finally:
+                first.stdin.write(end + ";\n\\q\n")
+                first.stdin.flush()
+            assert first.wait(timeout=10) == 0, first.stderr.read()
+            assert second.result(timeout=15) == (
+                "missing" if end == "ROLLBACK" else "quarantined" if quarantined else "applied")
+    finally:
+        if first.poll() is None:
+            first.kill()
+            first.wait(timeout=10)
+
+
+def reconciliation_contract(f):
+    a = "outbox_a"
+    for number, quarantined, end in (
+        (84, True, "COMMIT"), (85, False, "COMMIT"),
+        (86, True, "ROLLBACK"), (87, False, "ROLLBACK"),
+    ):
+        reconciliation_race(f, number, quarantined, end)
+    f.sql(a, "SELECT " + reconcile(ORG_B, 88) + ";", fail="23503")
+    f.sql(a, "SELECT " + reconcile(ORG_A, 88, sequence=0) + ";", fail="23514")
+    f.sql(a, "SELECT " + reconcile(ORG_A, 88, consumer="Bad") + ";", fail="23514")
+    f.sql(a, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT " +
+          reconcile(ORG_A, 88) + ";", fail="25000")
+    for role in ("outbox_a_writer", "outbox_a_relay"):
+        f.sql(a, "SELECT " + reconcile(ORG_A, 88) + ";", role=role, fail="42501")
+    print("Reconciliation waits for real terminal writer commit/rollback without creating outcomes.")
+
+
+
 def rust_contract(f):
     with tempfile.TemporaryDirectory(prefix="rsuite-inbox-repository-") as directory:
         workspace = Path(directory)
@@ -242,6 +302,7 @@ def main():
         f.bootstrap()
         contract(f)
         quarantine_contract(f)
+        reconciliation_contract(f)
         rust_contract(f)
     finally:
         subprocess.run(["docker", "rm", "-f", "-v", cid], check=False,
