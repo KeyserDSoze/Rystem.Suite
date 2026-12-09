@@ -68,6 +68,10 @@ impl InboxRepository {
         Ok(Self { scope, consumer, organization: uuid(scope.organization().as_bytes()) })
     }
 
+    pub fn consumer(&self) -> &str {
+        self.consumer.as_str()
+    }
+
     pub async fn process<F>(
         &self, pool: &PgPool, subject: &str, frame: &[u8], handler: F,
     ) -> Result<CommittedReceipt, InboxError>
