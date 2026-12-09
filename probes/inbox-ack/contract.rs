@@ -234,7 +234,7 @@ fn recovery_pin(suffix: &str) -> recovery::Incarnation {
 #[tokio::test]
 async fn real_exhaustion_discovery_to_resolution() {
     use recovery::{ScopedRecovery, RecoveryError};
-    use repository::ExhaustionResolution;
+    use repository::CheckpointResolution;
     let nats = std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
     let pg = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
     let a = scope(2);
@@ -249,8 +249,25 @@ async fn real_exhaustion_discovery_to_resolution() {
     assert_eq!(wrong.discover(1).await.unwrap_err(), RecoveryError::IncarnationMismatch);
     assert_eq!(recovery_a.discover(0).await.unwrap_err(), RecoveryError::InvalidEvidence);
     assert_eq!(recovery_a.discover(2).await.unwrap_err(), RecoveryError::Unavailable);
+    assert_eq!(recovery_a.next_advisory(&repo_a, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::TerminalConflict));
     let evidence_a = recovery_a.discover(1).await.unwrap();
     let evidence_b = recovery_b.discover(1).await.unwrap();
+    assert_eq!(evidence_a.advisory_sequence(), 1);
+    assert_eq!(evidence_b.advisory_sequence(), 1);
+    assert_eq!(recovery_a.resolve(&evidence_a, &repo_a, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::TerminalConflict));
+    for (pool, suffix) in [(&owner, "a"), (&other, "b")] {
+        let raw = std::env::var(format!("RSUITE_RECOVERY_PIN_{}", suffix.to_uppercase())).unwrap();
+        let values: Vec<String> = serde_json::from_str(&raw).unwrap();
+        sqlx::query("INSERT INTO identity.recovery_checkpoint(organization_id,consumer,events_created,exhaustion_created,consumer_created)
+            SELECT organization_id,'identity',$1,$2,$3 FROM r_suite.organization_identity")
+            .bind(&values[0]).bind(&values[1]).bind(&values[2]).execute(pool).await.unwrap();
+    }
+    assert_eq!(recovery_a.next_advisory(&repo_a, &owner).await.unwrap(), 1);
+    sqlx::query("UPDATE identity.recovery_checkpoint SET consumer_created='2026-01-01T00:00:00Z'").execute(&owner).await.unwrap();
+    assert_eq!(recovery_a.next_advisory(&repo_a, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::TerminalConflict));
+    assert_eq!(recovery_a.resolve(&evidence_a, &repo_a, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::TerminalConflict));
+    let values: Vec<String> = serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_A").unwrap()).unwrap();
+    sqlx::query("UPDATE identity.recovery_checkpoint SET consumer_created=$1").bind(&values[2]).execute(&owner).await.unwrap();
     assert_eq!(evidence_a.sequence(), 1);
     assert_eq!(evidence_b.sequence(), 1);
     assert_eq!(evidence_a.envelope().id(), EventId::new([71;16]).unwrap());
@@ -267,12 +284,24 @@ async fn real_exhaustion_discovery_to_resolution() {
     let before_b = state(&other).await;
     let event_b = evidence_b.envelope();
     repo_b.process(&other, &event_b.subject(), &event_b.encode(), effect).await.unwrap();
-    assert_eq!(recovery_b.resolve(&evidence_b, &repo_b, &other).await.unwrap(), ExhaustionResolution::AlreadyApplied);
-    assert_eq!(recovery_a.resolve(&evidence_a, &repo_a, &owner).await.unwrap(), ExhaustionResolution::Stored);
+    assert_eq!(recovery_b.resolve(&evidence_b, &repo_b, &other).await.unwrap(), CheckpointResolution::AlreadyApplied);
+    assert_eq!(recovery_a.resolve(&evidence_a, &repo_a, &owner).await.unwrap(), CheckpointResolution::Stored);
     let repeated = recovery_a.discover(1).await.unwrap();
-    assert_eq!(recovery_a.resolve(&repeated, &repo_a, &owner).await.unwrap(), ExhaustionResolution::AlreadyQuarantined);
+    assert_eq!(recovery_a.resolve(&repeated, &repo_a, &owner).await.unwrap(), CheckpointResolution::Duplicate);
     assert_eq!(recovery_b.resolve(&recovery_b.discover(1).await.unwrap(), &repo_b, &other).await.unwrap(),
-        ExhaustionResolution::AlreadyApplied);
+        CheckpointResolution::Duplicate);
+    // A fresh worker must resume from the committed cursor, not memory.
+    let restarted = ScopedRecovery::new(connect(nats, "recovery-a").await, a, recovery_pin("a")).unwrap();
+    let next = restarted.next_advisory(&repo_a, &owner).await.unwrap();
+    assert_eq!(next, 2);
+    assert_eq!(restarted.discover(next).await.unwrap_err(), RecoveryError::Unavailable);
+    assert_eq!(restarted.next_advisory(&repo_a, &owner).await.unwrap(), 2);
+    assert_eq!(recovery_b.next_advisory(&repo_b, &other).await.unwrap(), 2);
+    for pool in [&owner, &other] {
+        let journal: (i64, i64) = sqlx::query_as("SELECT count(*),max(advisory_sequence) FROM identity.recovery_journal")
+            .fetch_one(pool).await.unwrap();
+        assert_eq!(journal, (1, 1));
+    }
     assert_eq!(state(&owner).await, before_a);
     assert_eq!(state(&other).await, (before_b.0 + 1, before_b.1 + 1));
     let frame: Vec<u8> = sqlx::query_scalar("SELECT frame FROM identity.event_quarantine WHERE event_id='47474747-4747-4747-4747-474747474747'")
