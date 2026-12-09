@@ -659,3 +659,36 @@ repository, not authenticated by it. A future coordinator must bind
 them to the actual delivery before a terminal acknowledgement.
 No malformed-frame recovery, delayed NAK, exhaustion reconciler,
 production grant or operational migration is included.
+
+
+## Quarantine commit-before-terminal-ACK (#216)
+
+The candidate coordinator exposes quarantine_delivery for the fixed
+IDENTITY durable. It derives the bounded attempt and stream sequence
+from the actual scoped Delivery and passes its canonical envelope
+to the quarantine repository. A trusted caller classifies the
+failure; the repository rejects retry or reconciliation decisions.
+Only a committed quarantine receipt matching the event, scope,
+consumer and actual stream sequence yields a private
+PendingQuarantineAck. Its acknowledgement consumes the handle and
+uses the existing confirmed +ACK protocol, not TERM. Dropping the
+handle leaves the delivery unacknowledged.
+
+The real combined contract fills the remaining slot in each bounded
+tenant stream. Tenant A rejects a nonterminal decision, wrong database
+and wrong durable binding, commits a permanent quarantine on delivery
+four, drops the ACK handle and confirms the duplicate on delivery
+five without overwriting the first reason or attempt. Tenant B
+rejects quarantine on the first four transient failures and records
+exhaustion on delivery five. The fixture checks the exact persisted
+frame and broker sequence, unchanged inbox effects, confirmed ACK
+floors and no outstanding deliveries. Stream limits and ACLs are
+unchanged.
+
+This does not implement delayed NAK, automatic failure classification,
+automatic reconciliation of an already quarantined delivery,
+malformed-frame recovery, stream recreation identity, or recovery
+when the last delivery expires before a durable outcome. A trusted
+caller must select the correct terminal path and use the coordinator
+instead of the low-level ACK API. No production migration, grant,
+dependency or operational configuration changes are introduced.
