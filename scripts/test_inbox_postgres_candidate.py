@@ -377,6 +377,58 @@ def checkpoint_contract(f):
 
 
 
+
+NEW_PIN = ("2026-03-01T00:00:00Z", "2026-03-01T00:00:01Z", "2026-03-01T00:00:02Z")
+
+
+def rotation_contract(f):
+    a, b = "outbox_a", "outbox_b"
+    key = f"'{ORG_A}','checkpoint-projection'"
+    args = ",".join(f"'{v}'" for v in PIN)
+    new = ",".join(f"'{v}'" for v in NEW_PIN)
+    seal = f"identity.seal_recovery_checkpoint({key},4,{args})"
+    rotate = f"identity.rotate_recovery_checkpoint({key},4,{args},{new})"
+
+    def state(db):
+        return f.sql(db, "SELECT generation,last_advisory,sealed FROM identity.recovery_checkpoint;")
+
+    assert state(a) == "1|4|f"
+    assert state(b) == "1|1|f"
+    f.sql(a, "SELECT " + rotate + ";", fail="55000")
+    f.sql(a, "SELECT " + seal.replace(",4,", ",3,") + ";", fail="55000")
+    assert f.sql(a, "BEGIN; SELECT " + seal + "; ROLLBACK;") == "sealed"
+    assert state(a) == "1|4|f"
+    assert f.sql(a, "SELECT " + seal + ";") == "sealed"
+    assert state(a) == "1|4|t"
+    assert f.sql(a, "SELECT " + seal + ";") == "sealed"
+    for seq, number in ((1, 101), (5, 105)):
+        f.sql(a, "SELECT " + checkpoint(ORG_A, number, seq) + ";", fail="55000")
+    f.sql(a, "SELECT " + rotate.replace(new, args) + ";", fail="55000")
+    mixed = ",".join(f"'{v}'" for v in (NEW_PIN[0], PIN[1], NEW_PIN[2]))
+    f.sql(a, "SELECT " + rotate.replace(new, mixed) + ";", fail="55000")
+    assert f.sql(a, "BEGIN; SELECT " + rotate + "; ROLLBACK;") == "rotated"
+    assert state(a) == "1|4|t"
+    assert f.sql(a, "SELECT count(*) FROM identity.recovery_retired;") == "0"
+    assert f.sql(a, "SELECT " + rotate + ";") == "rotated"
+    assert state(a) == "2|0|f"
+    assert f.sql(a, "SELECT generation,last_advisory,events_created,exhaustion_created,consumer_created "
+                    "FROM identity.recovery_retired;") == "1|4|" + "|".join(PIN)
+    f.sql(a, "SELECT " + checkpoint(ORG_A, 101, 1) + ";", fail="55000")
+    f.sql(a, "SELECT " + checkpoint(ORG_A, 106, 2, pin=NEW_PIN) + ";", fail="55000")
+    assert f.sql(a, "SELECT " + checkpoint(ORG_A, 106, 1, pin=NEW_PIN) + ";") == "stored"
+    assert f.sql(a, "SELECT " + checkpoint(ORG_A, 106, 1, pin=NEW_PIN) + ";") == "duplicate"
+    assert f.sql(a, "SELECT generation,count(*) FROM identity.recovery_journal GROUP BY generation ORDER BY generation;") == "1|4\n2|1"
+    assert state(b) == "1|1|f"
+    assert f.sql(a, "SELECT " + f"identity.seal_recovery_checkpoint({key},1,{new});") == "sealed"
+    f.sql(a, "SELECT " + f"identity.rotate_recovery_checkpoint({key},1,{new},{args});", fail="55000")
+    assert state(a) == "2|1|t"
+    for role in ("outbox_a_writer", "outbox_a_relay"):
+        for statement in ("SELECT * FROM identity.recovery_retired;", "SELECT " + seal + ";", "SELECT " + rotate + ";"):
+            f.sql(a, statement, role=role, fail="42501")
+    print("Sealed recovery generation, atomic rotation and retained journal verified.")
+
+
+
 def rust_contract(f):
     with tempfile.TemporaryDirectory(prefix="rsuite-inbox-repository-") as directory:
         workspace = Path(directory)
@@ -430,6 +482,7 @@ def main():
         reconciliation_contract(f)
         exhaustion_resolution_contract(f)
         checkpoint_contract(f)
+        rotation_contract(f)
         rust_contract(f)
     finally:
         subprocess.run(["docker", "rm", "-f", "-v", cid], check=False,
