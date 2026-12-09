@@ -138,6 +138,17 @@ impl ScopedRecovery {
         repo.next_advisory(pool, self.pin.values()).await.map_err(RecoveryError::Inbox)
     }
 
+    /// One bounded recovery step. Observe the durable cursor, discover its
+    /// exact retained evidence, then commit through the checkpoint routine.
+    /// No in-memory cursor advance, broker acknowledgement or retry loop.
+    pub async fn recover_next(&self, repo: &InboxRepository, pool: &PgPool)
+        -> Result<CheckpointResolution, RecoveryError>
+    {
+        let sequence = self.next_advisory(repo, pool).await?;
+        let evidence = self.discover(sequence).await?;
+        self.resolve(&evidence, repo, pool).await
+    }
+
     async fn verify_incarnation(&self) -> Result<(), RecoveryError> {
         let events = self.request("$JS.API.STREAM.INFO.EVENTS", b"{}".to_vec()).await?;
         let exhaustion = self.request("$JS.API.STREAM.INFO.EXHAUSTION", b"{}".to_vec()).await?;
