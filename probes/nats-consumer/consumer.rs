@@ -2,6 +2,7 @@
 use async_nats::{Client, Message, Request, StatusCode, Subject};
 use r_suite_messaging::{
     jetstream::{JetStreamBoundary, TransportError},
+    retry::{DeliveryAttempt, FailureAction, FailureKind},
     EventEnvelope, EventScope,
 };
 use std::{fmt, time::Duration};
@@ -13,6 +14,14 @@ const ACK_PREFIX: &str = "$JS.ACK.EVENTS.IDENTITY.";
 pub enum ConsumerError {
     Envelope(TransportError),
     InvalidResponse,
+    Unconfirmed,
+}
+
+/// Rejected policy decisions retain the delivery. Transport uncertainty does
+/// not: a NAK may already have reached the server, so await broker redelivery.
+#[derive(Debug)]
+pub enum RetryDeliveryError {
+    NotRetryable(Delivery),
     Unconfirmed,
 }
 
@@ -86,6 +95,28 @@ impl Delivery {
 
     pub fn stream_sequence(&self) -> u64 {
         self.stream_sequence
+    }
+
+    /// Send only the delay derived from this delivery's bounded attempt.
+    /// Successful publish + flush means the server connection processed the
+    /// preceding protocol traffic, not that JetStream confirmed the NAK.
+    /// No terminal ACK, database effect or implicit retry is performed.
+    pub async fn retry(self, failure: FailureKind) -> Result<Duration, RetryDeliveryError> {
+        let delay = match DeliveryAttempt::new(self.delivery_count)
+            .map(|attempt| attempt.on_failure(failure))
+        {
+            Ok(FailureAction::RetryAfter { seconds }) => Duration::from_secs(seconds),
+            _ => return Err(RetryDeliveryError::NotRetryable(self)),
+        };
+        let payload = format!("-NAK {{\"delay\":{}}}", delay.as_nanos());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            self.client.publish(self.reply.clone(), payload.into()).await
+                .map_err(|_| RetryDeliveryError::Unconfirmed)?;
+            self.client.flush().await.map_err(|_| RetryDeliveryError::Unconfirmed)
+        })
+        .await
+        .map_err(|_| RetryDeliveryError::Unconfirmed)??;
+        Ok(delay)
     }
 
     /// Invoke only after the caller's durable transaction has committed.
