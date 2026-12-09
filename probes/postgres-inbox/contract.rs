@@ -303,5 +303,11 @@ async fn real_sealed_checkpoint_refuses_rust_cursor_and_old_evidence() {
     assert_eq!(repo.next_advisory(&owner, fresh).await.unwrap(), 2);
     let rows: Vec<(i64, i64)> = sqlx::query_as("SELECT generation,advisory_sequence FROM identity.recovery_journal
         WHERE consumer='rotation-projection' ORDER BY generation").fetch_all(&owner).await.unwrap();
-    assert_eq!(rows, vec![(1, 1), (2, 1)]);
+    assert_eq!(rows, vec![(2, 1)]);
+    let retired: (i64, i64, i64) = sqlx::query_as("SELECT generation,last_advisory,pruned_through
+        FROM identity.recovery_retired WHERE consumer='rotation-projection'").fetch_one(&owner).await.unwrap();
+    assert_eq!(retired, (1, 1, 1));
+    let terminal: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.event_quarantine WHERE consumer='rotation-projection'")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(terminal, 2);
 }
