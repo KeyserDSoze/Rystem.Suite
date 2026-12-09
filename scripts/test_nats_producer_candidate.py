@@ -12,6 +12,7 @@ from nats_events_contract import ORG_A, ORG_B, check_state, connection, create_s
 from probe_nats import MANIFEST
 from probe_postgres_workspace import ROOT
 from probe_webauthn import sha256
+from test_outbox_postgres_candidate import Fixture
 
 
 def run(workspace, bundle, evidence):
@@ -26,17 +27,17 @@ def run(workspace, bundle, evidence):
     source = (bundle / "manifest.toml").read_bytes()
     if manifest.read_bytes() != source:
         raise ValueError("fixture manifest does not match combined candidate")
-    # Tokio is already locked; add only the local test dependency edge.
-    manifest.write_bytes(source + b'\n[dev-dependencies]\ntokio.workspace = true\n')
+    # Tokio and the PostgreSQL facade are already locked; only local test edges.
+    manifest.write_bytes(source + b'\n[dev-dependencies]\ntokio.workspace = true\nsqlx.workspace = true\n')
     subprocess.run(["cargo", "metadata", "--offline", "--format-version", "1"],
                    cwd=workspace, stdout=subprocess.DEVNULL, check=True)
     derived = lockfile.read_bytes()
     before = tomllib.loads(original.decode())
     after = tomllib.loads(derived.decode())
     local = next(p for p in before["package"] if p["name"] == "r-suite-messaging")
-    local["dependencies"] = sorted([*local.get("dependencies", []), "tokio"])
+    local["dependencies"] = sorted([*local.get("dependencies", []), "tokio", "rsuite-sqlx-postgres"])
     if before != after:
-        raise ValueError("fixture changed more than local Tokio test dependency edge")
+        raise ValueError("fixture changed more than local Tokio and PostgreSQL test dependency edges")
     evidence.mkdir()
     (evidence / "Cargo.lock").write_bytes(derived)
     (evidence / "manifest.toml").write_bytes(manifest.read_bytes())
@@ -62,7 +63,19 @@ def run(workspace, bundle, evidence):
     if consumer.exists():
         shutil.copyfile(consumer, consumer_target / "consumer.rs")
     subprocess.run([*consumer_command, "--no-run"], cwd=workspace, check=True)
+    shutil.copyfile(ROOT / "probes/inbox-ack/contract.rs", tests / "inbox_ack_candidate.rs")
+    inbox_target = tests / "inbox_ack_candidate"
+    inbox_target.mkdir()
+    for source_path in ("nats-consumer/consumer.rs", "nats-producer/producer.rs",
+                        "postgres-inbox/repository.rs", "inbox-ack/coordinator.rs"):
+        candidate = ROOT / "probes" / source_path
+        if candidate.exists():
+            shutil.copyfile(candidate, inbox_target / candidate.name)
+    inbox_command = ["cargo", "test", "--locked", "-p", "r-suite-messaging",
+                     "--test", "inbox_ack_candidate"]
+    subprocess.run([*inbox_command, "--no-run"], cwd=workspace, check=True)
     name = f"rsuite-rust-producer-{os.getpid()}"
+    pg = None
     try:
         subprocess.run(["docker", "run", "-d", "--name", name,
                         "-p", "127.0.0.1::4222",
@@ -98,6 +111,34 @@ def run(workspace, bundle, evidence):
                 assert info["ack_floor"]["stream_seq"] == expected, info
                 assert info["num_ack_pending"] == 0 and info["num_pending"] == 0, info
             print("Real Rust scoped consumer, redelivery and confirmed ACK verified.")
+            pg = subprocess.check_output(
+                ["docker", "run", "--rm", "-d", "-e", "POSTGRES_PASSWORD=fixture-outbox-bootstrap",
+                 "-p", "127.0.0.1::5432", "postgres:17.12-alpine"], text=True).strip()
+            fixture = Fixture(pg)
+            for _ in range(60):
+                try:
+                    if fixture.sql("postgres", "SELECT 1;", owner=False) == "1":
+                        break
+                except (AssertionError, subprocess.TimeoutExpired):
+                    time.sleep(1)
+            else:
+                raise RuntimeError("inbox database not ready")
+            fixture.bootstrap()
+            for db in ("outbox_a", "outbox_b"):
+                fixture.sql(db, (ROOT / "probes/postgres-inbox/schema.sql").read_text())
+                fixture.sql(db, "CREATE TABLE identity.inbox_effects(applied integer NOT NULL);"
+                                "INSERT INTO identity.inbox_effects VALUES(0);")
+            pg_port = subprocess.check_output(["docker", "port", pg, "5432/tcp"],
+                                              text=True).strip().rsplit(":", 1)[1]
+            subprocess.run(inbox_command, cwd=workspace, check=True, timeout=120,
+                           env={**os.environ, "RSUITE_NATS_FIXTURE_PORT": str(port),
+                                "RSUITE_INBOX_FIXTURE_PORT": pg_port})
+            for admin, expected in ((a, 3), (b, 2)):
+                info = admin.request("$JS.API.CONSUMER.INFO.EVENTS.IDENTITY", b"")
+                assert "error" not in info, info
+                assert info["ack_floor"]["stream_seq"] == expected, info
+                assert info["num_ack_pending"] == 0 and info["num_pending"] == 0, info
+            print("Real inbox commit-before-ACK, redelivery and durable floor verified.")
         if lockfile.read_bytes() != derived:
             raise ValueError("locked fixture modified test lock")
         print("Real Rust scoped producer, ACK, duplicate and exact retained bytes verified.")
@@ -106,6 +147,9 @@ def run(workspace, bundle, evidence):
         subprocess.run(["docker", "logs", name], check=False)
         raise
     finally:
+        if pg:
+            subprocess.run(["docker", "rm", "-f", "-v", pg], check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["docker", "rm", "-f", "-v", name], check=False,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
