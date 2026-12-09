@@ -149,12 +149,12 @@ def run(workspace, bundle, evidence):
             subprocess.run(inbox_command, cwd=workspace, check=True, timeout=120,
                            env={**os.environ, "RSUITE_NATS_FIXTURE_PORT": str(inbox_port),
                                 "RSUITE_INBOX_FIXTURE_PORT": pg_port})
-            for admin, expected in ((a, 1), (b, 1)):
+            for admin, expected in ((a, 2), (b, 2)):
                 info = admin.request("$JS.API.CONSUMER.INFO.EVENTS.IDENTITY", b"")
                 assert "error" not in info, info
                 assert info["ack_floor"]["stream_seq"] == expected, info
                 assert info["num_ack_pending"] == 0 and info["num_pending"] == 0, info
-            print("Real inbox commit-before-ACK, redelivery and durable floor verified.")
+            print("Real inbox and quarantine commit-before-ACK, redelivery and durable floors verified.")
         if lockfile.read_bytes() != derived:
             raise ValueError("locked fixture modified test lock")
         print("Real Rust scoped producer, ACK, duplicate and exact retained bytes verified.")
