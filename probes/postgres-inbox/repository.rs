@@ -304,7 +304,7 @@ impl InboxRepository {
             self.verify_marker(&mut tx).await?;
             let cursor: Option<i64> = sqlx::query_scalar(
                 "SELECT last_advisory FROM identity.recovery_checkpoint
-                 WHERE organization_id=$1::uuid AND consumer=$2
+                 WHERE organization_id=$1::uuid AND consumer=$2 AND NOT sealed
                    AND events_created=$3 AND exhaustion_created=$4 AND consumer_created=$5",
             ).bind(&self.organization).bind(self.consumer.as_str())
                 .bind(pin[0]).bind(pin[1]).bind(pin[2])
