@@ -114,3 +114,63 @@ async fn real_inbox_transaction_returns_only_committed_receipt() {
     let debug = format!("{receipt:?}");
     assert!(!debug.contains("settings-projection") && !debug.contains("inbox fixture"));
 }
+
+
+#[tokio::test]
+async fn real_quarantine_returns_only_committed_terminal_receipt() {
+    use r_suite_messaging::retry::{DeliveryAttempt, FailureKind};
+    use repository::QuarantineDisposition;
+
+    let port = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
+    let owner = pool(port, "outbox_a", "outbox_fixture_owner", "fixture-outbox-owner").await;
+    let other = pool(port, "outbox_b", "outbox_fixture_owner", "fixture-outbox-owner").await;
+    let writer = pool(port, "outbox_a", "outbox_a_writer", "fixture-outbox_a_writer").await;
+    let a = scope(2, Application::Identity);
+    let repo = InboxRepository::new(a, "quarantine-projection").unwrap();
+    let original = event(a, 61, b"private quarantine payload");
+    let subject = original.subject();
+    let frame = original.encode();
+    let first = DeliveryAttempt::new(1).unwrap();
+    let last = DeliveryAttempt::new(5).unwrap();
+    for (attempt, failure, sequence) in [
+        (first, FailureKind::Transient, 71),
+        (last, FailureKind::CommitUncertain, 71),
+        (first, FailureKind::Permanent, 0),
+        (last, FailureKind::Permanent, u64::MAX),
+    ] {
+        assert_eq!(repo.quarantine(&owner, &subject, &frame, sequence, attempt, failure).await.unwrap_err(), InboxError::InvalidTerminalDecision);
+    }
+    assert_eq!(repo.quarantine(&other, &subject, &frame, 71, last, FailureKind::Transient).await.unwrap_err(), InboxError::ScopeMismatch);
+    assert_eq!(repo.quarantine(&writer, &subject, &frame, 71, last, FailureKind::Transient).await.unwrap_err(), InboxError::Storage);
+    let mut invalid = frame.clone();
+    invalid[38] = 0;
+    invalid[39] = 0;
+    assert_eq!(repo.quarantine(&owner, &subject, &invalid, 71, last, FailureKind::Transient).await.unwrap_err(), InboxError::InvalidEnvelope);
+    let foreign = event(scope(3, Application::Identity), 61, b"foreign");
+    assert_eq!(repo.quarantine(&owner, &foreign.subject(), &foreign.encode(), 71, last, FailureKind::Transient).await.unwrap_err(), InboxError::ScopeMismatch);
+    let row_count = "SELECT count(*) FROM identity.event_quarantine WHERE consumer='quarantine-projection'";
+    assert_eq!(sqlx::query_scalar::<_, i64>(row_count).fetch_one(&owner).await.unwrap(), 0);
+
+    let receipt = repo.quarantine(&owner, &subject, &frame, 71, last, FailureKind::Transient).await.unwrap();
+    assert_eq!(receipt.scope(), a);
+    assert_eq!(receipt.event_id(), original.id());
+    assert_eq!(receipt.consumer(), "quarantine-projection");
+    assert_eq!(receipt.stream_sequence(), 71);
+    assert_eq!(receipt.disposition(), QuarantineDisposition::Stored);
+    assert_eq!(sqlx::query_scalar::<_, i64>(row_count).fetch_one(&owner).await.unwrap(), 1);
+    let duplicate = repo.quarantine(&owner, &subject, &frame, 71, first, FailureKind::Permanent).await.unwrap();
+    assert_eq!(duplicate.disposition(), QuarantineDisposition::Duplicate);
+    let stored: (String, i32) = sqlx::query_as("SELECT reason,delivery_attempt FROM identity.event_quarantine WHERE consumer='quarantine-projection'")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(stored, ("exhausted".to_owned(), 5));
+    assert_eq!(repo.quarantine(&owner, &subject, &frame, 72, last, FailureKind::Transient).await.unwrap_err(), InboxError::Collision);
+    let collision = event(a, 61, b"changed");
+    assert_eq!(repo.quarantine(&owner, &collision.subject(), &collision.encode(), 71, last, FailureKind::Transient).await.unwrap_err(), InboxError::Collision);
+    assert_eq!(repo.process(&owner, &subject, &frame, forbidden_effect).await.unwrap_err(), InboxError::TerminalConflict);
+    let processed = event(a, 62, b"processed");
+    repo.process(&owner, &processed.subject(), &processed.encode(), |_| Box::pin(async { Ok(()) })).await.unwrap();
+    assert_eq!(repo.quarantine(&owner, &processed.subject(), &processed.encode(), 73, first, FailureKind::Permanent).await.unwrap_err(), InboxError::TerminalConflict);
+    assert_eq!(sqlx::query_scalar::<_, i64>(row_count).fetch_one(&owner).await.unwrap(), 1);
+    assert!(!format!("{receipt:?}").contains("quarantine-projection"));
+    assert!(!format!("{receipt:?}").contains("private quarantine payload"));
+}
