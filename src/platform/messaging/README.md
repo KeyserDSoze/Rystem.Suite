@@ -505,3 +505,30 @@ ACK. SQL checks only the bounded frame header and identity, not all
 canonical encoding. This contract does not cover external side effects,
 retention/cleanup, poison handling, production grants or schema release.
 Receipts must not be pruned while replay can still occur.
+
+
+## Scoped Rust inbox repository candidate (#211)
+
+The isolated SQLx repository validates the complete canonical envelope,
+exact subject, trusted Identity scope and stable consumer name before
+opening a database transaction. It checks the organization marker on
+the actual connection, invokes register_inbox, and calls the supplied
+DB-local effect only for a new receipt. An identical duplicate returns
+a separate disposition without executing the handler. A conflicting
+frame, malformed route/frame, wrong organization, database failure or
+handler failure does not yield a receipt. A final SQL health check
+also rejects a transaction aborted by an ignored handler statement error.
+The transaction is rolled back on failure; a committed receipt is
+constructed only after successful commit. Its debug output omits IDs,
+consumer name and frame.
+
+The callback is trusted application code and must not manage the
+transaction, change connection privileges or perform external effects.
+The marker check is not a full role/ACL or catalog admission verifier.
+The isolated fixture uses owner connections and a denied writer login;
+production enrollment, per-connection pool validation, and confirmed
+broker ACK remain separate gates. The fixture verifies the external
+dependency graph is unchanged except for one local test dependency
+edge in a disposable checkout. No production schema, manifest or lock
+is modified. A receipt can inform a later ACK boundary but is not
+itself an acknowledgement.
