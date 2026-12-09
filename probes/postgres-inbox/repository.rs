@@ -24,6 +24,14 @@ pub enum Disposition {
     Duplicate,
 }
 
+/// Observation of durable state, not an ACK authorization or claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalOutcome {
+    Missing,
+    Applied,
+    Quarantined,
+}
+
 pub type EffectFuture<'a> = Pin<Box<dyn Future<Output = Result<(), InboxError>> + Send + 'a>>;
 
 /// A trusted caller supplies a DB-local handler and authenticated pool.
@@ -195,6 +203,40 @@ impl InboxRepository {
             stream_sequence,
             disposition,
         })
+    }
+
+    /// Observe terminal state under the same key lock as the writers.
+    /// Missing is not a reservation: another transaction may act later.
+    pub async fn reconcile(
+        &self, pool: &PgPool, subject: &str, frame: &[u8], stream_sequence: u64,
+    ) -> Result<TerminalOutcome, InboxError> {
+        let sequence = i64::try_from(stream_sequence).ok().filter(|n| *n > 0)
+            .ok_or(InboxError::InvalidTerminalDecision)?;
+        let event = self.validate_frame(subject, frame)?;
+        let mut tx = pool.begin().await.map_err(|_| InboxError::Storage)?;
+        let result = async {
+            self.verify_marker(&mut tx).await?;
+            let status: String = sqlx::query_scalar(
+                "SELECT identity.reconcile_inbox($1::uuid,$2,$3::uuid,$4,$5)",
+            ).bind(&self.organization).bind(self.consumer.as_str())
+                .bind(uuid(event.id().as_bytes())).bind(frame).bind(sequence)
+                .fetch_one(&mut *tx).await.map_err(registration_error)?;
+            match status.as_str() {
+                "missing" => Ok(TerminalOutcome::Missing),
+                "applied" => Ok(TerminalOutcome::Applied),
+                "quarantined" => Ok(TerminalOutcome::Quarantined),
+                _ => Err(InboxError::Storage),
+            }
+        }.await;
+        let outcome = match result {
+            Ok(value) => value,
+            Err(error) => {
+                tx.rollback().await.map_err(|_| InboxError::Storage)?;
+                return Err(error);
+            }
+        };
+        tx.commit().await.map_err(|_| InboxError::Storage)?;
+        Ok(outcome)
     }
 
     fn validate_frame(&self, subject: &str, frame: &[u8]) -> Result<EventEnvelope, InboxError> {
