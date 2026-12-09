@@ -174,3 +174,62 @@ async fn real_quarantine_returns_only_committed_terminal_receipt() {
     assert!(!format!("{receipt:?}").contains("quarantine-projection"));
     assert!(!format!("{receipt:?}").contains("private quarantine payload"));
 }
+
+
+#[tokio::test]
+async fn real_reconciliation_observes_committed_terminal_state_without_effects() {
+    use repository::TerminalOutcome;
+    use r_suite_messaging::retry::{DeliveryAttempt, FailureKind};
+
+    let port = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
+    let owner = pool(port, "outbox_a", "outbox_fixture_owner", "fixture-outbox-owner").await;
+    let other = pool(port, "outbox_b", "outbox_fixture_owner", "fixture-outbox-owner").await;
+    let writer = pool(port, "outbox_a", "outbox_a_writer", "fixture-outbox_a_writer").await;
+    let a = scope(2, Application::Identity);
+    let b = scope(3, Application::Identity);
+    let repo = InboxRepository::new(a, "recovery-projection").unwrap();
+    let applied = event(a, 81, b"applied");
+    let rejected = event(a, 82, b"quarantined");
+    let missing = event(a, 83, b"missing");
+    assert_eq!(repo.reconcile(&owner, &missing.subject(), &missing.encode(), 90).await.unwrap(), TerminalOutcome::Missing);
+    assert_eq!(repo.reconcile(&other, &missing.subject(), &missing.encode(), 90).await.unwrap_err(), InboxError::ScopeMismatch);
+    assert_eq!(repo.reconcile(&writer, &missing.subject(), &missing.encode(), 90).await.unwrap_err(), InboxError::Storage);
+    assert_eq!(repo.reconcile(&owner, &missing.subject(), &missing.encode(), 0).await.unwrap_err(), InboxError::InvalidTerminalDecision);
+    assert_eq!(repo.reconcile(&owner, &missing.subject(), &missing.encode(), u64::MAX).await.unwrap_err(), InboxError::InvalidTerminalDecision);
+    let foreign = event(b, 83, b"foreign");
+    assert_eq!(repo.reconcile(&owner, &foreign.subject(), &foreign.encode(), 90).await.unwrap_err(), InboxError::ScopeMismatch);
+    assert_eq!(repo.reconcile(&owner, &foreign.subject(), &missing.encode(), 90).await.unwrap_err(), InboxError::InvalidEnvelope);
+
+    repo.process(&owner, &applied.subject(), &applied.encode(), |_| Box::pin(async { Ok(()) })).await.unwrap();
+    repo.quarantine(&owner, &rejected.subject(), &rejected.encode(), 92,
+        DeliveryAttempt::new(5).unwrap(), FailureKind::Transient).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(repo.reconcile(&owner, &applied.subject(), &applied.encode(), 91).await.unwrap(), TerminalOutcome::Applied);
+        assert_eq!(repo.reconcile(&owner, &rejected.subject(), &rejected.encode(), 92).await.unwrap(), TerminalOutcome::Quarantined);
+        assert_eq!(repo.reconcile(&owner, &missing.subject(), &missing.encode(), 90).await.unwrap(), TerminalOutcome::Missing);
+    }
+    let different = event(a, 81, b"changed");
+    assert_eq!(repo.reconcile(&owner, &different.subject(), &different.encode(), 91).await.unwrap_err(), InboxError::Collision);
+    let different = event(a, 82, b"changed");
+    assert_eq!(repo.reconcile(&owner, &different.subject(), &different.encode(), 92).await.unwrap_err(), InboxError::Collision);
+    assert_eq!(repo.reconcile(&owner, &rejected.subject(), &rejected.encode(), 93).await.unwrap_err(), InboxError::Collision);
+    let unrelated = InboxRepository::new(a, "unrelated-recovery").unwrap();
+    assert_eq!(unrelated.reconcile(&owner, &applied.subject(), &applied.encode(), 91).await.unwrap(), TerminalOutcome::Missing);
+
+    // Direct owner DML is outside the routine invariant: detect ambiguous state.
+    let mut tx = owner.begin().await.unwrap();
+    sqlx::query("INSERT INTO identity.event_quarantine(organization_id,consumer,event_id,frame,stream_sequence,delivery_attempt,reason)
+        SELECT organization_id,consumer,event_id,frame,91,5,'exhausted' FROM identity.event_inbox
+        WHERE consumer='recovery-projection'")
+        .execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(repo.reconcile(&owner, &applied.subject(), &applied.encode(), 91).await.unwrap_err(), InboxError::TerminalConflict);
+    sqlx::query("DELETE FROM identity.event_quarantine WHERE consumer='recovery-projection' AND stream_sequence=91")
+        .execute(&owner).await.unwrap();
+
+    let rows: (i64, i64) = sqlx::query_as("SELECT
+        (SELECT count(*) FROM identity.event_inbox WHERE consumer='recovery-projection'),
+        (SELECT count(*) FROM identity.event_quarantine WHERE consumer='recovery-projection')")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(rows, (1, 1));
+}
