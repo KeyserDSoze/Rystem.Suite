@@ -1,5 +1,5 @@
 //! Isolated read-only broker recovery; fixed reviewed stream incarnation.
-use crate::repository::{ExhaustionResolution, InboxError, InboxRepository};
+use crate::repository::{CheckpointResolution, InboxError, InboxRepository};
 use async_nats::{Client, Request};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use r_suite_messaging::{Application, EventEnvelope, EventScope};
@@ -27,6 +27,10 @@ pub struct Incarnation {
 }
 
 impl Incarnation {
+    fn values(&self) -> [&str; 3] {
+        [&self.events, &self.exhaustion, &self.consumer]
+    }
+
     pub fn new(events: &str, exhaustion: &str, consumer: &str) -> Result<Self, RecoveryError> {
         if [events, exhaustion, consumer].iter().any(|value|
             !(20..=64).contains(&value.len()) || !value.is_ascii()
@@ -53,6 +57,7 @@ pub struct ScopedRecovery {
 pub struct RetainedEvidence {
     envelope: EventEnvelope,
     sequence: u64,
+    advisory_sequence: u64,
     pin: Incarnation,
 }
 
@@ -64,6 +69,7 @@ impl fmt::Debug for RetainedEvidence {
 
 impl RetainedEvidence {
     pub fn sequence(&self) -> u64 { self.sequence }
+    pub fn advisory_sequence(&self) -> u64 { self.advisory_sequence }
     pub fn envelope(&self) -> &EventEnvelope { &self.envelope }
 
 
@@ -100,11 +106,11 @@ impl ScopedRecovery {
             return Err(RecoveryError::InvalidEvidence);
         }
         self.verify_incarnation().await?;
-        Ok(RetainedEvidence { envelope, sequence, pin: self.pin.clone() })
+        Ok(RetainedEvidence { envelope, sequence, advisory_sequence, pin: self.pin.clone() })
     }
 
     pub async fn resolve(&self, evidence: &RetainedEvidence, repo: &InboxRepository, pool: &PgPool)
-        -> Result<ExhaustionResolution, RecoveryError>
+        -> Result<CheckpointResolution, RecoveryError>
     {
         if evidence.pin != self.pin || evidence.envelope.scope() != self.scope {
             return Err(RecoveryError::IncarnationMismatch);
@@ -113,8 +119,23 @@ impl ScopedRecovery {
             return Err(RecoveryError::InvalidEvidence);
         }
         self.verify_incarnation().await?;
-        repo.resolve_exhausted(pool, &evidence.envelope.subject(), &evidence.envelope.encode(), evidence.sequence)
+        repo.resolve_checkpointed(pool, &evidence.envelope.subject(), &evidence.envelope.encode(),
+            evidence.sequence, evidence.advisory_sequence, self.pin.values())
             .await.map_err(RecoveryError::Inbox)
+    }
+
+    /// Resume from the committed cursor, not a local counter.
+    pub async fn next_advisory(&self, repo: &InboxRepository, pool: &PgPool)
+        -> Result<u64, RecoveryError>
+    {
+        if repo.consumer() != "identity" {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        if repo.scope() != self.scope {
+            return Err(RecoveryError::Inbox(InboxError::ScopeMismatch));
+        }
+        self.verify_incarnation().await?;
+        repo.next_advisory(pool, self.pin.values()).await.map_err(RecoveryError::Inbox)
     }
 
     async fn verify_incarnation(&self) -> Result<(), RecoveryError> {
