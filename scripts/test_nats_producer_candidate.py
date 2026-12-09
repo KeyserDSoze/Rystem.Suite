@@ -9,6 +9,7 @@ import time
 import tomllib
 
 from nats_events_contract import ORG_A, ORG_B, check_state, connection, create_stream, create_consumer
+from nats_exhaustion_contract import setup as setup_exhaustion
 from probe_nats import MANIFEST
 from probe_postgres_workspace import ROOT
 from probe_webauthn import sha256
@@ -47,16 +48,16 @@ def run(workspace, bundle, evidence):
     if manifest.read_bytes() != source:
         raise ValueError("fixture manifest does not match combined candidate")
     # Tokio and the PostgreSQL facade are already locked; only local test edges.
-    manifest.write_bytes(source + b'\n[dev-dependencies]\ntokio.workspace = true\nsqlx.workspace = true\n')
+    manifest.write_bytes(source + b'\n[dev-dependencies]\ntokio.workspace = true\nsqlx.workspace = true\nserde_json.workspace = true\nbase64 = "=0.22.1"\n')
     subprocess.run(["cargo", "metadata", "--offline", "--format-version", "1"],
                    cwd=workspace, stdout=subprocess.DEVNULL, check=True)
     derived = lockfile.read_bytes()
     before = tomllib.loads(original.decode())
     after = tomllib.loads(derived.decode())
     local = next(p for p in before["package"] if p["name"] == "r-suite-messaging")
-    local["dependencies"] = sorted([*local.get("dependencies", []), "tokio", "rsuite-sqlx-postgres"])
+    local["dependencies"] = sorted([*local.get("dependencies", []), "tokio", "rsuite-sqlx-postgres", "serde_json", "base64"])
     if before != after:
-        raise ValueError("fixture changed more than local Tokio and PostgreSQL test dependency edges")
+        raise ValueError("fixture changed more than reviewed local test dependency edges")
     evidence.mkdir()
     (evidence / "Cargo.lock").write_bytes(derived)
     (evidence / "manifest.toml").write_bytes(manifest.read_bytes())
@@ -86,7 +87,7 @@ def run(workspace, bundle, evidence):
     inbox_target = tests / "inbox_ack_candidate"
     inbox_target.mkdir()
     for source_path in ("nats-consumer/consumer.rs", "nats-producer/producer.rs",
-                        "postgres-inbox/repository.rs", "inbox-ack/coordinator.rs"):
+                        "postgres-inbox/repository.rs", "inbox-ack/coordinator.rs", "inbox-ack/recovery.rs"):
         candidate = ROOT / "probes" / source_path
         if candidate.exists():
             shutil.copyfile(candidate, inbox_target / candidate.name)
@@ -96,6 +97,7 @@ def run(workspace, bundle, evidence):
     name = f"rsuite-rust-producer-{os.getpid()}"
     pg = None
     inbox_broker = name + "-inbox"
+    recovery_broker = name + "-recovery"
     try:
         port = start_broker(name)
         with connection(port, "admin-a", "fixture-admin-a") as a, connection(
@@ -146,7 +148,7 @@ def run(workspace, bundle, evidence):
                                 "INSERT INTO identity.inbox_effects VALUES(0);")
             pg_port = subprocess.check_output(["docker", "port", pg, "5432/tcp"],
                                               text=True).strip().rsplit(":", 1)[1]
-            subprocess.run(inbox_command, cwd=workspace, check=True, timeout=120,
+            subprocess.run([*inbox_command, 'real_commit_before_ack_and_redelivery'], cwd=workspace, check=True, timeout=120,
                            env={**os.environ, "RSUITE_NATS_FIXTURE_PORT": str(inbox_port),
                                 "RSUITE_INBOX_FIXTURE_PORT": pg_port})
             for admin, expected in ((a, 2), (b, 2)):
@@ -155,6 +157,18 @@ def run(workspace, bundle, evidence):
                 assert info["ack_floor"]["stream_seq"] == expected, info
                 assert info["num_ack_pending"] == 0 and info["num_pending"] == 0, info
             print("Real inbox and quarantine commit-before-ACK, redelivery and durable floors verified.")
+        recovery_port = start_broker(recovery_broker)
+        setup_exhaustion(recovery_port)
+        subprocess.run([*inbox_command, "real_exhaustion_discovery_to_resolution"],
+                       cwd=workspace, check=True, timeout=120,
+                       env={**os.environ, "RSUITE_NATS_FIXTURE_PORT": str(recovery_port),
+                            "RSUITE_INBOX_FIXTURE_PORT": pg_port})
+        for suffix in ("a", "b"):
+            with connection(recovery_port, f"admin-{suffix}", f"fixture-admin-{suffix}") as admin:
+                assert admin.api("STREAM.INFO")["state"]["messages"] == 1
+                info = admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")
+                assert info["state"]["messages"] == 1
+        print("Real Rust exhaustion discovery-to-resolution verified without deleting retained evidence.")
         if lockfile.read_bytes() != derived:
             raise ValueError("locked fixture modified test lock")
         print("Real Rust scoped producer, ACK, duplicate and exact retained bytes verified.")
@@ -162,8 +176,11 @@ def run(workspace, bundle, evidence):
         # Fixture logs contain no production data and expose broker ACL failures.
         subprocess.run(["docker", "logs", name], check=False)
         subprocess.run(["docker", "logs", inbox_broker], check=False)
+        subprocess.run(["docker", "logs", recovery_broker], check=False)
         raise
     finally:
+        subprocess.run(["docker", "rm", "-f", "-v", recovery_broker], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["docker", "rm", "-f", "-v", inbox_broker], check=False,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if pg:
