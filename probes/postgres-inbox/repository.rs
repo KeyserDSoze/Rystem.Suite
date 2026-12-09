@@ -1,5 +1,8 @@
 //! Candidate-only scoped SQLx inbox. A committed receipt is not a broker ACK.
-use r_suite_messaging::{Application, EventEnvelope, EventId, EventKind, EventScope};
+use r_suite_messaging::{
+    retry::{DeliveryAttempt, FailureAction, FailureKind, QuarantineReason},
+    Application, EventEnvelope, EventId, EventKind, EventScope,
+};
 use sqlx::{PgConnection, PgPool};
 use std::{fmt, fmt::Write, future::Future, pin::Pin};
 
@@ -11,6 +14,8 @@ pub enum InboxError {
     Collision,
     Storage,
     HandlerFailed,
+    InvalidTerminalDecision,
+    TerminalConflict,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +64,36 @@ impl CommittedReceipt {
     pub fn disposition(&self) -> Disposition { self.disposition }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuarantineDisposition {
+    Stored,
+    Duplicate,
+}
+
+/// Private committed terminal receipt, not a broker acknowledgement.
+pub struct QuarantineReceipt {
+    scope: EventScope,
+    event_id: EventId,
+    consumer: String,
+    stream_sequence: u64,
+    disposition: QuarantineDisposition,
+}
+
+impl fmt::Debug for QuarantineReceipt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuarantineReceipt")
+            .field("disposition", &self.disposition).finish_non_exhaustive()
+    }
+}
+
+impl QuarantineReceipt {
+    pub fn scope(&self) -> EventScope { self.scope }
+    pub fn event_id(&self) -> EventId { self.event_id }
+    pub fn consumer(&self) -> &str { &self.consumer }
+    pub fn stream_sequence(&self) -> u64 { self.stream_sequence }
+    pub fn disposition(&self) -> QuarantineDisposition { self.disposition }
+}
+
 impl InboxRepository {
     pub fn new(scope: EventScope, consumer: &str) -> Result<Self, InboxError> {
         if scope.application() != Application::Identity {
@@ -77,35 +112,15 @@ impl InboxRepository {
     ) -> Result<CommittedReceipt, InboxError>
     where F: for<'a> FnOnce(&'a mut PgConnection) -> EffectFuture<'a> + Send,
     {
-        let event = EventEnvelope::decode_for_subject(subject, frame)
-            .map_err(|_| InboxError::InvalidEnvelope)?;
-        if event.encode() != frame {
-            return Err(InboxError::InvalidEnvelope);
-        }
-        if event.scope() != self.scope {
-            return Err(InboxError::ScopeMismatch);
-        }
+        let event = self.validate_frame(subject, frame)?;
         let mut tx = pool.begin().await.map_err(|_| InboxError::Storage)?;
         let result = async {
-            let marker: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM r_suite.organization_identity
-                 WHERE singleton AND organization_id=$1::uuid)",
-            ).bind(&self.organization).fetch_one(&mut *tx).await
-                .map_err(|_| InboxError::Storage)?;
-            if !marker {
-                return Err(InboxError::ScopeMismatch);
-            }
+            self.verify_marker(&mut tx).await?;
             let status: String = sqlx::query_scalar(
                 "SELECT identity.register_inbox($1::uuid,$2,$3::uuid,$4)",
             ).bind(&self.organization).bind(self.consumer.as_str())
                 .bind(uuid(event.id().as_bytes())).bind(frame)
-                .fetch_one(&mut *tx).await.map_err(|error| {
-                    if error.as_database_error().is_some_and(|db| db.is_unique_violation()) {
-                        InboxError::Collision
-                    } else {
-                        InboxError::Storage
-                    }
-                })?;
+                .fetch_one(&mut *tx).await.map_err(registration_error)?;
             match status.as_str() {
                 "new" => {
                     handler(&mut *tx).await?;
@@ -134,6 +149,89 @@ impl InboxRepository {
             disposition,
         })
     }
+
+    /// Persist only a policy-approved terminal quarantine. The trusted
+    /// caller supplies broker metadata; the transport must bind it to
+    /// the actual delivery before it can consume this receipt.
+    pub async fn quarantine(
+        &self, pool: &PgPool, subject: &str, frame: &[u8],
+        stream_sequence: u64, attempt: DeliveryAttempt, failure: FailureKind,
+    ) -> Result<QuarantineReceipt, InboxError> {
+        let reason = match attempt.on_failure(failure) {
+            FailureAction::Quarantine(QuarantineReason::Permanent) => "permanent",
+            FailureAction::Quarantine(QuarantineReason::Exhausted) => "exhausted",
+            _ => return Err(InboxError::InvalidTerminalDecision),
+        };
+        let sequence = i64::try_from(stream_sequence).ok().filter(|n| *n > 0)
+            .ok_or(InboxError::InvalidTerminalDecision)?;
+        let event = self.validate_frame(subject, frame)?;
+        let mut tx = pool.begin().await.map_err(|_| InboxError::Storage)?;
+        let result = async {
+            self.verify_marker(&mut tx).await?;
+            let status: String = sqlx::query_scalar(
+                "SELECT identity.register_quarantine($1::uuid,$2,$3::uuid,$4,$5,$6,$7)",
+            ).bind(&self.organization).bind(self.consumer.as_str())
+                .bind(uuid(event.id().as_bytes())).bind(frame)
+                .bind(sequence).bind(attempt.number() as i32).bind(reason)
+                .fetch_one(&mut *tx).await.map_err(registration_error)?;
+            match status.as_str() {
+                "new" => Ok(QuarantineDisposition::Stored),
+                "duplicate" => Ok(QuarantineDisposition::Duplicate),
+                _ => Err(InboxError::Storage),
+            }
+        }.await;
+        let disposition = match result {
+            Ok(value) => value,
+            Err(error) => {
+                tx.rollback().await.map_err(|_| InboxError::Storage)?;
+                return Err(error);
+            }
+        };
+        tx.commit().await.map_err(|_| InboxError::Storage)?;
+        Ok(QuarantineReceipt {
+            scope: self.scope,
+            event_id: event.id(),
+            consumer: self.consumer.as_str().to_owned(),
+            stream_sequence,
+            disposition,
+        })
+    }
+
+    fn validate_frame(&self, subject: &str, frame: &[u8]) -> Result<EventEnvelope, InboxError> {
+        let event = EventEnvelope::decode_for_subject(subject, frame)
+            .map_err(|_| InboxError::InvalidEnvelope)?;
+        if event.encode() != frame {
+            return Err(InboxError::InvalidEnvelope);
+        }
+        if event.scope() != self.scope {
+            return Err(InboxError::ScopeMismatch);
+        }
+        Ok(event)
+    }
+
+    async fn verify_marker(&self, conn: &mut PgConnection) -> Result<(), InboxError> {
+        let marker: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM r_suite.organization_identity
+             WHERE singleton AND organization_id=$1::uuid)",
+        ).bind(&self.organization).fetch_one(conn).await
+            .map_err(|_| InboxError::Storage)?;
+        if !marker {
+            return Err(InboxError::ScopeMismatch);
+        }
+        Ok(())
+    }
+}
+
+fn registration_error(error: sqlx::Error) -> InboxError {
+    if let Some(db) = error.as_database_error() {
+        if db.is_unique_violation() {
+            return InboxError::Collision;
+        }
+        if db.code().as_deref() == Some("55000") {
+            return InboxError::TerminalConflict;
+        }
+    }
+    InboxError::Storage
 }
 
 fn uuid(bytes: &[u8; 16]) -> String {
