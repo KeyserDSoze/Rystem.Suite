@@ -623,3 +623,74 @@ pub mod outbox {
         }
     }
 }
+
+/// Pure bounded retry policy for the reviewed five-delivery durable.
+/// No transport ACK/NAK/TERM, storage or handler classification is performed.
+pub mod retry {
+    pub const MAX_DELIVERIES: u64 = 5;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum RetryError {
+        InvalidAttempt,
+    }
+
+    /// The caller classifies failures using trusted processing context.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FailureKind {
+        Transient,
+        Permanent,
+        /// Database commit may already have succeeded. Replay must consult
+        /// the inbox before attempting any additional effect.
+        CommitUncertain,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum QuarantineReason {
+        Permanent,
+        Exhausted,
+    }
+
+    /// Decisions are not acknowledgements. Quarantine requires a durable
+    /// record before a later terminal acknowledgement may be considered.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FailureAction {
+        RetryAfter { seconds: u64 },
+        Quarantine(QuarantineReason),
+        /// No automatic retry budget remains and the commit outcome is
+        /// uncertain. Reconcile persisted state; do not ACK or discard.
+        ReconcileCommit,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct DeliveryAttempt(u64);
+
+    impl DeliveryAttempt {
+        /// Accept only trusted broker delivery counts in the reviewed range.
+        pub fn new(number: u64) -> Result<Self, RetryError> {
+            if (1..=MAX_DELIVERIES).contains(&number) {
+                Ok(Self(number))
+            } else {
+                Err(RetryError::InvalidAttempt)
+            }
+        }
+
+        pub fn number(self) -> u64 {
+            self.0
+        }
+
+        pub fn on_failure(self, failure: FailureKind) -> FailureAction {
+            match failure {
+                FailureKind::Permanent => FailureAction::Quarantine(QuarantineReason::Permanent),
+                FailureKind::CommitUncertain if self.0 == MAX_DELIVERIES => {
+                    FailureAction::ReconcileCommit
+                }
+                FailureKind::Transient if self.0 == MAX_DELIVERIES => {
+                    FailureAction::Quarantine(QuarantineReason::Exhausted)
+                }
+                _ => FailureAction::RetryAfter {
+                    seconds: 1 << (self.0 - 1),
+                },
+            }
+        }
+    }
+}
