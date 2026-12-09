@@ -914,3 +914,34 @@ discovery-to-checkpoint wiring, durable provisioning/rotation, advisory
 cleanup/saturation and process crash proof remain separate. No broker
 ACK, deletion, automatic topology rotation or live migration/ACL
 change is introduced.
+
+
+## Rust recovery checkpoint integration (#224)
+
+The scoped recovery worker now binds the actual retained advisory
+sequence to private RetainedEvidence alongside the source event
+sequence, canonical envelope and administrator-approved incarnation.
+ScopedRecovery::resolve uses only InboxRepository::resolve_checkpointed
+for authenticated discovery evidence. It does not use the older
+uncheckpointed resolution primitive, which remains a lower-level
+isolated repository contract. The terminal result and cursor commit
+together, and an exact historical replay returns Duplicate.
+
+ScopedRecovery::next_advisory checks the reviewed broker incarnation,
+repository scope, actual database marker and enrolled checkpoint pin.
+It reads the next contiguous sequence from durable state with checked
+arithmetic. The returned sequence is not a reservation: the resolving
+transaction rechecks the cursor. Missing broker evidence cannot advance
+it. The real combined fixture explicitly enrolls both tenant cursors,
+rejects missing enrollment, mismatched pins and wrong tenant pools,
+resolves a missing outcome and preserves an already-applied outcome,
+and constructs a fresh worker to verify restart from sequence two
+without additional effects or journal entries.
+
+This tests a fresh worker instance, not a killed operating-system
+process. Trusted owner SQL in the isolated test deliberately tampers
+with the pin to verify refusal; production enrollment and rotation are
+not implemented. The worker has no broker ACK/delete/requeue authority.
+No live migration, dependency or operational grants are introduced.
+Bounded retention, topology rotation and actual process-crash proof
+remain separate.
