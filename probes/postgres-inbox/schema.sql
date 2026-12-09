@@ -208,3 +208,101 @@ BEGIN
 END;
 $body$;
 REVOKE ALL ON FUNCTION identity.resolve_exhausted(uuid,text,uuid,bytea,bigint) FROM PUBLIC;
+
+
+-- Owner-enrolled recovery cursor. No implicit initialization or rotation.
+-- Creation markers are opaque, exact administrator-reviewed values.
+CREATE TABLE identity.recovery_checkpoint (
+    organization_id uuid NOT NULL REFERENCES r_suite.organization_identity(organization_id),
+    consumer text COLLATE "C" NOT NULL CHECK (
+        octet_length(consumer) BETWEEN 1 AND 48
+        AND consumer ~ '^[a-z][a-z0-9]*(-[a-z0-9]+)*$'),
+    events_created text COLLATE "C" NOT NULL CHECK (
+        octet_length(events_created) BETWEEN 20 AND 64),
+    exhaustion_created text COLLATE "C" NOT NULL CHECK (
+        octet_length(exhaustion_created) BETWEEN 20 AND 64),
+    consumer_created text COLLATE "C" NOT NULL CHECK (
+        octet_length(consumer_created) BETWEEN 20 AND 64),
+    last_advisory bigint NOT NULL DEFAULT 0 CHECK (last_advisory >= 0),
+    PRIMARY KEY (organization_id,consumer)
+);
+REVOKE ALL ON identity.recovery_checkpoint FROM PUBLIC;
+
+-- Append-only through the reviewed routine. Retain the original evidence
+-- for exact historical replays rather than treating every older seq as safe.
+CREATE TABLE identity.recovery_journal (
+    organization_id uuid NOT NULL,
+    consumer text COLLATE "C" NOT NULL,
+    advisory_sequence bigint NOT NULL CHECK (advisory_sequence > 0),
+    event_id uuid NOT NULL CHECK (event_id <> '00000000-0000-0000-0000-000000000000'),
+    stream_sequence bigint NOT NULL CHECK (stream_sequence > 0),
+    frame bytea NOT NULL CHECK (octet_length(frame) BETWEEN 53 AND 65636),
+    outcome text COLLATE "C" NOT NULL CHECK (outcome IN ('stored','applied','quarantined')),
+    resolved_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (organization_id,consumer,advisory_sequence),
+    FOREIGN KEY (organization_id,consumer)
+        REFERENCES identity.recovery_checkpoint(organization_id,consumer)
+);
+REVOKE ALL ON identity.recovery_journal FROM PUBLIC;
+
+-- Lock ordering: checkpoint row first, then terminal event key. Callers
+-- must not acquire an event lock first and later enter this routine.
+CREATE FUNCTION identity.resolve_checkpointed(
+    p_org uuid,p_consumer text,p_event uuid,p_frame bytea,p_sequence bigint,
+    p_advisory bigint,p_events_created text,p_exhaustion_created text,p_consumer_created text
+) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    cursor_row identity.recovery_checkpoint%ROWTYPE;
+    entry identity.recovery_journal%ROWTYPE;
+    outcome text;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'checkpoint requires read committed' USING ERRCODE='25000';
+    END IF;
+    IF p_advisory IS NULL OR p_advisory <= 0 THEN
+        RAISE EXCEPTION 'invalid advisory sequence' USING ERRCODE='23514';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity
+                   WHERE singleton AND organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign recovery scope' USING ERRCODE='23503';
+    END IF;
+    SELECT c.* INTO cursor_row FROM identity.recovery_checkpoint c
+        WHERE c.organization_id=p_org AND c.consumer=p_consumer FOR UPDATE;
+    IF NOT FOUND OR cursor_row.events_created IS DISTINCT FROM p_events_created
+       OR cursor_row.exhaustion_created IS DISTINCT FROM p_exhaustion_created
+       OR cursor_row.consumer_created IS DISTINCT FROM p_consumer_created THEN
+        RAISE EXCEPTION 'recovery checkpoint not enrolled or pin mismatch' USING ERRCODE='55000';
+    END IF;
+    IF p_advisory <= cursor_row.last_advisory THEN
+        SELECT j.* INTO entry FROM identity.recovery_journal j
+            WHERE j.organization_id=p_org AND j.consumer=p_consumer
+                AND j.advisory_sequence=p_advisory;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'missing recovery journal evidence' USING ERRCODE='55000';
+        END IF;
+        IF entry.event_id IS DISTINCT FROM p_event OR entry.frame IS DISTINCT FROM p_frame
+           OR entry.stream_sequence IS DISTINCT FROM p_sequence THEN
+            RAISE EXCEPTION 'recovery advisory collision' USING ERRCODE='23505';
+        END IF;
+        outcome := identity.reconcile_inbox(p_org,p_consumer,p_event,p_frame,p_sequence);
+        IF (entry.outcome='applied' AND outcome<>'applied')
+           OR (entry.outcome IN ('stored','quarantined') AND outcome<>'quarantined') THEN
+            RAISE EXCEPTION 'recovery terminal evidence drift' USING ERRCODE='55000';
+        END IF;
+        RETURN 'duplicate';
+    END IF;
+    -- The preceding branch also protects bigint max from overflow.
+    IF p_advisory - 1 <> cursor_row.last_advisory THEN
+        RAISE EXCEPTION 'recovery advisory gap' USING ERRCODE='55000';
+    END IF;
+    outcome := identity.resolve_exhausted(p_org,p_consumer,p_event,p_frame,p_sequence);
+    INSERT INTO identity.recovery_journal(
+        organization_id,consumer,advisory_sequence,event_id,stream_sequence,frame,outcome)
+        VALUES(p_org,p_consumer,p_advisory,p_event,p_sequence,p_frame,outcome);
+    UPDATE identity.recovery_checkpoint SET last_advisory=p_advisory
+        WHERE organization_id=p_org AND consumer=p_consumer;
+    RETURN outcome;
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.resolve_checkpointed(uuid,text,uuid,bytea,bigint,bigint,text,text,text) FROM PUBLIC;
