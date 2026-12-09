@@ -9,14 +9,14 @@ mod repository;
 mod coordinator;
 
 use async_nats::ConnectOptions;
-use consumer::{Delivery, ScopedConsumer};
+use consumer::{Delivery, RetryDeliveryError, ScopedConsumer};
 use coordinator::{commit_delivery, quarantine_delivery, ProcessError};
 use producer::ScopedProducer;
 use repository::{Disposition, EffectFuture, InboxError, InboxRepository, QuarantineDisposition};
 use r_suite_messaging::retry::FailureKind;
 use r_suite_messaging::{Application, EventEnvelope, EventId, EventKind, EventScope, EventVersion, OrganizationId};
 use sqlx::{postgres::PgPoolOptions, PgConnection, PgPool};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn scope(org: u8) -> EventScope {
     EventScope::new(OrganizationId::new([org; 16]).unwrap(), Application::Identity)
@@ -38,7 +38,7 @@ async fn connect(port: u16, user: &str) -> async_nats::Client {
 }
 
 async fn next(consumer: &mut ScopedConsumer) -> Delivery {
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(Duration::from_secs(18), async {
         loop {
             if let Some(delivery) = consumer.pull().await.unwrap() {
                 return delivery;
@@ -177,13 +177,39 @@ async fn real_commit_before_ack_and_redelivery() {
 
     let poison_b = event(b, 41);
     assert_eq!(producer_b.publish(&poison_b).await.unwrap().sequence(), 2);
-    for attempt in 1..=4 {
-        let delivery = next(&mut consumer_b).await;
+    let mut delivery = next(&mut consumer_b).await;
+    for (attempt, delay) in [(1, 1), (2, 2), (3, 4), (4, 8)] {
         assert_eq!(delivery.delivery_count(), attempt);
-        assert_eq!(quarantine_delivery(&repo_b, &other, delivery, FailureKind::Transient).await.unwrap_err(),
-            ProcessError::Inbox(InboxError::InvalidTerminalDecision));
+        assert_eq!(delivery.stream_sequence(), 2);
+        assert_eq!(delivery.envelope().encode(), poison_b.encode());
+        // A terminal classification cannot emit a NAK; the caller retains
+        // the original delivery to choose its durable terminal path.
+        delivery = match delivery.retry(FailureKind::Permanent).await.unwrap_err() {
+            RetryDeliveryError::NotRetryable(original) => original,
+            other => panic!("unexpected retry rejection: {other:?}"),
+        };
+        let started = Instant::now();
+        let kind = if attempt == 2 { FailureKind::CommitUncertain } else { FailureKind::Transient };
+        assert_eq!(delivery.retry(kind).await.unwrap(), Duration::from_secs(delay));
+        delivery = next(&mut consumer_b).await;
+        assert!(started.elapsed() >= Duration::from_millis(delay * 1000 - 150),
+            "broker delivered before requested delay: {:?}", started.elapsed());
+        assert_eq!(state(&other).await, (1, 1));
+        let quarantined: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.event_quarantine")
+            .fetch_one(&other).await.unwrap();
+        assert_eq!(quarantined, 0);
     }
-    let final_delivery = next(&mut consumer_b).await;
+    assert_eq!(delivery.delivery_count(), 5);
+    assert_eq!(delivery.stream_sequence(), 2);
+    assert_eq!(delivery.envelope().encode(), poison_b.encode());
+    let delivery = match delivery.retry(FailureKind::CommitUncertain).await.unwrap_err() {
+        RetryDeliveryError::NotRetryable(original) => original,
+        other => panic!("unexpected reconciliation rejection: {other:?}"),
+    };
+    let final_delivery = match delivery.retry(FailureKind::Transient).await.unwrap_err() {
+        RetryDeliveryError::NotRetryable(original) => original,
+        other => panic!("unexpected exhaustion rejection: {other:?}"),
+    };
     assert_eq!(final_delivery.delivery_count(), 5);
     let pending = quarantine_delivery(&repo_b, &other, final_delivery, FailureKind::Transient).await.unwrap();
     assert_eq!(pending.receipt().disposition(), QuarantineDisposition::Stored);
