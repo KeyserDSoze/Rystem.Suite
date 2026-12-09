@@ -105,6 +105,10 @@ impl InboxRepository {
             match status.as_str() {
                 "new" => {
                     handler(&mut *tx).await?;
+                    // A swallowed database error may leave the transaction
+                    // aborted; PostgreSQL COMMIT could then mean ROLLBACK.
+                    sqlx::query("SELECT 1").execute(&mut *tx).await
+                        .map_err(|_| InboxError::Storage)?;
                     Ok(Disposition::Applied)
                 }
                 "duplicate" => Ok(Disposition::Duplicate),
