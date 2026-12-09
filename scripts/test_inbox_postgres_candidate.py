@@ -286,6 +286,97 @@ def exhaustion_resolution_contract(f):
 
 
 
+
+PIN = ("2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z", "2026-01-01T00:00:02Z")
+
+
+def checkpoint(org, number, advisory, consumer="checkpoint-projection",
+               payload=b"fixture", sequence=42, pin=PIN):
+    return (f"identity.resolve_checkpointed('{org}','{consumer}','{event_id(number)}',"
+            f"decode('{envelope(org, number, payload).hex()}','hex'),{sequence},{advisory},"
+            + ",".join(f"'{value}'" for value in pin) + ")")
+
+
+def checkpoint_contract(f):
+    a, b = "outbox_a", "outbox_b"
+    first = checkpoint(ORG_A, 101, 1)
+    f.sql(a, "SELECT " + first + ";", fail="55000")
+    for db, org in ((a, ORG_A), (b, ORG_B)):
+        f.sql(db, f"INSERT INTO identity.recovery_checkpoint(organization_id,consumer,"
+              f"events_created,exhaustion_created,consumer_created) VALUES "
+              f"('{org}','checkpoint-projection','{PIN[0]}','{PIN[1]}','{PIN[2]}');")
+
+    def progress(db):
+        return f.sql(db, "SELECT last_advisory FROM identity.recovery_checkpoint;")
+
+    def journal(db):
+        return f.sql(db, "SELECT count(*) FROM identity.recovery_journal;")
+
+    assert f.sql(a, "BEGIN; SELECT " + first + "; ROLLBACK;") == "stored"
+    assert (progress(a), journal(a)) == ("0", "0")
+    assert f.sql(a, "SELECT " + reconcile(ORG_A, 101, consumer="checkpoint-projection") + ";") == "missing"
+    f.sql(a, "SELECT " + checkpoint(ORG_A, 102, 2) + ";", fail="55000")
+    f.sql(a, "SELECT " + checkpoint(ORG_A, 101, 0) + ";", fail="23514")
+    f.sql(a, "SELECT " + checkpoint(ORG_A, 101, 1, pin=(*PIN[:2], "2026-02-01T00:00:02Z")) + ";", fail="55000")
+    f.sql(a, "SELECT " + checkpoint(ORG_B, 101, 1) + ";", fail="23503")
+    assert (progress(a), journal(a)) == ("0", "0")
+    assert f.sql(a, "SELECT " + first + ";") == "stored"
+    assert f.sql(a, "SELECT " + first + ";") == "duplicate"
+    f.sql(a, "SELECT " + checkpoint(ORG_A, 101, 1, payload=b"changed") + ";", fail="23505")
+    f.sql(a, "SELECT " + checkpoint(ORG_A, 101, 1, sequence=43) + ";", fail="23505")
+    f.sql(a, "SELECT " + checkpoint(ORG_A, 103, 1) + ";", fail="23505")
+
+    assert f.sql(a, "SELECT " + register(ORG_A, 102, consumer="checkpoint-projection") + ";") == "new"
+    assert f.sql(a, "SELECT " + checkpoint(ORG_A, 102, 2) + ";") == "applied"
+    assert f.sql(a, "SELECT " + first + ";") == "duplicate"
+    assert (progress(a), journal(a)) == ("2", "2")
+    assert f.sql(b, "SELECT " + checkpoint(ORG_B, 101, 1) + ";") == "stored"
+    assert (progress(b), journal(b)) == ("1", "1")
+    assert f.sql(a, "SELECT outcome FROM identity.recovery_journal ORDER BY advisory_sequence;") == "stored\napplied"
+    f.sql(a, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT " + first + ";", fail="25000")
+    for role in ("outbox_a_writer", "outbox_a_relay"):
+        for statement in ("SELECT * FROM identity.recovery_checkpoint;",
+                          "SELECT * FROM identity.recovery_journal;",
+                          "SELECT " + first + ";"):
+            f.sql(a, statement, role=role, fail="42501")
+
+    # Same sequence contends on the actual checkpoint row; rollback allows
+    # takeover, commit yields an exact duplicate without another journal row.
+    for seq, number, end in ((3, 103, "COMMIT"), (4, 104, "ROLLBACK")):
+        call = checkpoint(ORG_A, number, seq)
+        proc = subprocess.Popen(f.command(a), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, bufsize=1)
+        try:
+            proc.stdin.write(f"BEGIN; SET LOCAL statement_timeout='10s'; SELECT {call};\n")
+            proc.stdin.flush()
+            assert select.select([proc.stdout], [], [], 10)[0]
+            assert proc.stdout.readline().strip() == "stored"
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                second = pool.submit(f.sql, a, "SET application_name='checkpoint-contender'; "
+                                     f"SET statement_timeout='10s'; SELECT {call};")
+                try:
+                    for _ in range(50):
+                        if f.sql(a, """SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                            WHERE application_name='checkpoint-contender' AND wait_event_type='Lock');""") == "t":
+                            break
+                        assert not second.done()
+                        time.sleep(0.1)
+                    else:
+                        raise AssertionError("checkpoint contender did not wait")
+                finally:
+                    proc.stdin.write(end + ";\n\\q\n")
+                    proc.stdin.flush()
+                assert proc.wait(timeout=10) == 0, proc.stderr.read()
+                assert second.result(timeout=15) == ("duplicate" if end == "COMMIT" else "stored")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+        assert (progress(a), journal(a)) == (str(seq), str(seq))
+    print("Atomic incarnation-bound checkpoint, exact replay and concurrent progress verified.")
+
+
+
 def rust_contract(f):
     with tempfile.TemporaryDirectory(prefix="rsuite-inbox-repository-") as directory:
         workspace = Path(directory)
@@ -338,6 +429,7 @@ def main():
         quarantine_contract(f)
         reconciliation_contract(f)
         exhaustion_resolution_contract(f)
+        checkpoint_contract(f)
         rust_contract(f)
     finally:
         subprocess.run(["docker", "rm", "-f", "-v", cid], check=False,
