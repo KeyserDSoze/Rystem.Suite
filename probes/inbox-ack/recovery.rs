@@ -12,21 +12,48 @@ const ADVISORY: &str = "$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.EVENTS.IDENTI
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryError {
     InvalidEvidence,
+    IncarnationMismatch,
     Unavailable,
     Inbox(InboxError),
 }
 
-/// Construct with the trusted account's authenticated GET-only client.
-/// Stream creation/deletion and incarnation validation are admin concerns.
+/// Exact server creation identities recorded by a trusted administrator.
+/// Never derive the expected pin from untrusted discovery responses.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Incarnation {
+    events: String,
+    exhaustion: String,
+    consumer: String,
+}
+
+impl Incarnation {
+    pub fn new(events: &str, exhaustion: &str, consumer: &str) -> Result<Self, RecoveryError> {
+        if [events, exhaustion, consumer].iter().any(|value|
+            !(20..=64).contains(&value.len()) || !value.is_ascii()
+            || !value.ends_with('Z') || !value.contains('T'))
+        {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        Ok(Self {
+            events: events.to_owned(), exhaustion: exhaustion.to_owned(),
+            consumer: consumer.to_owned(),
+        })
+    }
+}
+
+/// Construct with the trusted account's authenticated read-only client and
+/// administrator pin. Topology replacement must be serialized externally.
 pub struct ScopedRecovery {
     client: Client,
     scope: EventScope,
+    pin: Incarnation,
 }
 
 /// Only discovery can construct evidence. It confers no ACK authority.
 pub struct RetainedEvidence {
     envelope: EventEnvelope,
     sequence: u64,
+    pin: Incarnation,
 }
 
 impl fmt::Debug for RetainedEvidence {
@@ -39,26 +66,22 @@ impl RetainedEvidence {
     pub fn sequence(&self) -> u64 { self.sequence }
     pub fn envelope(&self) -> &EventEnvelope { &self.envelope }
 
-    pub async fn resolve(&self, repo: &InboxRepository, pool: &PgPool)
-        -> Result<ExhaustionResolution, RecoveryError>
-    {
-        if repo.consumer() != "identity" {
-            return Err(RecoveryError::InvalidEvidence);
-        }
-        repo.resolve_exhausted(pool, &self.envelope.subject(), &self.envelope.encode(), self.sequence)
-            .await.map_err(RecoveryError::Inbox)
-    }
+
 }
 
 impl ScopedRecovery {
-    pub fn new(client: Client, scope: EventScope) -> Result<Self, RecoveryError> {
+    pub fn new(client: Client, scope: EventScope, pin: Incarnation) -> Result<Self, RecoveryError> {
         if scope.application() != Application::Identity {
             return Err(RecoveryError::InvalidEvidence);
         }
-        Ok(Self { client, scope })
+        Ok(Self { client, scope, pin })
     }
 
     pub async fn discover(&self, advisory_sequence: u64) -> Result<RetainedEvidence, RecoveryError> {
+        if advisory_sequence == 0 || advisory_sequence > i64::MAX as u64 {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        self.verify_incarnation().await?;
         let (subject, body) = self.retained("EXHAUSTION", advisory_sequence, 4096).await?;
         let advisory: Value = serde_json::from_slice(&body).map_err(|_| RecoveryError::InvalidEvidence)?;
         if subject != ADVISORY
@@ -76,7 +99,49 @@ impl ScopedRecovery {
         if envelope.scope() != self.scope || envelope.encode() != frame {
             return Err(RecoveryError::InvalidEvidence);
         }
-        Ok(RetainedEvidence { envelope, sequence })
+        self.verify_incarnation().await?;
+        Ok(RetainedEvidence { envelope, sequence, pin: self.pin.clone() })
+    }
+
+    pub async fn resolve(&self, evidence: &RetainedEvidence, repo: &InboxRepository, pool: &PgPool)
+        -> Result<ExhaustionResolution, RecoveryError>
+    {
+        if evidence.pin != self.pin || evidence.envelope.scope() != self.scope {
+            return Err(RecoveryError::IncarnationMismatch);
+        }
+        if repo.consumer() != "identity" {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        self.verify_incarnation().await?;
+        repo.resolve_exhausted(pool, &evidence.envelope.subject(), &evidence.envelope.encode(), evidence.sequence)
+            .await.map_err(RecoveryError::Inbox)
+    }
+
+    async fn verify_incarnation(&self) -> Result<(), RecoveryError> {
+        let events = self.request("$JS.API.STREAM.INFO.EVENTS", b"{}".to_vec()).await?;
+        let exhaustion = self.request("$JS.API.STREAM.INFO.EXHAUSTION", b"{}".to_vec()).await?;
+        let consumer = self.request("$JS.API.CONSUMER.INFO.EVENTS.IDENTITY", b"{}".to_vec()).await?;
+        let organization = self.scope.organization();
+        let org = organization.as_bytes();
+        let org_hex: String = org.iter().map(|b| format!("{b:02x}")).collect();
+        let filter = format!("rsuite.events.v1.{org_hex}.identity.*.*");
+        if events["created"].as_str() != Some(self.pin.events.as_str())
+            || exhaustion["created"].as_str() != Some(self.pin.exhaustion.as_str())
+            || consumer["created"].as_str() != Some(self.pin.consumer.as_str())
+            || events["config"]["name"].as_str() != Some("EVENTS")
+            || exhaustion["config"]["name"].as_str() != Some("EXHAUSTION")
+            || events["config"]["subjects"] != json!([filter])
+            || exhaustion["config"]["subjects"] != json!([ADVISORY])
+            || consumer["stream_name"].as_str() != Some("EVENTS")
+            || consumer["name"].as_str() != Some("IDENTITY")
+            || consumer["config"]["durable_name"].as_str() != Some("IDENTITY")
+            || consumer["config"]["filter_subject"].as_str() != Some(filter.as_str())
+            || consumer["config"]["max_deliver"].as_u64() != Some(5)
+            || consumer["config"]["ack_policy"].as_str() != Some("explicit")
+        {
+            return Err(RecoveryError::IncarnationMismatch);
+        }
+        Ok(())
     }
 
     async fn retained(&self, stream: &'static str, sequence: u64, limit: usize)
@@ -85,24 +150,9 @@ impl ScopedRecovery {
         if sequence == 0 || sequence > i64::MAX as u64 {
             return Err(RecoveryError::InvalidEvidence);
         }
-        let inbox = self.client.new_inbox();
         let body = serde_json::to_vec(&json!({"seq": sequence}))
             .map_err(|_| RecoveryError::InvalidEvidence)?;
-        let response = tokio::time::timeout(Duration::from_secs(3),
-            self.client.send_request(format!("$JS.API.STREAM.MSG.GET.{stream}"),
-                Request::new().inbox(inbox.clone()).payload(body.into())))
-            .await.map_err(|_| RecoveryError::Unavailable)?
-            .map_err(|_| RecoveryError::Unavailable)?;
-        if response.subject.as_str() != inbox || response.status.is_some()
-            || response.reply.is_some() || response.payload.len() > 128 * 1024
-        {
-            return Err(RecoveryError::InvalidEvidence);
-        }
-        let value: Value = serde_json::from_slice(&response.payload)
-            .map_err(|_| RecoveryError::InvalidEvidence)?;
-        if value.get("error").is_some() {
-            return Err(RecoveryError::Unavailable);
-        }
+        let value = self.request(&format!("$JS.API.STREAM.MSG.GET.{stream}"), body).await?;
         let message = value.get("message").ok_or(RecoveryError::InvalidEvidence)?;
         if message["seq"].as_u64() != Some(sequence) {
             return Err(RecoveryError::InvalidEvidence);
@@ -118,4 +168,25 @@ impl ScopedRecovery {
         }
         Ok((subject.to_owned(), bytes))
     }
+
+    async fn request(&self, subject: &str, body: Vec<u8>) -> Result<Value, RecoveryError> {
+        let inbox = self.client.new_inbox();
+        let response = tokio::time::timeout(Duration::from_secs(3),
+            self.client.send_request(subject.to_owned(),
+                Request::new().inbox(inbox.clone()).payload(body.into())))
+            .await.map_err(|_| RecoveryError::Unavailable)?
+            .map_err(|_| RecoveryError::Unavailable)?;
+        if response.subject.as_str() != inbox || response.status.is_some()
+            || response.reply.is_some() || response.payload.len() > 128 * 1024
+        {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        let value: Value = serde_json::from_slice(&response.payload)
+            .map_err(|_| RecoveryError::InvalidEvidence)?;
+        if value.get("error").is_some() {
+            return Err(RecoveryError::Unavailable);
+        }
+        Ok(value)
+    }
+
 }
