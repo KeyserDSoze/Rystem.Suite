@@ -532,3 +532,32 @@ dependency graph is unchanged except for one local test dependency
 edge in a disposable checkout. No production schema, manifest or lock
 is modified. A receipt can inform a later ACK boundary but is not
 itself an acknowledgement.
+
+
+## Combined PostgreSQL inbox / JetStream commit-before-ACK (#212)
+
+The isolated coordinator accepts an actual scoped delivery, a trusted
+DB-local handler and the inbox repository bound to the fixture durable
+IDENTITY (receipt consumer name identity). A different consumer binding
+is rejected before any transaction. It invokes the inbox repository
+with the delivery's canonical subject/frame; only a successfully
+committed receipt matching the actual delivery scope, event ID and
+consumer yields a private PendingAck handle. A confirmed ACK consumes
+that handle. Dropping it performs no acknowledgement; transaction
+errors return no handle and leave the delivery unacknowledged.
+
+The combined fixture uses actual PostgreSQL and JetStream with two
+isolated tenant databases and NATS accounts. It rejects a wrong tenant
+database, rolls back a failed handler, commits the next delivery,
+drops the ACK handle (simulated commit/ACK crash window), then confirms
+the redelivered duplicate without invoking the handler. It also tests
+a mismatched consumer binding and identical event IDs in independent
+tenant databases, counts exact durable effects/receipts, and verifies
+broker ACK floors and no pending messages. The combined fixture lock
+adds only local Tokio and PostgreSQL facade test dependency edges;
+external package records must be unchanged. The production workspace
+manifest and lock, schema and roles remain unchanged. This is not a
+process-kill test, a guarantee of external effects, a production pool
+authorization boundary, or the final retry/DLQ policy. The existing
+low-level candidate consumer still exposes its ACK method; callers
+must use the coordinator for this transaction contract.
