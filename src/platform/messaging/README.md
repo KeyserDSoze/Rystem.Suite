@@ -945,3 +945,38 @@ not implemented. The worker has no broker ACK/delete/requeue authority.
 No live migration, dependency or operational grants are introduced.
 Bounded retention, topology rotation and actual process-crash proof
 remain separate.
+
+
+## Actual recovery process crash window (#225)
+
+ScopedRecovery::recover_next performs a single bounded recovery step:
+read the durable next advisory, discover the exact retained evidence,
+and resolve through the atomic checkpoint transaction. It keeps no
+in-memory cursor and never ACKs or mutates the broker. Missing evidence
+returns an error without advancing progress; competing workers still
+rely on the checkpoint row and exact replay journal.
+
+The Linux combined fixture exhausts a second real event in tenant A's
+remaining source stream slot. A separately compiled Rust test
+executable is launched directly as a child (not killed through Cargo).
+A fixture-only AFTER UPDATE trigger blocks the transaction after the
+checkpoint update on a held PostgreSQL advisory lock. The parent
+observes an actual backend lock wait, sends SIGKILL to the child,
+releases the barrier, waits for the database connection to disappear
+and checks the original cursor, journal, quarantine and effect count.
+The backend may notice socket loss only after the lock is released;
+no client COMMIT can follow the killed process.
+
+A new child then runs the same recovery step, writes a fixture marker
+only after successful commit, and is killed while waiting. A third
+fresh process resumes from the next committed sequence, verifies the
+exact historical duplicate and refuses to advance on missing evidence.
+The fixture checks exactly one new journal/quarantine row, unchanged
+application effects, unaffected tenant B and retained broker evidence.
+The trigger and marker are fixture-only, not production fault hooks.
+
+This proof covers worker process death around PostgreSQL commit, not
+database/broker host failure, power loss, arbitrary network partitions,
+administrative replacement races or production enrollment. Topology
+rotation, bounded retention and operational privileges remain separate.
+No live migration, dependency or operational configuration is changed.
