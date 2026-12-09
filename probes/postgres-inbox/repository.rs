@@ -40,6 +40,15 @@ pub enum ExhaustionResolution {
     Stored,
 }
 
+/// Outcome of an atomic terminal decision and advisory cursor commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointResolution {
+    Stored,
+    AlreadyApplied,
+    AlreadyQuarantined,
+    Duplicate,
+}
+
 pub type EffectFuture<'a> = Pin<Box<dyn Future<Output = Result<(), InboxError>> + Send + 'a>>;
 
 /// A trusted caller supplies a DB-local handler and authenticated pool.
@@ -267,6 +276,75 @@ impl InboxRepository {
                 "stored" => Ok(ExhaustionResolution::Stored),
                 "applied" => Ok(ExhaustionResolution::AlreadyApplied),
                 "quarantined" => Ok(ExhaustionResolution::AlreadyQuarantined),
+                _ => Err(InboxError::Storage),
+            }
+        }.await;
+        let outcome = match result {
+            Ok(value) => value,
+            Err(error) => {
+                tx.rollback().await.map_err(|_| InboxError::Storage)?;
+                return Err(error);
+            }
+        };
+        tx.commit().await.map_err(|_| InboxError::Storage)?;
+        Ok(outcome)
+    }
+
+    /// Observe the next contiguous advisory from an explicitly enrolled
+    /// checkpoint. This is not a reservation; resolution rechecks the row.
+    pub async fn next_advisory(
+        &self, pool: &PgPool, pin: [&str; 3],
+    ) -> Result<u64, InboxError> {
+        let mut tx = pool.begin().await.map_err(|_| InboxError::Storage)?;
+        let result = async {
+            self.verify_marker(&mut tx).await?;
+            let cursor: Option<i64> = sqlx::query_scalar(
+                "SELECT last_advisory FROM identity.recovery_checkpoint
+                 WHERE organization_id=$1::uuid AND consumer=$2
+                   AND events_created=$3 AND exhaustion_created=$4 AND consumer_created=$5",
+            ).bind(&self.organization).bind(self.consumer.as_str())
+                .bind(pin[0]).bind(pin[1]).bind(pin[2])
+                .fetch_optional(&mut *tx).await.map_err(|_| InboxError::Storage)?;
+            let next = cursor.and_then(|n| n.checked_add(1)).filter(|n| *n > 0)
+                .ok_or(InboxError::TerminalConflict)?;
+            Ok(next as u64)
+        }.await;
+        let next = match result {
+            Ok(value) => value,
+            Err(error) => {
+                tx.rollback().await.map_err(|_| InboxError::Storage)?;
+                return Err(error);
+            }
+        };
+        tx.commit().await.map_err(|_| InboxError::Storage)?;
+        Ok(next)
+    }
+
+    /// Commit the terminal outcome and exact advisory journal together.
+    /// The caller must attest the broker evidence and expected incarnation.
+    pub async fn resolve_checkpointed(
+        &self, pool: &PgPool, subject: &str, frame: &[u8],
+        stream_sequence: u64, advisory_sequence: u64, pin: [&str; 3],
+    ) -> Result<CheckpointResolution, InboxError> {
+        let sequence = i64::try_from(stream_sequence).ok().filter(|n| *n > 0)
+            .ok_or(InboxError::InvalidTerminalDecision)?;
+        let advisory = i64::try_from(advisory_sequence).ok().filter(|n| *n > 0)
+            .ok_or(InboxError::InvalidTerminalDecision)?;
+        let event = self.validate_frame(subject, frame)?;
+        let mut tx = pool.begin().await.map_err(|_| InboxError::Storage)?;
+        let result = async {
+            self.verify_marker(&mut tx).await?;
+            let status: String = sqlx::query_scalar(
+                "SELECT identity.resolve_checkpointed($1::uuid,$2,$3::uuid,$4,$5,$6,$7,$8,$9)",
+            ).bind(&self.organization).bind(self.consumer.as_str())
+                .bind(uuid(event.id().as_bytes())).bind(frame).bind(sequence)
+                .bind(advisory).bind(pin[0]).bind(pin[1]).bind(pin[2])
+                .fetch_one(&mut *tx).await.map_err(registration_error)?;
+            match status.as_str() {
+                "stored" => Ok(CheckpointResolution::Stored),
+                "applied" => Ok(CheckpointResolution::AlreadyApplied),
+                "quarantined" => Ok(CheckpointResolution::AlreadyQuarantined),
+                "duplicate" => Ok(CheckpointResolution::Duplicate),
                 _ => Err(InboxError::Storage),
             }
         }.await;
