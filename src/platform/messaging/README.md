@@ -628,3 +628,34 @@ quarantine receipt integration and confirmed terminal ACK. Invalid
 raw frames and exhausted broker deliveries that never reach this
 routine require a separate recovery path. No operational migration
 or dependency changes are introduced.
+
+
+### SQL candidate correction (#214)
+
+The first quarantine schema failed to load with SQLSTATE 42601 due
+to a malformed text replacement at the consumer regex anchor. The
+corrected source contains exactly one inbox registration routine,
+one quarantine registration routine and the shared key lock. Both
+terminal routines check the opposite table after acquiring the lock.
+The real PostgreSQL and combined broker contracts must pass again.
+
+## Rust quarantine commit receipt (#215)
+
+The candidate InboxRepository exposes quarantine alongside process.
+It accepts only a Quarantine action derived from the typed delivery
+attempt and failure policy; retry and uncertain-commit reconciliation
+are rejected. Positive stream sequence must fit PostgreSQL bigint.
+Both paths validate the canonical envelope, subject, trusted scope
+and actual database organization marker. Unique violations map to
+Collision; opposing terminal outcomes map to TerminalConflict.
+Quarantine never invokes the domain handler. It returns a private
+QuarantineReceipt only after commit, distinguishing Stored from
+Duplicate, retaining scoped event identity, consumer and stream
+sequence; debug output hides those values and the payload. Original
+reason and attempt remain in the SQL row, not overwritten by retry.
+
+Broker sequence and attempt are still trusted inputs to this
+repository, not authenticated by it. A future coordinator must bind
+them to the actual delivery before a terminal acknowledgement.
+No malformed-frame recovery, delayed NAK, exhaustion reconciler,
+production grant or operational migration is included.
