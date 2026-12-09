@@ -2,10 +2,16 @@
 """Real isolated inbox transaction and duplicate-effect contract (#210)."""
 from concurrent.futures import ThreadPoolExecutor
 import select
+import os
+import shutil
+from pathlib import Path
+import tempfile
+import tomllib
 import subprocess
 import time
 
 from test_outbox_postgres_candidate import Fixture, ROOT, ORG_A, ORG_B, envelope, event_id
+from probe_webauthn import archive_checkout, sha256
 
 
 def register(org, number, consumer="settings-projection", payload=b"fixture"):
@@ -95,10 +101,44 @@ def contract(f):
     print("Atomic inbox rollback, replay, collision, handler isolation and concurrent single effect verified.")
 
 
+def rust_contract(f):
+    with tempfile.TemporaryDirectory(prefix="rsuite-inbox-repository-") as directory:
+        workspace = Path(directory)
+        archive_checkout(ROOT, workspace)
+        manifest = workspace / "src/platform/postgres/Cargo.toml"
+        original = manifest.read_bytes()
+        assert "dev-dependencies" not in tomllib.loads(original.decode())
+        manifest.write_bytes(original + b'\n[dev-dependencies]\nr-suite-messaging = { path = "../messaging" }\n')
+        lock = workspace / "Cargo.lock"
+        baseline = lock.read_bytes()
+        subprocess.run(["cargo", "metadata", "--format-version", "1"],
+                       cwd=workspace, stdout=subprocess.DEVNULL, check=True, timeout=180)
+        derived = lock.read_bytes()
+        before, after = (tomllib.loads(data.decode()) for data in (baseline, derived))
+        local = next(p for p in before["package"] if p["name"] == "r-suite-postgres")
+        local["dependencies"] = sorted([*local["dependencies"], "r-suite-messaging"])
+        assert before == after, "candidate lock changed beyond local test edge"
+        tests = workspace / "src/platform/postgres/tests"
+        shutil.copyfile(ROOT / "probes/postgres-inbox/contract.rs", tests / "inbox_repository_candidate.rs")
+        target = tests / "inbox_repository_candidate"
+        target.mkdir()
+        implementation = ROOT / "probes/postgres-inbox/repository.rs"
+        if implementation.exists():
+            shutil.copyfile(implementation, target / "repository.rs")
+        port = subprocess.check_output(["docker", "port", f.cid, "5432/tcp"], text=True).strip().rsplit(":", 1)[1]
+        subprocess.run(["cargo", "test", "--locked", "-p", "r-suite-postgres", "--test",
+                        "inbox_repository_candidate"], cwd=workspace, check=True, timeout=600,
+                       env={**os.environ, "RSUITE_INBOX_FIXTURE_PORT": port})
+        assert lock.read_bytes() == derived
+        assert (ROOT / "Cargo.lock").read_bytes() == baseline
+        assert (ROOT / "src/platform/postgres/Cargo.toml").read_bytes() == original
+        print(f"Real Rust inbox commit receipt and unchanged external graph verified: {sha256(derived)}", flush=True)
+
+
 def main():
     cid = subprocess.check_output(
         ["docker", "run", "--rm", "-d", "-e", "POSTGRES_PASSWORD=fixture-outbox-bootstrap",
-         "postgres:17.12-alpine"], text=True).strip()
+         "-p", "127.0.0.1::5432", "postgres:17.12-alpine"], text=True).strip()
     try:
         for _ in range(30):
             if subprocess.run(["docker", "exec", cid, "pg_isready", "-h", "127.0.0.1"],
@@ -110,6 +150,7 @@ def main():
         f = Fixture(cid)
         f.bootstrap()
         contract(f)
+        rust_contract(f)
     finally:
         subprocess.run(["docker", "rm", "-f", "-v", cid], check=False,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
