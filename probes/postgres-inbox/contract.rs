@@ -233,3 +233,42 @@ async fn real_reconciliation_observes_committed_terminal_state_without_effects()
         .fetch_one(&owner).await.unwrap();
     assert_eq!(rows, (1, 1));
 }
+
+
+#[tokio::test]
+async fn real_exhaustion_resolution_preserves_existing_terminal_outcomes() {
+    use repository::ExhaustionResolution;
+    use r_suite_messaging::retry::{DeliveryAttempt, FailureKind};
+
+    let port = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
+    let owner = pool(port, "outbox_a", "outbox_fixture_owner", "fixture-outbox-owner").await;
+    let other = pool(port, "outbox_b", "outbox_fixture_owner", "fixture-outbox-owner").await;
+    let writer = pool(port, "outbox_a", "outbox_a_writer", "fixture-outbox_a_writer").await;
+    let a = scope(2, Application::Identity);
+    let repo = InboxRepository::new(a, "exhaustion-projection").unwrap();
+    let applied = event(a, 95, b"applied");
+    let quarantined = event(a, 96, b"quarantined");
+    let missing = event(a, 97, b"missing");
+    repo.process(&owner, &applied.subject(), &applied.encode(), |_| Box::pin(async { Ok(()) })).await.unwrap();
+    repo.quarantine(&owner, &quarantined.subject(), &quarantined.encode(), 102,
+        DeliveryAttempt::new(1).unwrap(), FailureKind::Permanent).await.unwrap();
+    assert_eq!(repo.resolve_exhausted(&owner, &applied.subject(), &applied.encode(), 101).await.unwrap(), ExhaustionResolution::AlreadyApplied);
+    assert_eq!(repo.resolve_exhausted(&owner, &quarantined.subject(), &quarantined.encode(), 102).await.unwrap(), ExhaustionResolution::AlreadyQuarantined);
+    assert_eq!(repo.resolve_exhausted(&other, &missing.subject(), &missing.encode(), 103).await.unwrap_err(), InboxError::ScopeMismatch);
+    assert_eq!(repo.resolve_exhausted(&writer, &missing.subject(), &missing.encode(), 103).await.unwrap_err(), InboxError::Storage);
+    assert_eq!(repo.resolve_exhausted(&owner, &missing.subject(), &missing.encode(), 0).await.unwrap_err(), InboxError::InvalidTerminalDecision);
+    assert_eq!(repo.resolve_exhausted(&owner, &missing.subject(), &missing.encode(), u64::MAX).await.unwrap_err(), InboxError::InvalidTerminalDecision);
+    assert_eq!(repo.resolve_exhausted(&owner, &missing.subject(), &missing.encode(), 103).await.unwrap(), ExhaustionResolution::Stored);
+    assert_eq!(repo.resolve_exhausted(&owner, &missing.subject(), &missing.encode(), 103).await.unwrap(), ExhaustionResolution::AlreadyQuarantined);
+    let changed = event(a, 97, b"changed");
+    assert_eq!(repo.resolve_exhausted(&owner, &changed.subject(), &changed.encode(), 103).await.unwrap_err(), InboxError::Collision);
+    assert_eq!(repo.resolve_exhausted(&owner, &missing.subject(), &missing.encode(), 104).await.unwrap_err(), InboxError::Collision);
+    let rows: Vec<(i64, i32, String)> = sqlx::query_as(
+        "SELECT stream_sequence,delivery_attempt,reason FROM identity.event_quarantine
+         WHERE consumer='exhaustion-projection' ORDER BY stream_sequence")
+        .fetch_all(&owner).await.unwrap();
+    assert_eq!(rows, vec![(102, 1, "permanent".to_owned()), (103, 5, "exhausted".to_owned())]);
+    let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.event_inbox WHERE consumer='exhaustion-projection'")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(receipts, 1);
+}
