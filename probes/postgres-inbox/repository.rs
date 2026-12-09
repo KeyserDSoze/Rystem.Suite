@@ -128,6 +128,10 @@ impl InboxRepository {
         Ok(Self { scope, consumer, organization: uuid(scope.organization().as_bytes()) })
     }
 
+    pub fn scope(&self) -> EventScope {
+        self.scope
+    }
+
     pub fn consumer(&self) -> &str {
         self.consumer.as_str()
     }
