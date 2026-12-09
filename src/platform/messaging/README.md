@@ -719,3 +719,33 @@ five-delivery and two-message stream bounds and existing ACLs are
 unchanged. This remains an isolated candidate: failure classification,
 automatic reconciliation, durable recovery after final delivery
 expiry, and production transport/pool admission remain separate.
+
+
+## Scoped terminal outcome reconciliation (#218)
+
+An exhausted or uncertain delivery must not imply that its domain
+effect failed. The isolated reconcile_inbox routine and typed
+InboxRepository::reconcile observe Missing, Applied or Quarantined
+under the same transaction key lock used by both terminal writers.
+They validate the canonical key and frame, tenant marker and positive
+signed stream sequence. An applied receipt attests exact frame bytes;
+it does not store or attest broker sequence. A quarantine receipt
+requires both exact frame and exact sequence. Conflicting bytes or
+quarantine sequence are collisions; simultaneous applied and
+quarantined rows are a terminal conflict rather than success.
+
+The observer waits for any in-flight terminal writer, then sees the
+committed result or absence after rollback, using READ COMMITTED and
+a volatile invoker routine. It writes no terminal receipt and invokes
+no domain handler. Missing is an observation at the lock boundary,
+not a reservation, proof of permanent failure or permission to ACK.
+Future recovery must use the existing exclusive terminal routines
+when creating an outcome. No new privileges are granted; the
+owner-only fixture checks denied existing outbox roles.
+
+This is the database reconciliation primitive, not an exhausted
+JetStream message discovery mechanism. Durable advisory capture,
+authenticated retained message fetch, stream incarnation identity,
+malformed-frame recovery and the actual final-delivery expiry
+recovery contract remain separate. No operational migration,
+dependency, ACK or broker configuration changes are introduced.
