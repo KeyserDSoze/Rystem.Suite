@@ -8,6 +8,8 @@ on:
       - 'scripts/probe_combined_nats.py'
       - 'scripts/test_nats_producer_candidate.py'
       - 'scripts/nats_events_contract.py'
+      - 'scripts/nats_exhaustion.py'
+      - 'scripts/nats_exhaustion_contract.py'
       - 'tests/fixtures/nats-events.conf'
       - 'probes/nats-producer/**'
       - 'probes/nats-consumer/**'
@@ -59,7 +61,7 @@ jobs:
           path: ${{ runner.temp }}/combined-evidence/
           if-no-files-found: warn
           retention-days: 7
-      - name: Real isolated Rust producer, consumer and transactional inbox ACK contracts
+      - name: Real isolated Rust producer, consumer, inbox ACK and exhaustion recovery contracts
         run: python3 scripts/test_nats_producer_candidate.py --workspace "$RUNNER_TEMP/combined-workspace" --bundle "$RUNNER_TEMP/combined-evidence" --evidence "$RUNNER_TEMP/producer-evidence"
       - name: Preserve derived fixture lock evidence
         if: always()
