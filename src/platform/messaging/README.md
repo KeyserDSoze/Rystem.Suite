@@ -813,3 +813,37 @@ unproven missing receipt. Connecting the discovery helper to this
 repository, durable advisory checkpointing, retention saturation and
 process-crash recovery are still required. No operational migration,
 dependency, configuration or grants are changed.
+
+
+## Rust discovery-to-resolution candidate (#221)
+
+ScopedRecovery uses an authenticated fixture account's GET-only
+client to retrieve the exact retained max-delivery advisory and
+source message. It checks the fixed subject, type, stream, durable,
+five-delivery count, positive signed sequence, exact response
+sequence, bounded JSON/base64 and complete canonical envelope.
+Only discovery constructs RetainedEvidence, which binds the event
+and stream sequence and accepts only the identity repository
+consumer. Resolution reuses the atomic PostgreSQL exhaustion
+routine; it cannot ACK, requeue, delete or invoke a domain handler.
+
+The combined fixture uses a separate exhausted broker and both
+tenant databases, exercises wrong scope/pool, wrong durable,
+missing evidence and repeated discovery, and verifies that a
+missing outcome becomes quarantined while a simulated prior
+committed effect remains applied. It checks retained broker
+messages and advisories are not deleted. The earlier #219 test
+separately verifies broker restart on the same volume; this new
+Rust contract does not itself simulate a process crash. Existing
+locked base64 and serde_json packages are added only as local
+fixture test edges alongside Tokio and the PostgreSQL facade.
+The original production manifest and exact combined external
+dependency graph remain unchanged.
+
+Account authentication and reviewed fixed stream configuration are
+trusted fixture assumptions, not a production TLS/credential or
+stream-incarnation attestation. A retained advisory does not
+identify a stream recreated under the same name. Durable checkpoint,
+saturation handling, stream incarnation binding and actual crash
+recovery remain open. No operational configuration, privileges or
+migrations are introduced.
