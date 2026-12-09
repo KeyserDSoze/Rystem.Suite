@@ -226,12 +226,14 @@ CREATE TABLE identity.recovery_checkpoint (
     generation bigint NOT NULL DEFAULT 1 CHECK (generation > 0),
     sealed boolean NOT NULL DEFAULT false,
     last_advisory bigint NOT NULL DEFAULT 0 CHECK (last_advisory >= 0),
+    pruned_through bigint NOT NULL DEFAULT 0 CHECK (pruned_through BETWEEN 0 AND last_advisory),
+    CHECK (last_advisory - pruned_through <= 8),
     PRIMARY KEY (organization_id,consumer)
 );
 REVOKE ALL ON identity.recovery_checkpoint FROM PUBLIC;
 
--- Append-only through the reviewed routine. Retain the original evidence
--- for exact historical replays rather than treating every older seq as safe.
+-- Bounded suffix of original evidence. Only reviewed routines prune rows.
+-- Historical replays outside the suffix fail closed.
 CREATE TABLE identity.recovery_journal (
     organization_id uuid NOT NULL,
     consumer text COLLATE "C" NOT NULL,
@@ -277,6 +279,9 @@ BEGIN
        OR cursor_row.consumer_created IS DISTINCT FROM p_consumer_created THEN
         RAISE EXCEPTION 'recovery checkpoint not enrolled or pin mismatch' USING ERRCODE='55000';
     END IF;
+    IF p_advisory <= cursor_row.pruned_through THEN
+        RAISE EXCEPTION 'recovery replay outside retained suffix' USING ERRCODE='55000';
+    END IF;
     IF p_advisory <= cursor_row.last_advisory THEN
         SELECT j.* INTO entry FROM identity.recovery_journal j
             WHERE j.organization_id=p_org AND j.consumer=p_consumer
@@ -303,7 +308,13 @@ BEGIN
     INSERT INTO identity.recovery_journal(
         organization_id,consumer,generation,advisory_sequence,event_id,stream_sequence,frame,outcome)
         VALUES(p_org,p_consumer,cursor_row.generation,p_advisory,p_event,p_sequence,p_frame,outcome);
-    UPDATE identity.recovery_checkpoint SET last_advisory=p_advisory
+    -- Advance the explicit replay floor in the same commit as the outcome.
+    DELETE FROM identity.recovery_journal j
+        WHERE j.organization_id=p_org AND j.consumer=p_consumer
+          AND j.generation=cursor_row.generation
+          AND j.advisory_sequence<=greatest(0,p_advisory-8);
+    UPDATE identity.recovery_checkpoint SET last_advisory=p_advisory,
+        pruned_through=greatest(cursor_row.pruned_through,p_advisory-8)
         WHERE organization_id=p_org AND consumer=p_consumer;
     RETURN outcome;
 END;
@@ -311,7 +322,8 @@ $body$;
 REVOKE ALL ON FUNCTION identity.resolve_checkpointed(uuid,text,uuid,bytea,bigint,bigint,text,text,text) FROM PUBLIC;
 
 
--- Retired generations are never reused. Journal entries remain intact.
+-- Retired generations are never reused. Keep final watermark and prune floor,
+-- not full frame history; terminal inbox/quarantine rows remain intact.
 CREATE TABLE identity.recovery_retired (
     organization_id uuid NOT NULL,
     consumer text COLLATE "C" NOT NULL,
@@ -320,6 +332,7 @@ CREATE TABLE identity.recovery_retired (
     exhaustion_created text COLLATE "C" NOT NULL,
     consumer_created text COLLATE "C" NOT NULL,
     last_advisory bigint NOT NULL CHECK (last_advisory >= 0),
+    pruned_through bigint NOT NULL CHECK (pruned_through=last_advisory),
     retired_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (organization_id,consumer,generation),
     FOREIGN KEY (organization_id,consumer)
@@ -338,6 +351,7 @@ DECLARE
     c identity.recovery_checkpoint%ROWTYPE;
     entries bigint;
     highest bigint;
+    lowest bigint;
 BEGIN
     IF current_setting('transaction_isolation') <> 'read committed' THEN
         RAISE EXCEPTION 'seal requires read committed' USING ERRCODE='25000';
@@ -354,10 +368,13 @@ BEGIN
        OR c.consumer_created IS DISTINCT FROM p_durable THEN
         RAISE EXCEPTION 'seal identity or watermark mismatch' USING ERRCODE='55000';
     END IF;
-    SELECT count(*),coalesce(max(j.advisory_sequence),0) INTO entries,highest
+    SELECT count(*),coalesce(max(j.advisory_sequence),0),coalesce(min(j.advisory_sequence),0)
+        INTO entries,highest,lowest
         FROM identity.recovery_journal j
         WHERE j.organization_id=p_org AND j.consumer=p_consumer AND j.generation=c.generation;
-    IF entries<>c.last_advisory OR highest<>c.last_advisory THEN
+    IF entries<>c.last_advisory-c.pruned_through
+       OR highest<>(CASE WHEN entries=0 THEN 0 ELSE c.last_advisory END)
+       OR lowest<>(CASE WHEN entries=0 THEN 0 ELSE c.pruned_through+1 END) THEN
         RAISE EXCEPTION 'incomplete recovery journal' USING ERRCODE='55000';
     END IF;
     UPDATE identity.recovery_checkpoint SET sealed=true
@@ -409,11 +426,13 @@ BEGIN
         RAISE EXCEPTION 'reused recovery incarnation' USING ERRCODE='55000';
     END IF;
     INSERT INTO identity.recovery_retired(
-        organization_id,consumer,generation,events_created,exhaustion_created,consumer_created,last_advisory)
-        VALUES(p_org,p_consumer,c.generation,c.events_created,c.exhaustion_created,c.consumer_created,c.last_advisory);
+        organization_id,consumer,generation,events_created,exhaustion_created,consumer_created,last_advisory,pruned_through)
+        VALUES(p_org,p_consumer,c.generation,c.events_created,c.exhaustion_created,c.consumer_created,c.last_advisory,c.last_advisory);
+    DELETE FROM identity.recovery_journal j
+        WHERE j.organization_id=p_org AND j.consumer=p_consumer AND j.generation=c.generation;
     UPDATE identity.recovery_checkpoint SET generation=c.generation+1,
         events_created=p_new_events,exhaustion_created=p_new_exhaustion,
-        consumer_created=p_new_durable,last_advisory=0,sealed=false
+        consumer_created=p_new_durable,last_advisory=0,pruned_through=0,sealed=false
         WHERE organization_id=p_org AND consumer=p_consumer;
     RETURN 'rotated';
 END;
