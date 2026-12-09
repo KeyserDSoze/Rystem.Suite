@@ -28,9 +28,9 @@ def setup(port):
                 assert result["config"][key] == value, key
             with connection(port, f"producer-{suffix}", f"fixture-producer-{suffix}") as p:
                 publish(p, org, number, b"exhausted", 1)
-                p.denied(f"PUB {ADVISORY} 0".encode(), b"permissions violation")
+                p.denied(f"PUB {ADVISORY} 0\r\n".encode(), b"permissions violation")
             with connection(port, f"consumer-{suffix}", f"fixture-consumer-{suffix}") as c:
-                c.denied(f"PUB {ADVISORY} 0".encode(), b"permissions violation")
+                c.denied(f"PUB {ADVISORY} 0\r\n".encode(), b"permissions violation")
                 for attempt in range(1, 6):
                     pull(c, org, number, b"exhausted", attempt, 1)
                 # Expire the last delivery and trigger broker's exhaustion check.
@@ -83,13 +83,13 @@ def replay(port):
                             "$JS.API.STREAM.MSG.DELETE.EVENTS",
                             "$JS.API.STREAM.MSG.GET.OTHER",
                             "$JS.API.STREAM.PURGE.EXHAUSTION"):
-                recovery.denied(f"PUB {subject} 0".encode(), b"permissions violation")
+                recovery.denied(f"PUB {subject} 0\r\n".encode(), b"permissions violation")
             recovery.denied(b"SUB rsuite.events.v1.> 900", b"permissions violation")
             recovery.denied(b"SUB _INBOX.> 901", b"permissions violation")
         # Consumers cannot read arbitrary retained messages or advisories.
         with connection(port, f"consumer-{suffix}", f"fixture-consumer-{suffix}") as c:
             for stream in ("EVENTS", "EXHAUSTION"):
-                c.denied(f"PUB $JS.API.STREAM.MSG.GET.{stream} 0".encode(), b"permissions violation")
+                c.denied(f"PUB $JS.API.STREAM.MSG.GET.{stream} 0\r\n".encode(), b"permissions violation")
     print("Persisted exhaustion advisory, scoped retained frame discovery and read-only ACL verified.")
 
 
