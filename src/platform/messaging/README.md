@@ -1015,3 +1015,37 @@ external order or certify broker drain. No live migrations, production
 ACLs, automated topology replacement or journal pruning are introduced.
 Terminal event IDs remain scoped across generations; a replacement
 stream must not reuse event identities for different payloads.
+
+
+## Bounded recovery journal suffix (#227)
+
+This supersedes the earlier full-history journal retention candidate.
+The owner-only fixture retains at most eight full journal frames per
+active tenant/consumer generation. The checkpoint stores a monotonic
+pruned_through watermark. Resolving the next contiguous advisory,
+recording its outcome, pruning the oldest journal prefix and advancing
+both watermarks are one transaction under the existing checkpoint
+lock. A replay at or below pruned_through fails closed, not Duplicate;
+a retained replay still requires exact event ID, frame and source
+sequence and matching terminal evidence. A failed or rolled-back
+resolution must not advance or prune anything.
+
+Sealing validates the remaining contiguous suffix by count and exact
+minimum/maximum sequence. Rotation records the old generation, pin,
+final watermark and fully pruned watermark in recovery_retired, then
+removes its journal rows and activates the new generation at zero in
+one transaction. Inbox and quarantine receipts are never removed by
+these operations. This is bounded full-frame journal retention, not
+an audit archive; deployments needing historical full advisory evidence
+must arrange separate archival before enabling pruning. Eight is a
+fixture policy, not a production sizing recommendation.
+
+The tests cover the eight-to-nine-entry boundary, rollback of pruning,
+old replay refusal, exact retained replay and collision, gap refusal,
+seal and rotation rollback, retained terminal evidence and generation
+identity metadata. Retired identity summaries still grow with the
+number of rotations so old pins cannot be reused; inbox and quarantine
+retention is separate. This does not free broker storage, detect lost
+advisories or prevent broker saturation. Broker drain and cleanup,
+operational retention policy and production enrollment remain open.
+No live migration, dependency or production ACL changes.
