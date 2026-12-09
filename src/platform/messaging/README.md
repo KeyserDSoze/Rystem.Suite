@@ -749,3 +749,35 @@ authenticated retained message fetch, stream incarnation identity,
 malformed-frame recovery and the actual final-delivery expiry
 recovery contract remain separate. No operational migration,
 dependency, ACK or broker configuration changes are introduced.
+
+
+## Persisted exhaustion discovery (#219)
+
+The isolated broker fixture now captures the exact
+$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.EVENTS.IDENTITY subject
+in a separate file-backed EXHAUSTION stream per tenant account.
+It retains at most eight advisories, 64 KiB total, 4 KiB per
+message, discard-new and no age-based expiry. The existing EVENTS
+stream and five-delivery limit are unchanged. The recovery identity
+can request retained messages only from EVENTS and EXHAUSTION and
+subscribe only to its own response inbox; it cannot publish
+events/advisories, pull, ACK, delete, purge or administer streams.
+
+The fixture lets five real deliveries expire without ACK, captures
+the resulting advisory, restarts the broker on the same volume and
+discovers the exact retained source frame via the stream sequence.
+The discovery helper checks the advisory subject, type, stream,
+durable, delivery count and positive signed sequence, verifies the
+retained response sequence and bounded base64 data, and validates
+canonical frame/route and trusted tenant scope. Both accounts have
+independent sequence spaces. Missing evidence and mismatched scope
+fail closed. No terminal decision, acknowledgement or write is made.
+
+This is a Python integration discovery candidate, not an operational
+recovery worker or a proof that every advisory is retained. The
+bounded advisory stream can fill; retention/checkpointing, stream
+incarnation binding, trusted administrative configuration, recovery
+after missing advisory or source data, and reconciliation into a
+durable terminal outcome remain required. Fixture credentials
+and permissions are not production grants. No live dependency or
+configuration changes are introduced.
