@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the real producer contract only in a disposable combined candidate."""
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
@@ -8,7 +9,7 @@ import subprocess
 import time
 import tomllib
 
-from nats_events_contract import ORG_A, ORG_B, check_state, connection, create_stream, create_consumer
+from nats_events_contract import ORG_A, ORG_B, check_state, connection, create_stream, create_consumer, publish
 from nats_exhaustion_contract import setup as setup_exhaustion
 from probe_nats import MANIFEST
 from probe_postgres_workspace import ROOT
@@ -159,9 +160,17 @@ def run(workspace, bundle, evidence):
             print("Real inbox and quarantine commit-before-ACK, redelivery and durable floors verified.")
         recovery_port = start_broker(recovery_broker)
         setup_exhaustion(recovery_port)
+        pins = {}
+        for suffix in ("a", "b"):
+            with connection(recovery_port, f"admin-{suffix}", f"fixture-admin-{suffix}") as admin:
+                pins[f"RSUITE_RECOVERY_PIN_{suffix.upper()}"] = json.dumps([
+                    admin.api("STREAM.INFO")["created"],
+                    admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["created"],
+                    admin.request("$JS.API.CONSUMER.INFO.EVENTS.IDENTITY", b"")["created"],
+                ])
         subprocess.run([*inbox_command, "real_exhaustion_discovery_to_resolution"],
                        cwd=workspace, check=True, timeout=120,
-                       env={**os.environ, "RSUITE_NATS_FIXTURE_PORT": str(recovery_port),
+                       env={**os.environ, **pins, "RSUITE_NATS_FIXTURE_PORT": str(recovery_port),
                             "RSUITE_INBOX_FIXTURE_PORT": pg_port})
         for suffix in ("a", "b"):
             with connection(recovery_port, f"admin-{suffix}", f"fixture-admin-{suffix}") as admin:
@@ -169,6 +178,34 @@ def run(workspace, bundle, evidence):
                 info = admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")
                 assert info["state"]["messages"] == 1
         print("Real Rust exhaustion discovery-to-resolution verified without deleting retained evidence.")
+        def reject_stale_pin():
+            subprocess.run([*inbox_command, "real_recovery_rejects_recreated_topology"],
+                           cwd=workspace, check=True, timeout=30,
+                           env={**os.environ, **pins, "RSUITE_NATS_FIXTURE_PORT": str(recovery_port)})
+        # Only the trusted test administrator may replace topology. The
+        # retained old advisory must not authorize recovery against it.
+        with connection(recovery_port, "admin-a", "fixture-admin-a") as admin:
+            assert admin.request("$JS.API.CONSUMER.DELETE.EVENTS.IDENTITY", b"")["success"]
+            create_consumer(admin, ORG_A)
+            assert admin.request("$JS.API.CONSUMER.INFO.EVENTS.IDENTITY", b"")["created"] != json.loads(pins["RSUITE_RECOVERY_PIN_A"])[2]
+        reject_stale_pin()
+        # Refresh only the consumer pin to isolate stream replacement.
+        with connection(recovery_port, "admin-a", "fixture-admin-a") as admin:
+            values = json.loads(pins["RSUITE_RECOVERY_PIN_A"])
+            values[2] = admin.request("$JS.API.CONSUMER.INFO.EVENTS.IDENTITY", b"")["created"]
+            pins["RSUITE_RECOVERY_PIN_A"] = json.dumps(values)
+            assert admin.api("STREAM.DELETE")["success"]
+            create_stream(admin, ORG_A)
+            create_consumer(admin, ORG_A)
+            assert admin.api("STREAM.INFO")["created"] != values[0]
+            # Pin the new durable but deliberately retain old EVENTS pin.
+            values[2] = admin.request("$JS.API.CONSUMER.INFO.EVENTS.IDENTITY", b"")["created"]
+            pins["RSUITE_RECOVERY_PIN_A"] = json.dumps(values)
+        with connection(recovery_port, "producer-a", "fixture-producer-a") as p:
+            publish(p, ORG_A, 73, b"replacement", 1)
+        reject_stale_pin()
+        print("Real recovery rejected recreated durable and source stream with reused sequence.")
+
         if lockfile.read_bytes() != derived:
             raise ValueError("locked fixture modified test lock")
         print("Real Rust scoped producer, ACK, duplicate and exact retained bytes verified.")
