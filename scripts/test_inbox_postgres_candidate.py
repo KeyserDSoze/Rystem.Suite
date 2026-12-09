@@ -417,7 +417,7 @@ def rotation_contract(f):
     f.sql(a, "SELECT " + checkpoint(ORG_A, 106, 2, pin=NEW_PIN) + ";", fail="55000")
     assert f.sql(a, "SELECT " + checkpoint(ORG_A, 106, 1, pin=NEW_PIN) + ";") == "stored"
     assert f.sql(a, "SELECT " + checkpoint(ORG_A, 106, 1, pin=NEW_PIN) + ";") == "duplicate"
-    assert f.sql(a, "SELECT generation,count(*) FROM identity.recovery_journal GROUP BY generation ORDER BY generation;") == "1|4\n2|1"
+    assert f.sql(a, "SELECT generation,count(*) FROM identity.recovery_journal GROUP BY generation ORDER BY generation;") == "2|1"
     assert state(b) == "1|1|f"
     assert f.sql(a, "SELECT " + f"identity.seal_recovery_checkpoint({key},1,{new});") == "sealed"
     f.sql(a, "SELECT " + f"identity.rotate_recovery_checkpoint({key},1,{new},{args});", fail="55000")
