@@ -263,6 +263,8 @@ async fn real_exhaustion_discovery_to_resolution() {
             .bind(&values[0]).bind(&values[1]).bind(&values[2]).execute(pool).await.unwrap();
     }
     assert_eq!(recovery_a.next_advisory(&repo_a, &owner).await.unwrap(), 1);
+    assert_eq!(recovery_a.next_advisory(&repo_b, &other).await.unwrap_err(), RecoveryError::Inbox(InboxError::ScopeMismatch));
+    assert_eq!(recovery_a.next_advisory(&repo_a, &other).await.unwrap_err(), RecoveryError::Inbox(InboxError::ScopeMismatch));
     sqlx::query("UPDATE identity.recovery_checkpoint SET consumer_created='2026-01-01T00:00:00Z'").execute(&owner).await.unwrap();
     assert_eq!(recovery_a.next_advisory(&repo_a, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::TerminalConflict));
     assert_eq!(recovery_a.resolve(&evidence_a, &repo_a, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::TerminalConflict));
