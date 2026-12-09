@@ -429,6 +429,54 @@ def rotation_contract(f):
 
 
 
+
+def retention_contract(f):
+    a = "outbox_a"
+    key = f"'{ORG_A}','retention-projection'"
+    args = ",".join(f"'{v}'" for v in PIN)
+    new = ",".join(f"'{v}'" for v in NEW_PIN)
+    f.sql(a, f"INSERT INTO identity.recovery_checkpoint(organization_id,consumer,events_created,exhaustion_created,consumer_created) VALUES ({key},{args});")
+
+    def call(seq, pin=PIN, payload=b"fixture"):
+        return "SELECT " + checkpoint(ORG_A, 120 + seq, seq, consumer="retention-projection", payload=payload, sequence=seq, pin=pin) + ";"
+
+    def state():
+        return f.sql(a, "SELECT generation,last_advisory,pruned_through,sealed FROM identity.recovery_checkpoint WHERE consumer='retention-projection';")
+
+    def journal():
+        return f.sql(a, "SELECT count(*),coalesce(min(advisory_sequence),0),coalesce(max(advisory_sequence),0) FROM identity.recovery_journal WHERE consumer='retention-projection';")
+
+    assert state() == "1|0|0|f"
+    for seq in range(1, 9):
+        assert f.sql(a, call(seq)) == "stored"
+    assert journal() == "8|1|8"
+    assert f.sql(a, "BEGIN; " + call(9) + " ROLLBACK;") == "stored"
+    assert state() == "1|8|0|f" and journal() == "8|1|8"
+    assert f.sql(a, call(9)) == "stored"
+    assert state() == "1|9|1|f" and journal() == "8|2|9"
+    f.sql(a, call(1), fail="55000")
+    assert f.sql(a, call(2)) == "duplicate"
+    f.sql(a, call(2, payload=b"changed"), fail="23505")
+    f.sql(a, call(11), fail="55000")
+    assert f.sql(a, call(10)) == "stored"
+    assert state() == "1|10|2|f" and journal() == "8|3|10"
+    seal = f"SELECT identity.seal_recovery_checkpoint({key},10,{args});"
+    rotate = f"SELECT identity.rotate_recovery_checkpoint({key},10,{args},{new});"
+    assert f.sql(a, seal) == "sealed"
+    assert f.sql(a, "BEGIN; " + rotate + " ROLLBACK;") == "rotated"
+    assert state() == "1|10|2|t" and journal() == "8|3|10"
+    assert f.sql(a, rotate) == "rotated"
+    assert state() == "2|0|0|f" and journal() == "0|0|0"
+    assert f.sql(a, "SELECT generation,last_advisory,pruned_through FROM identity.recovery_retired WHERE consumer='retention-projection';") == "1|10|10"
+    assert f.sql(a, "SELECT count(*) FROM identity.event_quarantine WHERE consumer='retention-projection';") == "10"
+    f.sql(a, call(1), fail="55000")
+    # Same event identity and exact frame/sequence already quarantined.
+    assert f.sql(a, call(1, pin=NEW_PIN)) == "quarantined"
+    assert state() == "2|1|0|f" and journal() == "1|1|1"
+    print("Bounded recovery suffix, explicit replay floor and atomic retired pruning verified.")
+
+
+
 def rust_contract(f):
     with tempfile.TemporaryDirectory(prefix="rsuite-inbox-repository-") as directory:
         workspace = Path(directory)
@@ -483,6 +531,7 @@ def main():
         exhaustion_resolution_contract(f)
         checkpoint_contract(f)
         rotation_contract(f)
+        retention_contract(f)
         rust_contract(f)
     finally:
         subprocess.run(["docker", "rm", "-f", "-v", cid], check=False,
