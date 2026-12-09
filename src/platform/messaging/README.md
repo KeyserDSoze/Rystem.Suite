@@ -692,3 +692,30 @@ when the last delivery expires before a durable outcome. A trusted
 caller must select the correct terminal path and use the coordinator
 instead of the low-level ACK API. No production migration, grant,
 dependency or operational configuration changes are introduced.
+
+
+## Policy-bound delayed NAK (#217)
+
+The candidate Delivery::retry consumes the actual broker delivery and
+derives the delay from its trusted delivery count and the pure retry
+policy. For a retryable decision it sends the JetStream delayed NAK
+payload with a bounded delay in nanoseconds (1, 2, 4, 8 seconds).
+Publish and flush share a three-second timeout. Successful flush
+does not establish JetStream acknowledgement of the NAK; transport
+failure is uncertain, and the caller must await broker redelivery.
+There is no terminal ACK, implicit retry loop or database effect.
+
+A permanent, exhausted, uncertain-final or invalid attempt decision
+returns NotRetryable with the original delivery and sends nothing,
+allowing the caller to choose the appropriate durable terminal path.
+Commit uncertainty must be replayed through the inbox, never by
+blindly repeating an external effect.
+
+The combined fixture measures elapsed time across real delayed
+redeliveries, verifies the same frame and stream sequence, exact
+delivery counts, no extra inbox effects or quarantine records, and
+rejects terminal retries before committing final quarantine. The
+five-delivery and two-message stream bounds and existing ACLs are
+unchanged. This remains an isolated candidate: failure classification,
+automatic reconciliation, durable recovery after final delivery
+expiry, and production transport/pool admission remain separate.
