@@ -82,6 +82,8 @@ def replay(port):
                             ACK_PREFIX + "1.1.1.1.0", "$JS.API.STREAM.DELETE.EVENTS",
                             "$JS.API.STREAM.MSG.DELETE.EVENTS",
                             "$JS.API.STREAM.MSG.GET.OTHER",
+                            "$JS.API.STREAM.INFO.OTHER",
+                            "$JS.API.CONSUMER.INFO.EVENTS.OTHER",
                             "$JS.API.STREAM.PURGE.EXHAUSTION"):
                 recovery.denied(f"PUB {subject} 0\r\n".encode(), b"permissions violation")
             recovery.denied(b"SUB rsuite.events.v1.> 900", b"permissions violation")
