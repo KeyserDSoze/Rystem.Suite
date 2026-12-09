@@ -122,3 +122,61 @@ BEGIN
 END;
 $body$;
 REVOKE ALL ON FUNCTION identity.register_quarantine(uuid,text,uuid,bytea,bigint,integer,text) FROM PUBLIC;
+
+
+-- Reconciliation does not create an outcome or authorize a broker ACK.
+-- Take the same lock as both terminal writers before inspecting state.
+CREATE FUNCTION identity.reconcile_inbox(
+    p_org uuid,p_consumer text,p_event uuid,p_frame bytea,p_sequence bigint
+) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    applied_frame bytea;
+    quarantined_frame bytea;
+    quarantined_sequence bigint;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'reconciliation requires read committed' USING ERRCODE='25000';
+    END IF;
+    IF p_org IS NULL OR p_event IS NULL OR p_consumer IS NULL
+       OR p_frame IS NULL OR p_sequence IS NULL OR p_sequence <= 0
+       OR p_event='00000000-0000-0000-0000-000000000000'
+       OR octet_length(p_consumer) NOT BETWEEN 1 AND 48
+       OR p_consumer COLLATE "C" !~ '^[a-z][a-z0-9]*(-[a-z0-9]+)*$'
+       OR octet_length(p_frame) NOT BETWEEN 53 AND 65636
+       OR substring(p_frame FROM 1 FOR 4) <> decode('52534501','hex')
+       OR substring(p_frame FROM 5 FOR 16) <> uuid_send(p_event)
+       OR substring(p_frame FROM 21 FOR 16) <> uuid_send(p_org)
+       OR substring(p_frame FROM 37 FOR 1) <> decode('01','hex') THEN
+        RAISE EXCEPTION 'invalid reconciliation key' USING ERRCODE='23514';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity
+                   WHERE singleton AND organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign reconciliation scope' USING ERRCODE='23503';
+    END IF;
+    PERFORM identity.lock_inbox_key(p_org,p_consumer,p_event);
+    SELECT i.frame INTO applied_frame FROM identity.event_inbox i
+        WHERE i.organization_id=p_org AND i.consumer=p_consumer AND i.event_id=p_event;
+    SELECT q.frame,q.stream_sequence INTO quarantined_frame,quarantined_sequence
+        FROM identity.event_quarantine q
+        WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.event_id=p_event;
+    IF applied_frame IS NOT NULL AND quarantined_frame IS NOT NULL THEN
+        RAISE EXCEPTION 'ambiguous terminal state' USING ERRCODE='55000';
+    END IF;
+    IF applied_frame IS NOT NULL THEN
+        IF applied_frame IS DISTINCT FROM p_frame THEN
+            RAISE EXCEPTION 'inbox event identity collision' USING ERRCODE='23505';
+        END IF;
+        RETURN 'applied';
+    END IF;
+    IF quarantined_frame IS NOT NULL THEN
+        IF quarantined_frame IS DISTINCT FROM p_frame
+           OR quarantined_sequence IS DISTINCT FROM p_sequence THEN
+            RAISE EXCEPTION 'quarantine event identity collision' USING ERRCODE='23505';
+        END IF;
+        RETURN 'quarantined';
+    END IF;
+    RETURN 'missing';
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.reconcile_inbox(uuid,text,uuid,bytea,bigint) FROM PUBLIC;
