@@ -38,6 +38,14 @@ fn fail_effect(conn: &mut PgConnection) -> EffectFuture<'_> {
     })
 }
 
+fn swallowed_error(conn: &mut PgConnection) -> EffectFuture<'_> {
+    Box::pin(async move {
+        effect(conn).await?;
+        assert!(sqlx::query("SELECT 1/0").execute(conn).await.is_err());
+        Ok(())
+    })
+}
+
 fn forbidden_effect(_: &mut PgConnection) -> EffectFuture<'_> {
     panic!("duplicate or invalid event invoked domain handler")
 }
@@ -65,6 +73,13 @@ async fn real_inbox_transaction_returns_only_committed_receipt() {
     let base = count(&owner).await;
     let other_base = count(&other).await;
     assert_eq!(repo.process(&owner, &subject, &frame, fail_effect).await.unwrap_err(), InboxError::HandlerFailed);
+    assert_eq!(count(&owner).await, base);
+    let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.event_inbox WHERE event_id='1e1e1e1e-1e1e-1e1e-1e1e-1e1e1e1e1e1e'")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(receipts, 0);
+    // PostgreSQL COMMIT on an aborted transaction can report ROLLBACK
+    // without a protocol error. An ignored statement error must not ACK.
+    assert_eq!(repo.process(&owner, &subject, &frame, swallowed_error).await.unwrap_err(), InboxError::Storage);
     assert_eq!(count(&owner).await, base);
     let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.event_inbox WHERE event_id='1e1e1e1e-1e1e-1e1e-1e1e-1e1e1e1e1e1e'")
         .fetch_one(&owner).await.unwrap();
