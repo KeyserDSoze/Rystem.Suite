@@ -272,3 +272,36 @@ async fn real_exhaustion_resolution_preserves_existing_terminal_outcomes() {
         .fetch_one(&owner).await.unwrap();
     assert_eq!(receipts, 1);
 }
+
+
+#[tokio::test]
+async fn real_sealed_checkpoint_refuses_rust_cursor_and_old_evidence() {
+    use repository::CheckpointResolution;
+    let port = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
+    let owner = pool(port, "outbox_a", "outbox_fixture_owner", "fixture-outbox-owner").await;
+    let a = scope(2, Application::Identity);
+    let repo = InboxRepository::new(a, "rotation-projection").unwrap();
+    let old = ["2026-04-01T00:00:00Z", "2026-04-01T00:00:01Z", "2026-04-01T00:00:02Z"];
+    let fresh = ["2026-05-01T00:00:00Z", "2026-05-01T00:00:01Z", "2026-05-01T00:00:02Z"];
+    sqlx::query("INSERT INTO identity.recovery_checkpoint(organization_id,consumer,events_created,exhaustion_created,consumer_created)
+        SELECT organization_id,'rotation-projection',$1,$2,$3 FROM r_suite.organization_identity")
+        .bind(old[0]).bind(old[1]).bind(old[2]).execute(&owner).await.unwrap();
+    let original = event(a, 110, b"old generation");
+    let replacement = event(a, 111, b"new generation");
+    assert_eq!(repo.next_advisory(&owner, old).await.unwrap(), 1);
+    assert_eq!(repo.resolve_checkpointed(&owner, &original.subject(), &original.encode(), 1, 1, old).await.unwrap(), CheckpointResolution::Stored);
+    sqlx::query("SELECT identity.seal_recovery_checkpoint(organization_id,'rotation-projection',1,$1,$2,$3) FROM r_suite.organization_identity")
+        .bind(old[0]).bind(old[1]).bind(old[2]).execute(&owner).await.unwrap();
+    assert_eq!(repo.next_advisory(&owner, old).await.unwrap_err(), InboxError::TerminalConflict);
+    assert_eq!(repo.resolve_checkpointed(&owner, &original.subject(), &original.encode(), 1, 1, old).await.unwrap_err(), InboxError::TerminalConflict);
+    sqlx::query("SELECT identity.rotate_recovery_checkpoint(organization_id,'rotation-projection',1,$1,$2,$3,$4,$5,$6) FROM r_suite.organization_identity")
+        .bind(old[0]).bind(old[1]).bind(old[2]).bind(fresh[0]).bind(fresh[1]).bind(fresh[2])
+        .execute(&owner).await.unwrap();
+    assert_eq!(repo.next_advisory(&owner, old).await.unwrap_err(), InboxError::TerminalConflict);
+    assert_eq!(repo.next_advisory(&owner, fresh).await.unwrap(), 1);
+    assert_eq!(repo.resolve_checkpointed(&owner, &replacement.subject(), &replacement.encode(), 1, 1, fresh).await.unwrap(), CheckpointResolution::Stored);
+    assert_eq!(repo.next_advisory(&owner, fresh).await.unwrap(), 2);
+    let rows: Vec<(i64, i64)> = sqlx::query_as("SELECT generation,advisory_sequence FROM identity.recovery_journal
+        WHERE consumer='rotation-projection' ORDER BY generation").fetch_all(&owner).await.unwrap();
+    assert_eq!(rows, vec![(1, 1), (2, 1)]);
+}
