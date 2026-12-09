@@ -15,6 +15,25 @@ from probe_webauthn import sha256
 from test_outbox_postgres_candidate import Fixture
 
 
+def start_broker(name):
+    subprocess.run(["docker", "run", "-d", "--name", name,
+                    "-p", "127.0.0.1::4222",
+                    "--mount", f"type=bind,source={ROOT / 'tests/fixtures/nats-events.conf'},target=/etc/nats/events.conf,readonly",
+                    "nats:2.12.15-alpine", "-c", "/etc/nats/events.conf"], check=True)
+    port = int(subprocess.check_output(["docker", "port", name, "4222/tcp"],
+                                       text=True).strip().rsplit(":", 1)[1])
+    for _ in range(30):
+        try:
+            with connection(port, "admin-a", "fixture-admin-a"):
+                pass
+            break
+        except (OSError, RuntimeError, AssertionError):
+            time.sleep(1)
+    else:
+        raise RuntimeError("fixture broker not ready")
+    return port
+
+
 def run(workspace, bundle, evidence):
     for path in (workspace, bundle, evidence):
         if path.resolve().is_relative_to(ROOT):
@@ -76,22 +95,9 @@ def run(workspace, bundle, evidence):
     subprocess.run([*inbox_command, "--no-run"], cwd=workspace, check=True)
     name = f"rsuite-rust-producer-{os.getpid()}"
     pg = None
+    inbox_broker = name + "-inbox"
     try:
-        subprocess.run(["docker", "run", "-d", "--name", name,
-                        "-p", "127.0.0.1::4222",
-                        "--mount", f"type=bind,source={ROOT / 'tests/fixtures/nats-events.conf'},target=/etc/nats/events.conf,readonly",
-                        "nats:2.12.15-alpine", "-c", "/etc/nats/events.conf"], check=True)
-        port = int(subprocess.check_output(["docker", "port", name, "4222/tcp"],
-                                           text=True).strip().rsplit(":", 1)[1])
-        for _ in range(30):
-            try:
-                with connection(port, "admin-a", "fixture-admin-a"):
-                    pass
-                break
-            except (OSError, RuntimeError, AssertionError):
-                time.sleep(1)
-        else:
-            raise RuntimeError("fixture broker not ready")
+        port = start_broker(name)
         with connection(port, "admin-a", "fixture-admin-a") as a, connection(
             port, "admin-b", "fixture-admin-b"
         ) as b:
@@ -111,6 +117,16 @@ def run(workspace, bundle, evidence):
                 assert info["ack_floor"]["stream_seq"] == expected, info
                 assert info["num_ack_pending"] == 0 and info["num_pending"] == 0, info
             print("Real Rust scoped consumer, redelivery and confirmed ACK verified.")
+        # The producer fixture intentionally fills its bounded stream.
+        # A separate broker preserves its discard-new and retention contract.
+        inbox_port = start_broker(inbox_broker)
+        with connection(inbox_port, "admin-a", "fixture-admin-a") as a, connection(
+            inbox_port, "admin-b", "fixture-admin-b"
+        ) as b:
+            create_stream(a, ORG_A)
+            create_stream(b, ORG_B)
+            create_consumer(a, ORG_A)
+            create_consumer(b, ORG_B)
             pg = subprocess.check_output(
                 ["docker", "run", "--rm", "-d", "-e", "POSTGRES_PASSWORD=fixture-outbox-bootstrap",
                  "-p", "127.0.0.1::5432", "postgres:17.12-alpine"], text=True).strip()
@@ -131,9 +147,9 @@ def run(workspace, bundle, evidence):
             pg_port = subprocess.check_output(["docker", "port", pg, "5432/tcp"],
                                               text=True).strip().rsplit(":", 1)[1]
             subprocess.run(inbox_command, cwd=workspace, check=True, timeout=120,
-                           env={**os.environ, "RSUITE_NATS_FIXTURE_PORT": str(port),
+                           env={**os.environ, "RSUITE_NATS_FIXTURE_PORT": str(inbox_port),
                                 "RSUITE_INBOX_FIXTURE_PORT": pg_port})
-            for admin, expected in ((a, 3), (b, 2)):
+            for admin, expected in ((a, 1), (b, 1)):
                 info = admin.request("$JS.API.CONSUMER.INFO.EVENTS.IDENTITY", b"")
                 assert "error" not in info, info
                 assert info["ack_floor"]["stream_seq"] == expected, info
@@ -145,8 +161,11 @@ def run(workspace, bundle, evidence):
     except (OSError, RuntimeError, AssertionError, ValueError, subprocess.CalledProcessError):
         # Fixture logs contain no production data and expose broker ACL failures.
         subprocess.run(["docker", "logs", name], check=False)
+        subprocess.run(["docker", "logs", inbox_broker], check=False)
         raise
     finally:
+        subprocess.run(["docker", "rm", "-f", "-v", inbox_broker], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if pg:
             subprocess.run(["docker", "rm", "-f", "-v", pg], check=False,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
