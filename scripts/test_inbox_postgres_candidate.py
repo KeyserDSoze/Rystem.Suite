@@ -198,7 +198,7 @@ def reconcile(org, number, consumer="settings-projection", payload=b"fixture", s
             f"decode('{envelope(org, number, payload).hex()}','hex'),{sequence})")
 
 
-def reconciliation_race(f, number, quarantined, end):
+def reconciliation_race(f, number, quarantined, end, resolve=False):
     db = "outbox_a"
     write = quarantine(ORG_A, number) if quarantined else register(ORG_A, number)
     first = subprocess.Popen(f.command(db), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -211,7 +211,7 @@ def reconciliation_race(f, number, quarantined, end):
         with ThreadPoolExecutor(max_workers=1) as pool:
             second = pool.submit(
                 f.sql, db, "SET application_name='reconciliation-contender'; "
-                f"SET statement_timeout='10s'; SELECT {reconcile(ORG_A, number)};",
+                f"SET statement_timeout='10s'; SELECT {resolve_exhausted(ORG_A, number) if resolve else reconcile(ORG_A, number)};",
             )
             try:
                 for _ in range(50):
@@ -227,7 +227,8 @@ def reconciliation_race(f, number, quarantined, end):
                 first.stdin.flush()
             assert first.wait(timeout=10) == 0, first.stderr.read()
             assert second.result(timeout=15) == (
-                "missing" if end == "ROLLBACK" else "quarantined" if quarantined else "applied")
+                ("stored" if resolve else "missing") if end == "ROLLBACK" else
+                "quarantined" if quarantined else "applied")
     finally:
         if first.poll() is None:
             first.kill()
@@ -249,6 +250,39 @@ def reconciliation_contract(f):
     for role in ("outbox_a_writer", "outbox_a_relay"):
         f.sql(a, "SELECT " + reconcile(ORG_A, 88) + ";", role=role, fail="42501")
     print("Reconciliation waits for real terminal writer commit/rollback without creating outcomes.")
+
+
+
+
+def resolve_exhausted(org, number, consumer="settings-projection", payload=b"fixture", sequence=42):
+    return reconcile(org, number, consumer, payload, sequence).replace(
+        "identity.reconcile_inbox(", "identity.resolve_exhausted(", 1)
+
+
+def exhaustion_resolution_contract(f):
+    a, b = "outbox_a", "outbox_b"
+    resolve = resolve_exhausted(ORG_A, 90)
+    assert f.sql(a, "BEGIN; SELECT " + resolve + "; ROLLBACK;") == "stored"
+    assert f.sql(a, "SELECT " + reconcile(ORG_A, 90) + ";") == "missing"
+    assert f.sql(a, "SELECT " + resolve + ";") == "stored"
+    assert f.sql(a, "SELECT " + resolve + ";") == "quarantined"
+    assert f.sql(a, "SELECT " + resolve_exhausted(ORG_A, 84) + ";") == "quarantined"
+    assert f.sql(a, "SELECT " + resolve_exhausted(ORG_A, 85) + ";") == "applied"
+    assert f.sql(a, "SELECT " + resolve_exhausted(ORG_A, 90, consumer="other-projection") + ";") == "stored"
+    assert f.sql(b, "SELECT " + resolve_exhausted(ORG_B, 90) + ";") == "stored"
+    f.sql(a, "SELECT " + resolve_exhausted(ORG_A, 90, payload=b"changed") + ";", fail="23505")
+    f.sql(a, "SELECT " + resolve_exhausted(ORG_A, 90, sequence=43) + ";", fail="23505")
+    f.sql(a, "SELECT " + resolve_exhausted(ORG_B, 90) + ";", fail="23503")
+    f.sql(a, "SELECT " + resolve_exhausted(ORG_A, 90, sequence=0) + ";", fail="23514")
+    f.sql(a, "SELECT " + register(ORG_A, 90) + ";", fail="55000")
+    for number, quarantined, end in (
+        (91, True, "COMMIT"), (92, False, "COMMIT"),
+        (93, True, "ROLLBACK"), (94, False, "ROLLBACK"),
+    ):
+        reconciliation_race(f, number, quarantined, end, resolve=True)
+    for role in ("outbox_a_writer", "outbox_a_relay"):
+        f.sql(a, "SELECT " + resolve + ";", role=role, fail="42501")
+    print("Atomic exhaustion resolution preserves terminal evidence and quarantines missing events.")
 
 
 
@@ -303,6 +337,7 @@ def main():
         contract(f)
         quarantine_contract(f)
         reconciliation_contract(f)
+        exhaustion_resolution_contract(f)
         rust_contract(f)
     finally:
         subprocess.run(["docker", "rm", "-f", "-v", cid], check=False,
