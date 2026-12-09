@@ -34,3 +34,16 @@ docker rm "$name" >/dev/null
 start
 python3 scripts/nats_events_contract.py "$port" replay
 echo "Scoped JetStream producer ACL, bounded retention, deduplication and persistence verified."
+
+# Exhaustion requires an independent fresh broker/volume; existing event
+# streams are deliberately full and already acknowledged.
+docker stop "$name" >/dev/null
+docker rm "$name" >/dev/null
+docker volume rm "$volume" >/dev/null
+docker volume create "$volume" >/dev/null
+start
+python3 scripts/nats_exhaustion_contract.py "$port" write
+docker stop "$name" >/dev/null
+docker rm "$name" >/dev/null
+start
+python3 scripts/nats_exhaustion_contract.py "$port" replay
