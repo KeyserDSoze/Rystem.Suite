@@ -10,6 +10,7 @@ on:
       - 'scripts/nats_events_contract.py'
       - 'scripts/nats_exhaustion.py'
       - 'scripts/nats_exhaustion_contract.py'
+      - 'scripts/nats_recovery_maintenance.py'
       - 'tests/fixtures/nats-events.conf'
       - 'probes/nats-producer/**'
       - 'probes/nats-consumer/**'
