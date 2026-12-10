@@ -190,3 +190,65 @@ def capacity_snapshot(client, org, pin):
         advisory_byte_slots_estimate=byte_slots, saturated=effective == 0,
         admission_allowed=source_count < source_max and effective > source_count,
     )
+
+
+def incident_reasons(fixture, org, pin):
+    # The query itself binds scope, active pin and generation; no interpolated SQL.
+    checkpoint(fixture, org, pin)
+    raw = fixture.sql(DB[org], """SELECT json_build_object(
+        'reasons',coalesce((SELECT json_agg(i.reason ORDER BY i.reason)
+            FROM identity.recovery_incident i WHERE i.organization_id=c.organization_id
+              AND i.consumer=c.consumer AND i.generation=c.generation),'[]'::json))
+        FROM identity.recovery_checkpoint c
+        JOIN r_suite.organization_identity m ON m.singleton AND m.organization_id=c.organization_id
+        WHERE c.consumer='identity' AND NOT c.sealed
+          AND c.events_created=:'events' AND c.exhaustion_created=:'exhaustion'
+          AND c.consumer_created=:'durable';""",
+        variables=dict(zip(("events", "exhaustion", "durable"), pin)))
+    try:
+        reasons = json.loads(raw)["reasons"]
+    except (ValueError, KeyError, TypeError) as error:
+        raise ValueError("incident state unavailable") from error
+    if not isinstance(reasons, list) or any(r not in ("gap", "saturated") for r in reasons):
+        raise ValueError("invalid incident state")
+    return tuple(reasons)
+
+
+def observe_incident(client, fixture, org, pin):
+    """Persist observations before returning the durable generation latch."""
+    cursor = checkpoint(fixture, org, pin)
+    snapshot = capacity_snapshot(client, org, pin)
+    if snapshot.advisory_last < cursor or cursor == MAX_SEQUENCE:
+        raise ValueError("invalid incident observation watermark")
+    reasons = []
+    if snapshot.saturated:
+        reasons.append("saturated")
+    if cursor < snapshot.advisory_last and advisory(client, cursor + 1) is None:
+        reasons.append("gap")
+    for reason in reasons:
+        result = fixture.sql(DB[org], """SELECT identity.record_recovery_incident(
+            :'org'::uuid,'identity',:'cursor'::bigint,:'high'::bigint,:'reason',
+            :'events',:'exhaustion',:'durable');""",
+            variables={"org": org, "cursor": str(cursor), "high": str(snapshot.advisory_last),
+                       "reason": reason, **dict(zip(("events", "exhaustion", "durable"), pin))})
+        if result not in ("recorded", "existing"):
+            raise ValueError("incident persistence unconfirmed")
+    return incident_reasons(fixture, org, pin)
+
+
+@dataclass(frozen=True)
+class AdmissionStatus:
+    capacity: CapacitySnapshot
+    incident_latched: bool
+    admission_allowed: bool
+
+
+def admission_status(client, fixture, org, pin):
+    """Observe and latch incidents; errors must deny admission, never allow it."""
+    reasons = observe_incident(client, fixture, org, pin)
+    capacity = capacity_snapshot(client, org, pin)
+    # A new saturation between snapshots must not be reported as allowed.
+    if capacity.saturated:
+        reasons = observe_incident(client, fixture, org, pin)
+        return AdmissionStatus(capacity, bool(reasons), False)
+    return AdmissionStatus(capacity, bool(reasons), capacity.admission_allowed and not reasons)
