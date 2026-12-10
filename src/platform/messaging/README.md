@@ -1090,3 +1090,41 @@ Admin operations must serialize topology replacement against cleanup;
 the SQL/NATS checks are not a distributed atomic fence. No production
 grants, live migrations, automatic deletion schedule or source event
 retention policy are introduced.
+
+
+## Advisory capacity telemetry and admission signal (#229)
+
+The isolated read-only capacity_snapshot reuses the three reviewed
+broker incarnation and scope checks. It requires finite message
+limits, limits retention, discard-new, file storage, no age expiry
+and the single source consumer. It exposes source retained count
+and count headroom, advisory retained count, sequence high watermark,
+message headroom, bytes used, byte headroom and an estimated
+maximum-size advisory budget (max_msg_size + 512 fixture overhead).
+A zero effective budget closes the admission signal. Even with
+headroom, the signal permits another source event only if a source
+message slot exists and the estimated advisory budget exceeds the
+entire current retained source count. Already resolved retained
+events are deliberately included in that conservative count.
+
+The combined proof uses a separate broker. After real exhaustion
+of one event per tenant, the test administrator reduces tenant A's
+advisory count limit to one. The read-only snapshot reports saturation
+and refuses admission. The fixture deliberately bypasses the signal
+and exhausts a second real event. A separate live subscription
+observes its actual MAX_DELIVERIES advisory while the full retained
+stream still has just one message and high watermark one. The
+source frame remains retained; tenant B is unaffected. An independent
+byte-pressure case checks the estimated byte budget boundary.
+
+This is a point-in-time admission signal, not a reservation or
+enforced producer/consumer gate. The estimated byte allowance is
+not exact server accounting and source byte capacity is not part
+of this signal. The separate INFO responses are not an atomic
+snapshot; concurrent producers, deliveries or administrative
+changes can invalidate it. It cannot certify that an earlier
+advisory was stored, nor reconstruct a lost advisory, even after
+cleanup frees capacity. Durable incident tracking, serialized
+admission, lost-advisory reconciliation and broker drain orchestration
+remain separate. No runtime configuration, dependency, production
+ACL or migration changes are introduced.
