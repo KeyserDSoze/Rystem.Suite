@@ -1163,3 +1163,41 @@ particular lost event. It does not detect unobserved short saturation
 or create a serialized producer reservation. The external admin fence
 and trusted maintenance credentials remain required. No operational
 migration, dependency, grant or production admission change.
+
+
+## Durable exclusive producer admission reservation (#231)
+
+The isolated owner-only checkpoint now carries a single outstanding
+admission reservation and a monotonic confirmed source-sequence floor.
+reserve_recovery_admission locks the checkpoint row and requires the
+exact active incarnation, expected committed advisory cursor, no
+unresolved incident, no pending reservation and a trusted capacity
+observation with a free source slot and sufficient estimated advisory
+budget. The predicted next source sequence and exact event ID/frame
+are persisted before any publication. A stale source high watermark
+below the confirmed floor is rejected even after the prior reservation
+has completed. The routine checks the canonical frame header and scope;
+the future producer adapter must validate the complete envelope.
+
+confirm_recovery_admission requires the same incarnation, pending
+event ID, exact frame and predicted source sequence. It clears the
+reservation and advances the source floor atomically. The trusted
+caller must first verify actual retained broker publication evidence;
+SQL alone cannot establish that publication occurred. An uncertain
+publication leaves its reservation intact, including after process
+disconnect. No expiry, unconditional cancel or automatic resend
+exists. Confirmation of an already admitted event remains possible
+while an incident is latched. New reservations are denied, and pending
+reservations prevent sealing or rotation. A fresh generation resets
+the source floor only through the reviewed rotation routine.
+
+The SQL fixture tests concurrent sessions contending on the same row,
+rollback of reservation and confirmation, disconnect with a durable
+pending reservation, mismatched evidence, stale snapshots, tenant and
+role isolation, incident refusal and rotation reset. These are database
+serialization primitives, not an enforced broker admission protocol.
+The caller must validate fresh capacity and topology, exclude bypass
+publishers and coordinate administrative mutations. Actual Rust/NATS
+publisher integration, duplicate/uncertain publication reconciliation,
+safe administrative cancellation and incident resolution remain open.
+No live migration, dependency or production ACL changes.
