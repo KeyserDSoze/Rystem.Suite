@@ -524,6 +524,110 @@ def incident_contract(f):
 
 
 
+
+def admission_contract(f):
+    a, b = "outbox_a", "outbox_b"
+    consumer = "admission-projection"
+    key = f"'{ORG_A}','{consumer}'"
+    args = ",".join(f"'{v}'" for v in PIN)
+    new = ",".join(f"'{v}'" for v in NEW_PIN)
+    for db, org in ((a, ORG_A), (b, ORG_B)):
+        f.sql(db, f"INSERT INTO identity.recovery_checkpoint(organization_id,consumer,events_created,exhaustion_created,consumer_created) VALUES ('{org}','{consumer}',{args});")
+
+    def reserve(number=161, source_high=0, source_count=0, source_slots=2, budget=8, cursor=0, org=ORG_A, pin=PIN, payload=b"fixture"):
+        values = ",".join(f"'{v}'" for v in pin)
+        return (f"identity.reserve_recovery_admission('{org}','{consumer}',{cursor},{source_high},"
+                f"{source_count},{source_slots},{budget},'{event_id(number)}',"
+                f"decode('{envelope(org, number, payload).hex()}','hex'),{values})")
+
+    def confirm(number=161, sequence=1, org=ORG_A, pin=PIN, payload=b"fixture"):
+        values = ",".join(f"'{v}'" for v in pin)
+        return (f"identity.confirm_recovery_admission('{org}','{consumer}',"
+                f"'{event_id(number)}',decode('{envelope(org, number, payload).hex()}','hex'),"
+                f"{sequence},{values})")
+
+    def state(db):
+        return f.sql(db, f"SELECT admission_floor,coalesce(admission_sequence,0),admission_event IS NOT NULL "
+                         f"FROM identity.recovery_checkpoint WHERE consumer='{consumer}';")
+
+    def seal(final=0):
+        return f"SELECT identity.seal_recovery_checkpoint({key},{final},{args});"
+
+    assert state(a) == "0|0|f"
+    assert f.sql(a, "BEGIN; SELECT " + reserve() + "; ROLLBACK;") == "1"
+    assert state(a) == "0|0|f"
+    for call in (reserve(source_slots=0), reserve(source_count=1, budget=1),
+                 reserve(source_high=-1), reserve(source_high=0, source_count=1),
+                 reserve(source_high=9223372036854775807)):
+        f.sql(a, "SELECT " + call + ";", fail="23514")
+    f.sql(a, "SELECT " + reserve(cursor=1) + ";", fail="55000")
+    f.sql(a, "SELECT " + reserve(org=ORG_B) + ";", fail="23503")
+    f.sql(a, "SELECT " + reserve(pin=NEW_PIN) + ";", fail="55000")
+
+    # Two independent SQL sessions contend on the checkpoint row. The winner
+    # commits a reservation and disconnects without confirming any publish.
+    first = subprocess.Popen(f.command(a), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, bufsize=1)
+    try:
+        first.stdin.write("BEGIN; SELECT " + reserve() + ";\n")
+        first.stdin.flush()
+        assert select.select([first.stdout], [], [], 10)[0]
+        assert first.stdout.readline().strip() == "1"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            second = pool.submit(f.sql, a, "SET application_name='admission-contender'; "
+                                 "SET statement_timeout='10s'; SELECT " + reserve(162) + ";", fail="55000")
+            try:
+                for _ in range(50):
+                    if f.sql(a, """SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                        WHERE application_name='admission-contender' AND wait_event_type='Lock');""") == "t":
+                        break
+                    assert not second.done()
+                    time.sleep(0.1)
+                else:
+                    raise AssertionError("admission contender did not wait")
+            finally:
+                first.stdin.write("COMMIT;\n\\q\n")
+                first.stdin.flush()
+                assert first.wait(timeout=10) == 0, first.stderr.read()
+            second.result(timeout=15)
+    finally:
+        if first.poll() is None:
+            first.kill()
+            first.wait(timeout=10)
+    assert state(a) == "0|1|t"
+    assert state(b) == "0|0|f"
+    f.sql(a, "SELECT " + reserve() + ";", fail="55000")
+    f.sql(a, seal(), fail="55000")
+    f.sql(a, "SELECT " + confirm(162) + ";", fail="23505")
+    f.sql(a, "SELECT " + confirm(sequence=2) + ";", fail="23505")
+    f.sql(a, "SELECT " + confirm(payload=b"changed") + ";", fail="23505")
+    f.sql(a, "SELECT " + confirm(pin=NEW_PIN) + ";", fail="55000")
+    assert f.sql(a, "BEGIN; SELECT " + confirm() + "; ROLLBACK;") == "confirmed"
+    assert state(a) == "0|1|t"
+    assert f.sql(a, "SELECT " + confirm() + ";") == "confirmed"
+    assert state(a) == "1|0|f"
+    f.sql(a, "SELECT " + confirm() + ";", fail="55000")
+    f.sql(a, "SELECT " + reserve(162) + ";", fail="55000")
+    assert f.sql(a, "SELECT " + reserve(162, source_high=1, source_count=1, source_slots=1) + ";") == "2"
+    assert f.sql(a, f"SELECT identity.record_recovery_incident({key},0,1,'saturated',{args});") == "recorded"
+    # Allow confirmation of the already admitted event while latched.
+    assert f.sql(a, "SELECT " + confirm(162, sequence=2) + ";") == "confirmed"
+    f.sql(a, "SELECT " + reserve(163, source_high=2, source_count=1, source_slots=1) + ";", fail="55000")
+    assert state(a) == "2|0|f"
+    assert f.sql(b, "SELECT " + reserve(org=ORG_B) + ";") == "1"
+    assert f.sql(b, "SELECT " + confirm(org=ORG_B) + ";") == "confirmed"
+    assert f.sql(b, f"SELECT identity.seal_recovery_checkpoint('{ORG_B}','{consumer}',0,{args});") == "sealed"
+    f.sql(b, "SELECT " + reserve(org=ORG_B, source_high=1) + ";", fail="55000")
+    assert f.sql(b, f"SELECT identity.rotate_recovery_checkpoint('{ORG_B}','{consumer}',0,{args},{new});") == "rotated"
+    assert state(b) == "0|0|f"
+    f.sql(b, "SELECT " + reserve(org=ORG_B) + ";", fail="55000")
+    for role in ("outbox_a_writer", "outbox_a_relay"):
+        for call in (reserve(), confirm()):
+            f.sql(a, "SELECT " + call + ";", role=role, fail="42501")
+    print("Durable exclusive admission, concurrent wait, uncertain hold and monotonic source fence verified.")
+
+
+
 def rust_contract(f):
     with tempfile.TemporaryDirectory(prefix="rsuite-inbox-repository-") as directory:
         workspace = Path(directory)
@@ -580,6 +684,7 @@ def main():
         rotation_contract(f)
         retention_contract(f)
         incident_contract(f)
+        admission_contract(f)
         rust_contract(f)
     finally:
         subprocess.run(["docker", "rm", "-f", "-v", cid], check=False,
