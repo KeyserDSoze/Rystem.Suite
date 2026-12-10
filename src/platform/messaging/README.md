@@ -1049,3 +1049,44 @@ retention is separate. This does not free broker storage, detect lost
 advisories or prevent broker saturation. Broker drain and cleanup,
 operational retention policy and production enrollment remain open.
 No live migration, dependency or production ACL changes.
+
+
+## Checkpoint-gated advisory maintenance (#228)
+
+The isolated Python maintenance candidate uses a separate tenant-scoped
+identity with the exact recovery INFO/GET subjects and only one
+additional mutation subject: STREAM.MSG.DELETE.EXHAUSTION. It never
+deletes source events, purges streams, acknowledges deliveries or
+changes topology. Recovery clients remain read-only.
+
+cleanup_committed obtains the actual committed checkpoint from the
+tenant database and checks its organization marker, identity consumer,
+active state and exact approved incarnation. It refuses sequences
+beyond the cursor, invalid sequences, regressed broker watermarks and
+mismatched topology. Retained advisory and source evidence are
+validated before a single-message deletion; the boundary and pin are
+rechecked immediately before mutation. An explicit broker message-not-
+found response for a committed sequence allows idempotent retry, not
+an arbitrary transport or authorization error. A successful response
+and observed absence confirm deletion in this fixture.
+
+inspect_next distinguishes ready (exact next advisory and source
+evidence), gap (explicitly missing next advisory within the observed
+high watermark), and idle (next cursor beyond that watermark). Idle
+is a snapshot, not proof that all advisories were durably captured.
+A discard-new rejection before sequence allocation can be invisible
+to these checks; broker saturation telemetry, admission control and
+lost-advisory reconciliation remain necessary.
+
+The combined fixture tests refusal of an actual retained unprocessed
+advisory, successful deletion after durable resolution, repeated
+cleanup, preservation of both source frames and tenant B, denied
+mutation subjects and a deliberate missing unprocessed advisory in
+tenant B. Its administrator-only fault injection is not a recovery
+operation. The separate maintenance identity is trusted: its broker
+ACL restricts subjects but cannot enforce the SQL cursor on a raw
+DELETE request. Do not expose its credentials to recovery workers.
+Admin operations must serialize topology replacement against cleanup;
+the SQL/NATS checks are not a distributed atomic fence. No production
+grants, live migrations, automatic deletion schedule or source event
+retention policy are introduced.
