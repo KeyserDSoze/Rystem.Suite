@@ -340,6 +340,62 @@ CREATE TABLE identity.recovery_retired (
 );
 REVOKE ALL ON identity.recovery_retired FROM PUBLIC;
 
+
+-- Durable first observation per reason and active generation. This is a
+-- latch, not a proof of a specific lost event or a repair authorization.
+CREATE TABLE identity.recovery_incident (
+    organization_id uuid NOT NULL,
+    consumer text COLLATE "C" NOT NULL,
+    generation bigint NOT NULL CHECK (generation > 0),
+    reason text COLLATE "C" NOT NULL CHECK (reason IN ('saturated','gap')),
+    observed_cursor bigint NOT NULL CHECK (observed_cursor >= 0),
+    observed_high bigint NOT NULL CHECK (observed_high >= observed_cursor),
+    observed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    CHECK (reason <> 'gap' OR observed_high > observed_cursor),
+    PRIMARY KEY (organization_id,consumer,generation,reason),
+    FOREIGN KEY (organization_id,consumer)
+        REFERENCES identity.recovery_checkpoint(organization_id,consumer)
+);
+REVOKE ALL ON identity.recovery_incident FROM PUBLIC;
+
+CREATE FUNCTION identity.record_recovery_incident(
+    p_org uuid,p_consumer text,p_cursor bigint,p_high bigint,p_reason text,
+    p_events text,p_exhaustion text,p_durable text
+) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    c identity.recovery_checkpoint%ROWTYPE;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'incident requires read committed' USING ERRCODE='25000';
+    END IF;
+    IF p_reason IS NULL OR p_reason NOT IN ('saturated','gap')
+       OR p_cursor IS NULL OR p_cursor<0 OR p_high IS NULL OR p_high<p_cursor
+       OR (p_reason='gap' AND p_high=p_cursor) THEN
+        RAISE EXCEPTION 'invalid incident observation' USING ERRCODE='23514';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity
+                   WHERE singleton AND organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign recovery scope' USING ERRCODE='23503';
+    END IF;
+    SELECT r.* INTO c FROM identity.recovery_checkpoint r
+        WHERE r.organization_id=p_org AND r.consumer=p_consumer FOR UPDATE;
+    IF NOT FOUND OR c.sealed OR c.last_advisory IS DISTINCT FROM p_cursor
+       OR c.events_created IS DISTINCT FROM p_events
+       OR c.exhaustion_created IS DISTINCT FROM p_exhaustion
+       OR c.consumer_created IS DISTINCT FROM p_durable THEN
+        RAISE EXCEPTION 'incident observation no longer matches checkpoint' USING ERRCODE='55000';
+    END IF;
+    INSERT INTO identity.recovery_incident(
+        organization_id,consumer,generation,reason,observed_cursor,observed_high)
+        VALUES(p_org,p_consumer,c.generation,p_reason,p_cursor,p_high)
+        ON CONFLICT (organization_id,consumer,generation,reason) DO NOTHING;
+    IF FOUND THEN RETURN 'recorded'; END IF;
+    RETURN 'existing';
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.record_recovery_incident(uuid,text,bigint,bigint,text,text,text,text) FROM PUBLIC;
+
 -- Caller must independently fence admissions and attest broker drain.
 -- This routine establishes a database-side fence only.
 CREATE FUNCTION identity.seal_recovery_checkpoint(
@@ -367,6 +423,11 @@ BEGIN
        OR c.exhaustion_created IS DISTINCT FROM p_exhaustion
        OR c.consumer_created IS DISTINCT FROM p_durable THEN
         RAISE EXCEPTION 'seal identity or watermark mismatch' USING ERRCODE='55000';
+    END IF;
+    IF EXISTS (SELECT 1 FROM identity.recovery_incident i
+               WHERE i.organization_id=p_org AND i.consumer=p_consumer
+                 AND i.generation=c.generation) THEN
+        RAISE EXCEPTION 'unresolved recovery incident' USING ERRCODE='55000';
     END IF;
     SELECT count(*),coalesce(max(j.advisory_sequence),0),coalesce(min(j.advisory_sequence),0)
         INTO entries,highest,lowest
@@ -410,6 +471,11 @@ BEGIN
        OR c.consumer_created IS DISTINCT FROM p_durable
        OR c.generation=9223372036854775807 THEN
         RAISE EXCEPTION 'rotation requires exact sealed generation' USING ERRCODE='55000';
+    END IF;
+    IF EXISTS (SELECT 1 FROM identity.recovery_incident i
+               WHERE i.organization_id=p_org AND i.consumer=p_consumer
+                 AND i.generation=c.generation) THEN
+        RAISE EXCEPTION 'unresolved recovery incident' USING ERRCODE='55000';
     END IF;
     IF p_new_events IS NULL OR p_new_exhaustion IS NULL OR p_new_durable IS NULL
        OR octet_length(p_new_events) NOT BETWEEN 20 AND 64
