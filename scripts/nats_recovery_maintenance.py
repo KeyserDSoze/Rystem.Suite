@@ -4,6 +4,7 @@ The caller must serialize topology replacement against maintenance and recovery.
 A committed cursor is the deletion boundary, not a broker ACK or drain proof.
 """
 import json
+from dataclasses import dataclass
 
 from nats_events_contract import ORG_A, ORG_B
 from nats_exhaustion import ADVISORY, MAX_SEQUENCE, discover, positive_sequence
@@ -48,7 +49,7 @@ def checkpoint(fixture, org, pin):
     return row["cursor"]
 
 
-def topology(client, org, pin):
+def topology_info(client, org, pin):
     events = request(client, "$JS.API.STREAM.INFO.EVENTS")
     exhaustion = request(client, "$JS.API.STREAM.INFO.EXHAUSTION")
     consumer = request(client, "$JS.API.CONSUMER.INFO.EVENTS.IDENTITY")
@@ -61,6 +62,11 @@ def topology(client, org, pin):
             or consumer.get("name") != "IDENTITY" or consumer.get("stream_name") != "EVENTS"
             or c.get("max_deliver") != 5 or c.get("ack_policy") != "explicit"):
         raise ValueError("broker incarnation mismatch")
+    return events, exhaustion, consumer
+
+
+def topology(client, org, pin):
+    _, exhaustion, _ = topology_info(client, org, pin)
     state = exhaustion.get("state", {})
     last = state.get("last_seq")
     if type(last) is not int or not 0 <= last <= MAX_SEQUENCE:
@@ -121,3 +127,66 @@ def cleanup_committed(client, fixture, org, pin, sequence):
     if advisory(client, sequence) is not None:
         raise ValueError("advisory deletion not observed")
     return "deleted"
+
+
+@dataclass(frozen=True)
+class CapacitySnapshot:
+    source_messages: int
+    source_slots: int
+    advisory_messages: int
+    advisory_last: int
+    advisory_slots: int
+    advisory_bytes: int
+    advisory_byte_headroom: int
+    advisory_byte_slots_estimate: int
+    saturated: bool
+    admission_allowed: bool
+
+
+def bounded_int(value, minimum=0, maximum=MAX_SEQUENCE):
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise ValueError("invalid bounded capacity metadata")
+    return value
+
+
+def capacity_snapshot(client, org, pin):
+    """Read-only signal, not a reservation or guarantee of advisory capture."""
+    if org not in DB or not isinstance(pin, (list, tuple)) or len(pin) != 3:
+        raise ValueError("invalid recovery scope")
+    events, exhaustion, consumer = topology_info(client, org, pin)
+    source, config = events["config"], exhaustion["config"]
+    # Fixed fixture semantics: do not infer capacity from an eviction-based,
+    # expiring or unbounded stream. Reject multiple-consumer topologies too.
+    for stream in (source, config):
+        if (stream.get("retention") != "limits" or stream.get("discard") != "new"
+                or stream.get("storage") != "file" or stream.get("max_age") != 0
+                or stream.get("num_replicas") != 1):
+            raise ValueError("unexpected capacity policy")
+    source_state, state = events["state"], exhaustion["state"]
+    if source_state.get("consumer_count") != 1:
+        raise ValueError("unexpected source consumer count")
+    source_max = bounded_int(source.get("max_msgs"), 1)
+    source_count = bounded_int(source_state.get("messages"), 0, source_max)
+    maximum = bounded_int(config.get("max_msgs"), 1)
+    messages = bounded_int(state.get("messages"), 0, maximum)
+    max_bytes = bounded_int(config.get("max_bytes"), 1)
+    used_bytes = bounded_int(state.get("bytes"), 0, max_bytes)
+    max_message = bounded_int(config.get("max_msg_size"), 1, max_bytes)
+    last = bounded_int(state.get("last_seq"), messages)
+    slots = maximum - messages
+    byte_headroom = max_bytes - used_bytes
+    # Deliberately reserve an extra 512 bytes per maximum-size advisory for
+    # fixture storage overhead. This is a conservative estimate, not the
+    # server's exact storage accounting or a distributed capacity reservation.
+    byte_slots = byte_headroom // (max_message + 512)
+    effective = min(slots, byte_slots)
+    # Reserve one advisory per retained source event, even already resolved
+    # ones. This may block unnecessarily but never treats idle as proof of
+    # headroom. Multiple workers must be fenced elsewhere.
+    return CapacitySnapshot(
+        source_messages=source_count, source_slots=source_max-source_count,
+        advisory_messages=messages, advisory_last=last, advisory_slots=slots,
+        advisory_bytes=used_bytes, advisory_byte_headroom=byte_headroom,
+        advisory_byte_slots_estimate=byte_slots, saturated=effective == 0,
+        admission_allowed=source_count < source_max and effective > source_count,
+    )
