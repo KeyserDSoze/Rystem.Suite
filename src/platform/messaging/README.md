@@ -1128,3 +1128,38 @@ cleanup frees capacity. Durable incident tracking, serialized
 admission, lost-advisory reconciliation and broker drain orchestration
 remain separate. No runtime configuration, dependency, production
 ACL or migration changes are introduced.
+
+
+## Durable recovery incident latch (#230)
+
+The owner-only recovery_incident table records the first observed
+saturation or advisory gap per tenant/consumer generation and reason,
+including the exact observed committed cursor, broker high watermark
+and timestamp. The record routine locks the same checkpoint row used
+by recovery and verifies the active incarnation and expected cursor.
+A stale observation is rejected rather than silently attributed to a
+different generation. The first observation is preserved on repetition.
+No incident operation creates a terminal receipt or advances the cursor.
+
+The trusted maintenance observer checks the scoped broker snapshot and
+records saturation or an explicitly missing next advisory within its
+high watermark. AdmissionStatus combines the capacity signal with the
+durable incident latch; an incident denies admission even after
+capacity is restored. Observations must commit before being reported
+as latched. On errors, callers must deny admission. Existing recovery
+and committed advisory cleanup may continue; seal and rotation refuse
+any unresolved incident in the current generation.
+
+Real SQL tests cover rollback, invalid observations, exact pin and
+cursor checks, first observation preservation, denied roles and
+independent tenant state. Combined tests deliberately reduce capacity,
+restore it while a source slot remains, confirm the latch still denies
+admission, then continue fixture recovery and observe a real gap.
+There is intentionally no clearing routine yet. Administrative
+reconciliation and explicit audited incident resolution must precede
+rotation; deleting incident rows directly is not a supported recovery
+procedure. This latch is evidence of observed risk, not proof of a
+particular lost event. It does not detect unobserved short saturation
+or create a serialized producer reservation. The external admin fence
+and trusted maintenance credentials remain required. No operational
+migration, dependency, grant or production admission change.
