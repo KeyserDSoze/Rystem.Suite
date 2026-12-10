@@ -11,7 +11,8 @@ import time
 import tomllib
 
 from nats_events_contract import ORG_A, ORG_B, check_state, connection, create_stream, create_consumer, publish, pull, raw_request, PULL
-from nats_exhaustion_contract import setup as setup_exhaustion
+from nats_exhaustion_contract import setup as setup_exhaustion, expect_invalid
+from nats_recovery_maintenance import cleanup_committed, inspect_next
 from probe_nats import MANIFEST
 from probe_postgres_workspace import ROOT
 from probe_webauthn import sha256
@@ -68,6 +69,12 @@ def crash_contract(fixture, executable, port, pg_port, pins):
             time.sleep(0.1)
         else:
             raise AssertionError("second exhaustion advisory unavailable")
+
+    # The second real advisory exists, but the committed cursor is still one.
+    with connection(port, "maintenance-a", "fixture-maintenance-a") as maintenance:
+        pin = json.loads(pins["RSUITE_RECOVERY_PIN_A"])
+        assert inspect_next(maintenance, fixture, ORG_A, pin) == "ready"
+        expect_invalid(cleanup_committed, maintenance, fixture, ORG_A, pin, 2)
 
     db = "outbox_a"
     event_id = "4a4a4a4a-4a4a-4a4a-4a4a-4a4a4a4a4a4a"
@@ -163,6 +170,72 @@ def crash_contract(fixture, executable, port, pg_port, pins):
             assert admin.api("STREAM.INFO")["state"]["messages"] == 2
             assert admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["state"]["messages"] == 2
         print("SIGKILL after checkpoint commit preserved exactly one outcome; fresh process resumed.", flush=True)
+
+
+
+
+def cleanup_contract(fixture, port, pins):
+    pin_a = json.loads(pins["RSUITE_RECOVERY_PIN_A"])
+    pin_b = json.loads(pins["RSUITE_RECOVERY_PIN_B"])
+    with connection(port, "maintenance-a", "fixture-maintenance-a") as maintenance:
+        assert inspect_next(maintenance, fixture, ORG_A, pin_a) == "idle"
+        expect_invalid(cleanup_committed, maintenance, fixture, ORG_A, pin_a, 3)
+        expect_invalid(cleanup_committed, maintenance, fixture, ORG_A, pin_a, 0)
+        expect_invalid(cleanup_committed, maintenance, fixture, ORG_B, pin_b, 1)
+        stale = [*pin_a[:2], "2026-01-01T00:00:00Z"]
+        expect_invalid(cleanup_committed, maintenance, fixture, ORG_A, stale, 1)
+        assert cleanup_committed(maintenance, fixture, ORG_A, pin_a, 1) == "deleted"
+        assert cleanup_committed(maintenance, fixture, ORG_A, pin_a, 1) == "already_absent"
+        assert cleanup_committed(maintenance, fixture, ORG_A, pin_a, 2) == "deleted"
+        assert cleanup_committed(maintenance, fixture, ORG_A, pin_a, 2) == "already_absent"
+        assert inspect_next(maintenance, fixture, ORG_A, pin_a) == "idle"
+        for subject in ("$JS.API.STREAM.MSG.DELETE.EVENTS",
+                        "$JS.API.STREAM.DELETE.EXHAUSTION",
+                        "$JS.API.STREAM.PURGE.EXHAUSTION",
+                        "$JS.API.STREAM.INFO.OTHER", "$JS.API.CONSUMER.DELETE.EVENTS.IDENTITY",
+                        PULL, "$JS.ACK.EVENTS.IDENTITY.1.1.1.1.0",
+                        "rsuite.events.v1." + ORG_A + ".identity.organization-updated.v1"):
+            maintenance.denied(f"PUB {subject} 0\r\n".encode(), b"permissions violation")
+        maintenance.denied(b"SUB _INBOX.> 900", b"permissions violation")
+    with connection(port, "recovery-a", "fixture-recovery-a") as recovery:
+        recovery.denied(b"PUB $JS.API.STREAM.MSG.DELETE.EXHAUSTION 0\r\n", b"permissions violation")
+    with connection(port, "admin-a", "fixture-admin-a") as admin:
+        assert admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["state"]["messages"] == 0
+        check_state(admin, ORG_A, [(71, b"exhausted"), (74, b"crash-window")])
+    with connection(port, "admin-b", "fixture-admin-b") as admin:
+        assert admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["state"]["messages"] == 1
+        check_state(admin, ORG_B, [(72, b"exhausted")])
+    assert fixture.sql("outbox_a", "SELECT last_advisory FROM identity.recovery_checkpoint;") == "2"
+    assert fixture.sql("outbox_a", "SELECT count(*) FROM identity.recovery_journal;") == "2"
+
+    # Demonstrate an actual missing unprocessed sequence within the observed
+    # broker high watermark. Only the test administrator injects this fault.
+    with connection(port, "producer-b", "fixture-producer-b") as producer:
+        publish(producer, ORG_B, 75, b"gap", 2)
+    with connection(port, "consumer-b", "fixture-consumer-b") as consumer, connection(
+        port, "admin-b", "fixture-admin-b"
+    ) as admin:
+        for attempt in range(1, 6):
+            pull(consumer, ORG_B, 75, b"gap", attempt, 2)
+        time.sleep(2.2)
+        for _ in range(30):
+            _, reply, headers, body = raw_request(consumer, PULL, b'{"batch":1,"no_wait":true}')
+            assert reply is None and headers.startswith(b"NATS/1.0 404") and not body
+            if admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["state"]["messages"] == 2:
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError("gap fixture advisory unavailable")
+        with connection(port, "maintenance-b", "fixture-maintenance-b") as maintenance:
+            assert inspect_next(maintenance, fixture, ORG_B, pin_b) == "ready"
+            expect_invalid(cleanup_committed, maintenance, fixture, ORG_B, pin_b, 2)
+        assert admin.request("$JS.API.STREAM.MSG.DELETE.EXHAUSTION", b'{"seq":2}')["success"]
+        with connection(port, "maintenance-b", "fixture-maintenance-b") as maintenance:
+            assert inspect_next(maintenance, fixture, ORG_B, pin_b) == "gap"
+            expect_invalid(cleanup_committed, maintenance, fixture, ORG_B, pin_b, 2)
+        check_state(admin, ORG_B, [(72, b"exhausted"), (75, b"gap")])
+    assert fixture.sql("outbox_b", "SELECT last_advisory FROM identity.recovery_checkpoint;") == "1"
+    print("Checkpoint-gated advisory cleanup, idempotent retry, scoped ACL and actual gap verified.")
 
 
 
@@ -316,6 +389,7 @@ def run(workspace, bundle, evidence):
                 assert info["state"]["messages"] == 1
         print("Real Rust exhaustion discovery-to-resolution verified without deleting retained evidence.")
         crash_contract(fixture, crash_executable, recovery_port, pg_port, pins)
+        cleanup_contract(fixture, recovery_port, pins)
         def reject_stale_pin():
             subprocess.run([*inbox_command, "real_recovery_rejects_recreated_topology"],
                            cwd=workspace, check=True, timeout=30,
