@@ -262,6 +262,9 @@ def saturation_contract(port):
             assert healthy.advisory_messages == 1 and healthy.advisory_last == 1
             assert healthy.advisory_slots == 7 and healthy.source_messages == 1
             assert healthy.admission_allowed and not healthy.saturated
+            assert healthy.advisory_bytes > 0
+            assert healthy.advisory_byte_headroom == 65536 - healthy.advisory_bytes
+            assert healthy.advisory_byte_slots_estimate == healthy.advisory_byte_headroom // (4096 + 512)
             expect_invalid(capacity_snapshot, reader_a, ORG_B, pin_b)
             # Only the trusted administrator deliberately reduces capacity.
             config = admin_a.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["config"]
@@ -307,6 +310,18 @@ def saturation_contract(port):
             check_state(admin_b, ORG_B, [(72, b"exhausted")])
             assert capacity_snapshot(reader_b, ORG_B, pin_b).advisory_last == 1
             assert capacity_snapshot(reader_b, ORG_B, pin_b).admission_allowed
+
+            # Independent byte-pressure boundary: retain the existing message
+            # but leave less than one estimated maximum-size advisory slot.
+            config_b = admin_b.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["config"]
+            used_b = capacity_snapshot(reader_b, ORG_B, pin_b).advisory_bytes
+            config_b["max_bytes"] = used_b + 4096
+            update_b = admin_b.request("$JS.API.STREAM.UPDATE.EXHAUSTION", json.dumps(config_b).encode())
+            assert "error" not in update_b, update_b
+            pressure = capacity_snapshot(reader_b, ORG_B, pin_b)
+            assert pressure.advisory_slots == 7 and pressure.advisory_byte_headroom == 4096
+            assert pressure.advisory_byte_slots_estimate == 0
+            assert pressure.saturated and not pressure.admission_allowed
     print("Actual discard-new saturation: live advisory emitted without retained sequence; admission signal closed.", flush=True)
 
 
