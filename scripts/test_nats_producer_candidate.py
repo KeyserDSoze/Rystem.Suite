@@ -12,7 +12,7 @@ import tomllib
 
 from nats_events_contract import ORG_A, ORG_B, check_state, connection, create_stream, create_consumer, publish, pull, raw_request, PULL
 from nats_exhaustion_contract import setup as setup_exhaustion, expect_invalid
-from nats_recovery_maintenance import cleanup_committed, inspect_next, capacity_snapshot
+from nats_recovery_maintenance import cleanup_committed, inspect_next, capacity_snapshot, observe_incident, admission_status
 from nats_exhaustion import ADVISORY, validate_advisory
 from probe_nats import MANIFEST
 from probe_postgres_workspace import ROOT
@@ -180,16 +180,31 @@ def cleanup_contract(fixture, port, pins):
     pin_b = json.loads(pins["RSUITE_RECOVERY_PIN_B"])
     with connection(port, "maintenance-a", "fixture-maintenance-a") as maintenance:
         assert inspect_next(maintenance, fixture, ORG_A, pin_a) == "idle"
+        assert observe_incident(maintenance, fixture, ORG_A, pin_a) == ()
+        assert not admission_status(maintenance, fixture, ORG_A, pin_a).incident_latched
         expect_invalid(cleanup_committed, maintenance, fixture, ORG_A, pin_a, 3)
         expect_invalid(cleanup_committed, maintenance, fixture, ORG_A, pin_a, 0)
         expect_invalid(cleanup_committed, maintenance, fixture, ORG_B, pin_b, 1)
         stale = [*pin_a[:2], "2026-01-01T00:00:00Z"]
         expect_invalid(cleanup_committed, maintenance, fixture, ORG_A, stale, 1)
+        with connection(port, "admin-a", "fixture-admin-a") as admin:
+            config = admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["config"]
+            config["max_msgs"] = 2
+            assert "error" not in admin.request("$JS.API.STREAM.UPDATE.EXHAUSTION", json.dumps(config).encode())
+        assert observe_incident(maintenance, fixture, ORG_A, pin_a) == ("saturated",)
+        assert observe_incident(maintenance, fixture, ORG_A, pin_a) == ("saturated",)
         assert cleanup_committed(maintenance, fixture, ORG_A, pin_a, 1) == "deleted"
         assert cleanup_committed(maintenance, fixture, ORG_A, pin_a, 1) == "already_absent"
         assert cleanup_committed(maintenance, fixture, ORG_A, pin_a, 2) == "deleted"
         assert cleanup_committed(maintenance, fixture, ORG_A, pin_a, 2) == "already_absent"
         assert inspect_next(maintenance, fixture, ORG_A, pin_a) == "idle"
+        with connection(port, "admin-a", "fixture-admin-a") as admin:
+            config = admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["config"]
+            config["max_msgs"] = 8
+            assert "error" not in admin.request("$JS.API.STREAM.UPDATE.EXHAUSTION", json.dumps(config).encode())
+        assert observe_incident(maintenance, fixture, ORG_A, pin_a) == ("saturated",)
+        status = admission_status(maintenance, fixture, ORG_A, pin_a)
+        assert not status.capacity.saturated and status.incident_latched and not status.admission_allowed
         for subject in ("$JS.API.STREAM.MSG.DELETE.EVENTS",
                         "$JS.API.STREAM.DELETE.EXHAUSTION",
                         "$JS.API.STREAM.PURGE.EXHAUSTION",
@@ -233,6 +248,8 @@ def cleanup_contract(fixture, port, pins):
         assert admin.request("$JS.API.STREAM.MSG.DELETE.EXHAUSTION", b'{"seq":2}')["success"]
         with connection(port, "maintenance-b", "fixture-maintenance-b") as maintenance:
             assert inspect_next(maintenance, fixture, ORG_B, pin_b) == "gap"
+            assert observe_incident(maintenance, fixture, ORG_B, pin_b) == ("gap",)
+            assert admission_status(maintenance, fixture, ORG_B, pin_b).incident_latched
             expect_invalid(cleanup_committed, maintenance, fixture, ORG_B, pin_b, 2)
         check_state(admin, ORG_B, [(72, b"exhausted"), (75, b"gap")])
     assert fixture.sql("outbox_b", "SELECT last_advisory FROM identity.recovery_checkpoint;") == "1"
