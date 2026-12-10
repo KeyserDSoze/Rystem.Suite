@@ -228,6 +228,17 @@ CREATE TABLE identity.recovery_checkpoint (
     last_advisory bigint NOT NULL DEFAULT 0 CHECK (last_advisory >= 0),
     pruned_through bigint NOT NULL DEFAULT 0 CHECK (pruned_through BETWEEN 0 AND last_advisory),
     CHECK (last_advisory - pruned_through <= 8),
+    admission_floor bigint NOT NULL DEFAULT 0 CHECK (admission_floor >= 0),
+    admission_event uuid,
+    admission_frame bytea,
+    admission_sequence bigint,
+    CHECK (
+        (admission_event IS NULL AND admission_frame IS NULL AND admission_sequence IS NULL)
+        OR (admission_event IS NOT NULL AND admission_frame IS NOT NULL AND admission_sequence IS NOT NULL
+            AND admission_event<>'00000000-0000-0000-0000-000000000000'
+            AND octet_length(admission_frame) BETWEEN 53 AND 65636
+            AND admission_sequence>admission_floor)
+    ),
     PRIMARY KEY (organization_id,consumer)
 );
 REVOKE ALL ON identity.recovery_checkpoint FROM PUBLIC;
@@ -429,6 +440,9 @@ BEGIN
                  AND i.generation=c.generation) THEN
         RAISE EXCEPTION 'unresolved recovery incident' USING ERRCODE='55000';
     END IF;
+    IF c.admission_event IS NOT NULL THEN
+        RAISE EXCEPTION 'unconfirmed producer admission' USING ERRCODE='55000';
+    END IF;
     SELECT count(*),coalesce(max(j.advisory_sequence),0),coalesce(min(j.advisory_sequence),0)
         INTO entries,highest,lowest
         FROM identity.recovery_journal j
@@ -477,6 +491,9 @@ BEGIN
                  AND i.generation=c.generation) THEN
         RAISE EXCEPTION 'unresolved recovery incident' USING ERRCODE='55000';
     END IF;
+    IF c.admission_event IS NOT NULL THEN
+        RAISE EXCEPTION 'unconfirmed producer admission' USING ERRCODE='55000';
+    END IF;
     IF p_new_events IS NULL OR p_new_exhaustion IS NULL OR p_new_durable IS NULL
        OR octet_length(p_new_events) NOT BETWEEN 20 AND 64
        OR octet_length(p_new_exhaustion) NOT BETWEEN 20 AND 64
@@ -498,9 +515,104 @@ BEGIN
         WHERE j.organization_id=p_org AND j.consumer=p_consumer AND j.generation=c.generation;
     UPDATE identity.recovery_checkpoint SET generation=c.generation+1,
         events_created=p_new_events,exhaustion_created=p_new_exhaustion,
-        consumer_created=p_new_durable,last_advisory=0,pruned_through=0,sealed=false
+        consumer_created=p_new_durable,last_advisory=0,pruned_through=0,sealed=false,admission_floor=0
         WHERE organization_id=p_org AND consumer=p_consumer;
     RETURN 'rotated';
 END;
 $body$;
 REVOKE ALL ON FUNCTION identity.rotate_recovery_checkpoint(uuid,text,bigint,text,text,text,text,text,text) FROM PUBLIC;
+
+
+-- Single outstanding publication reservation for the scoped generation.
+-- The trusted caller supplies freshly reviewed capacity and source watermark.
+-- A reservation is committed before the broker side effect and never expires.
+CREATE FUNCTION identity.reserve_recovery_admission(
+    p_org uuid,p_consumer text,p_cursor bigint,p_source_high bigint,
+    p_source_count bigint,p_source_slots bigint,p_budget bigint,
+    p_event uuid,p_frame bytea,p_events text,p_exhaustion text,p_durable text
+) RETURNS bigint
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    c identity.recovery_checkpoint%ROWTYPE;
+    next_sequence bigint;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'admission requires read committed' USING ERRCODE='25000';
+    END IF;
+    IF p_cursor IS NULL OR p_cursor<0 OR p_source_high IS NULL
+       OR p_source_high<0 OR p_source_high=9223372036854775807
+       OR p_source_count IS NULL OR p_source_count<0 OR p_source_count>p_source_high
+       OR p_source_slots IS NULL OR p_source_slots<=0
+       OR p_budget IS NULL OR p_budget<=p_source_count
+       OR p_event IS NULL OR p_event='00000000-0000-0000-0000-000000000000'
+       OR p_frame IS NULL OR octet_length(p_frame) NOT BETWEEN 53 AND 65636
+       OR substring(p_frame FROM 1 FOR 4)<>decode('52534501','hex')
+       OR substring(p_frame FROM 5 FOR 16)<>uuid_send(p_event)
+       OR substring(p_frame FROM 21 FOR 16)<>uuid_send(p_org)
+       OR substring(p_frame FROM 37 FOR 1)<>decode('01','hex') THEN
+        RAISE EXCEPTION 'invalid admission observation or frame' USING ERRCODE='23514';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity
+                   WHERE singleton AND organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign recovery scope' USING ERRCODE='23503';
+    END IF;
+    SELECT r.* INTO c FROM identity.recovery_checkpoint r
+        WHERE r.organization_id=p_org AND r.consumer=p_consumer FOR UPDATE;
+    IF NOT FOUND OR c.sealed OR c.last_advisory IS DISTINCT FROM p_cursor
+       OR c.events_created IS DISTINCT FROM p_events
+       OR c.exhaustion_created IS DISTINCT FROM p_exhaustion
+       OR c.consumer_created IS DISTINCT FROM p_durable
+       OR c.admission_event IS NOT NULL OR p_source_high<c.admission_floor THEN
+        RAISE EXCEPTION 'admission unavailable or stale observation' USING ERRCODE='55000';
+    END IF;
+    IF EXISTS (SELECT 1 FROM identity.recovery_incident i
+               WHERE i.organization_id=p_org AND i.consumer=p_consumer
+                 AND i.generation=c.generation) THEN
+        RAISE EXCEPTION 'unresolved recovery incident' USING ERRCODE='55000';
+    END IF;
+    next_sequence := p_source_high+1;
+    UPDATE identity.recovery_checkpoint SET admission_event=p_event,
+        admission_frame=p_frame,admission_sequence=next_sequence
+        WHERE organization_id=p_org AND consumer=p_consumer;
+    RETURN next_sequence;
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.reserve_recovery_admission(uuid,text,bigint,bigint,bigint,bigint,bigint,uuid,bytea,text,text,text) FROM PUBLIC;
+
+-- Only trusted confirmed retained publication evidence permits completion.
+-- Transport uncertainty deliberately leaves the reservation intact.
+CREATE FUNCTION identity.confirm_recovery_admission(
+    p_org uuid,p_consumer text,p_event uuid,p_frame bytea,p_sequence bigint,
+    p_events text,p_exhaustion text,p_durable text
+) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    c identity.recovery_checkpoint%ROWTYPE;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'admission requires read committed' USING ERRCODE='25000';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity
+                   WHERE singleton AND organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign recovery scope' USING ERRCODE='23503';
+    END IF;
+    SELECT r.* INTO c FROM identity.recovery_checkpoint r
+        WHERE r.organization_id=p_org AND r.consumer=p_consumer FOR UPDATE;
+    IF NOT FOUND OR c.sealed OR c.admission_event IS NULL
+       OR c.events_created IS DISTINCT FROM p_events
+       OR c.exhaustion_created IS DISTINCT FROM p_exhaustion
+       OR c.consumer_created IS DISTINCT FROM p_durable THEN
+        RAISE EXCEPTION 'admission missing or pin mismatch' USING ERRCODE='55000';
+    END IF;
+    IF c.admission_event IS DISTINCT FROM p_event
+       OR c.admission_frame IS DISTINCT FROM p_frame
+       OR c.admission_sequence IS DISTINCT FROM p_sequence THEN
+        RAISE EXCEPTION 'admission confirmation collision' USING ERRCODE='23505';
+    END IF;
+    UPDATE identity.recovery_checkpoint SET admission_floor=p_sequence,
+        admission_event=NULL,admission_frame=NULL,admission_sequence=NULL
+        WHERE organization_id=p_org AND consumer=p_consumer;
+    RETURN 'confirmed';
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.confirm_recovery_admission(uuid,text,uuid,bytea,bigint,text,text,text) FROM PUBLIC;
