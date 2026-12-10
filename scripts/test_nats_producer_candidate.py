@@ -180,8 +180,8 @@ def cleanup_contract(fixture, port, pins):
     pin_b = json.loads(pins["RSUITE_RECOVERY_PIN_B"])
     with connection(port, "maintenance-a", "fixture-maintenance-a") as maintenance:
         assert inspect_next(maintenance, fixture, ORG_A, pin_a) == "idle"
-        assert observe_incident(maintenance, fixture, ORG_A, pin_a) == ()
-        assert not admission_status(maintenance, fixture, ORG_A, pin_a).incident_latched
+        assert observe_incident(maintenance, fixture, ORG_A, pin_a) == ("saturated",)
+        assert admission_status(maintenance, fixture, ORG_A, pin_a).incident_latched
         expect_invalid(cleanup_committed, maintenance, fixture, ORG_A, pin_a, 3)
         expect_invalid(cleanup_committed, maintenance, fixture, ORG_A, pin_a, 0)
         expect_invalid(cleanup_committed, maintenance, fixture, ORG_B, pin_b, 1)
@@ -493,6 +493,23 @@ def run(workspace, bundle, evidence):
                 info = admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")
                 assert info["state"]["messages"] == 1
         print("Real Rust exhaustion discovery-to-resolution verified without deleting retained evidence.")
+        # The source still has a free slot: demonstrate that the durable
+        # incident alone denies admission after advisory capacity returns.
+        pin_a = json.loads(pins["RSUITE_RECOVERY_PIN_A"])
+        with connection(recovery_port, "maintenance-a", "fixture-maintenance-a") as maintenance, connection(
+            recovery_port, "admin-a", "fixture-admin-a"
+        ) as admin:
+            assert admission_status(maintenance, fixture, ORG_A, pin_a).admission_allowed
+            config = admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["config"]
+            config["max_msgs"] = 1
+            assert "error" not in admin.request("$JS.API.STREAM.UPDATE.EXHAUSTION", json.dumps(config).encode())
+            assert observe_incident(maintenance, fixture, ORG_A, pin_a) == ("saturated",)
+            config["max_msgs"] = 8
+            assert "error" not in admin.request("$JS.API.STREAM.UPDATE.EXHAUSTION", json.dumps(config).encode())
+            status = admission_status(maintenance, fixture, ORG_A, pin_a)
+            assert status.capacity.admission_allowed and status.incident_latched and not status.admission_allowed
+        # Fixture deliberately continues processing retained evidence;
+        # the admission signal is not yet a production producer fence.
         crash_contract(fixture, crash_executable, recovery_port, pg_port, pins)
         cleanup_contract(fixture, recovery_port, pins)
         def reject_stale_pin():
