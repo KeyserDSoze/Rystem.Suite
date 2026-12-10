@@ -12,7 +12,8 @@ import tomllib
 
 from nats_events_contract import ORG_A, ORG_B, check_state, connection, create_stream, create_consumer, publish, pull, raw_request, PULL
 from nats_exhaustion_contract import setup as setup_exhaustion, expect_invalid
-from nats_recovery_maintenance import cleanup_committed, inspect_next
+from nats_recovery_maintenance import cleanup_committed, inspect_next, capacity_snapshot
+from nats_exhaustion import ADVISORY, validate_advisory
 from probe_nats import MANIFEST
 from probe_postgres_workspace import ROOT
 from probe_webauthn import sha256
@@ -239,6 +240,77 @@ def cleanup_contract(fixture, port, pins):
 
 
 
+
+def saturation_contract(port):
+    """Prove that discard-new can lose an advisory without a sequence gap."""
+    setup_exhaustion(port)
+    with connection(port, "admin-a", "fixture-admin-a") as admin_a, connection(
+        port, "admin-b", "fixture-admin-b"
+    ) as admin_b:
+        def pin(admin):
+            return [
+                admin.api("STREAM.INFO")["created"],
+                admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["created"],
+                admin.request("$JS.API.CONSUMER.INFO.EVENTS.IDENTITY", b"")["created"],
+            ]
+
+        pin_a, pin_b = pin(admin_a), pin(admin_b)
+        with connection(port, "recovery-a", "fixture-recovery-a") as reader_a, connection(
+            port, "recovery-b", "fixture-recovery-b"
+        ) as reader_b:
+            healthy = capacity_snapshot(reader_a, ORG_A, pin_a)
+            assert healthy.advisory_messages == 1 and healthy.advisory_last == 1
+            assert healthy.advisory_slots == 7 and healthy.source_messages == 1
+            assert healthy.admission_allowed and not healthy.saturated
+            expect_invalid(capacity_snapshot, reader_a, ORG_B, pin_b)
+            # Only the trusted administrator deliberately reduces capacity.
+            config = admin_a.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["config"]
+            config["max_msgs"] = 1
+            update = admin_a.request("$JS.API.STREAM.UPDATE.EXHAUSTION", json.dumps(config).encode())
+            assert "error" not in update, update
+            assert update["config"]["max_msgs"] == 1 and update["created"] == pin_a[1]
+            full = capacity_snapshot(reader_a, ORG_A, pin_a)
+            assert full.advisory_messages == 1 and full.advisory_slots == 0
+            assert full.saturated and not full.admission_allowed
+            assert capacity_snapshot(reader_b, ORG_B, pin_b).admission_allowed
+
+            # Subscribe to the actual live max-deliver advisory before
+            # triggering the fault. Bypass the admission signal ONLY here.
+            with connection(port, "admin-a", "fixture-admin-a") as observer:
+                observer.send(f"SUB {ADVISORY} 900\r\n".encode())
+                observer.flush()
+                with connection(port, "producer-a", "fixture-producer-a") as producer:
+                    publish(producer, ORG_A, 76, b"saturation", 2)
+                with connection(port, "consumer-a", "fixture-consumer-a") as consumer:
+                    for attempt in range(1, 6):
+                        pull(consumer, ORG_A, 76, b"saturation", attempt, 2)
+                    time.sleep(2.2)
+                    _, reply, headers, body = raw_request(consumer, PULL, b'{"batch":1,"no_wait":true}')
+                    assert reply is None and headers.startswith(b"NATS/1.0 404") and not body
+                fields = observer.line().split()
+                assert fields[:3] == [b"MSG", ADVISORY.encode(), b"900"], fields
+                assert len(fields) == 4
+                size = int(fields[-1])
+                assert 0 < size <= 4096
+                body = observer.reader.read(size)
+                assert len(body) == size and observer.reader.read(2) == b"\r\n"
+                assert validate_advisory(ADVISORY, json.loads(body)) == 2
+
+            # A live advisory was emitted, but the retained stream never
+            # allocated sequence two. The source remains available.
+            after = capacity_snapshot(reader_a, ORG_A, pin_a)
+            assert after.saturated and not after.admission_allowed
+            assert after.advisory_messages == 1 and after.advisory_last == 1
+            assert after.source_messages == 2
+            assert "error" in admin_a.request("$JS.API.STREAM.MSG.GET.EXHAUSTION", b'{"seq":2}')
+            check_state(admin_a, ORG_A, [(71, b"exhausted"), (76, b"saturation")])
+            check_state(admin_b, ORG_B, [(72, b"exhausted")])
+            assert capacity_snapshot(reader_b, ORG_B, pin_b).advisory_last == 1
+            assert capacity_snapshot(reader_b, ORG_B, pin_b).admission_allowed
+    print("Actual discard-new saturation: live advisory emitted without retained sequence; admission signal closed.", flush=True)
+
+
+
 def run(workspace, bundle, evidence):
     for path in (workspace, bundle, evidence):
         if path.resolve().is_relative_to(ROOT):
@@ -309,6 +381,7 @@ def run(workspace, bundle, evidence):
     pg = None
     inbox_broker = name + "-inbox"
     recovery_broker = name + "-recovery"
+    saturation_broker = name + "-saturation"
     try:
         port = start_broker(name)
         with connection(port, "admin-a", "fixture-admin-a") as a, connection(
@@ -430,6 +503,7 @@ def run(workspace, bundle, evidence):
         reject_stale_pin()
         print("Real recovery rejected recreated durable, source and advisory streams.")
 
+        saturation_contract(start_broker(saturation_broker))
         if lockfile.read_bytes() != derived:
             raise ValueError("locked fixture modified test lock")
         print("Real Rust scoped producer, ACK, duplicate and exact retained bytes verified.")
@@ -438,8 +512,11 @@ def run(workspace, bundle, evidence):
         subprocess.run(["docker", "logs", name], check=False)
         subprocess.run(["docker", "logs", inbox_broker], check=False)
         subprocess.run(["docker", "logs", recovery_broker], check=False)
+        subprocess.run(["docker", "logs", saturation_broker], check=False)
         raise
     finally:
+        subprocess.run(["docker", "rm", "-f", "-v", saturation_broker], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["docker", "rm", "-f", "-v", recovery_broker], check=False,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["docker", "rm", "-f", "-v", inbox_broker], check=False,
