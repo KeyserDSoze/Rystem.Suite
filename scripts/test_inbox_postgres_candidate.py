@@ -477,6 +477,53 @@ def retention_contract(f):
 
 
 
+
+def incident_contract(f):
+    a, b = "outbox_a", "outbox_b"
+    consumer = "incident-projection"
+    key = f"'{ORG_A}','{consumer}'"
+    args = ",".join(f"'{v}'" for v in PIN)
+    new = ",".join(f"'{v}'" for v in NEW_PIN)
+    for db, org in ((a, ORG_A), (b, ORG_B)):
+        f.sql(db, f"INSERT INTO identity.recovery_checkpoint(organization_id,consumer,events_created,exhaustion_created,consumer_created) VALUES ('{org}','{consumer}',{args});")
+
+    def record(reason="saturated", cursor=0, high=1, org=ORG_A, pin=PIN):
+        values = ",".join(f"'{v}'" for v in pin)
+        return f"SELECT identity.record_recovery_incident('{org}','{consumer}',{cursor},{high},'{reason}',{values});"
+
+    def count(db):
+        return f.sql(db, "SELECT count(*) FROM identity.recovery_incident;")
+
+    def seal(final):
+        return f"SELECT identity.seal_recovery_checkpoint({key},{final},{args});"
+
+    assert f.sql(a, "BEGIN; " + record() + " ROLLBACK;") == "recorded"
+    assert count(a) == "0"
+    f.sql(a, record(reason="unknown"), fail="23514")
+    f.sql(a, record(high=-1), fail="23514")
+    f.sql(a, record(reason="gap", high=0), fail="23514")
+    f.sql(a, record(cursor=1), fail="55000")
+    f.sql(a, record(org=ORG_B), fail="23503")
+    f.sql(a, record(pin=NEW_PIN), fail="55000")
+    assert f.sql(a, record()) == "recorded"
+    assert f.sql(a, record(high=2)) == "existing"
+    assert count(a) == "1" and count(b) == "0"
+    assert f.sql(a, "SELECT " + checkpoint(ORG_A, 151, 1, consumer=consumer) + ";") == "stored"
+    assert f.sql(a, record(cursor=1, high=2, reason="gap")) == "recorded"
+    assert f.sql(a, record(cursor=1, high=3)) == "existing"
+    assert f.sql(a, "SELECT reason,observed_cursor,observed_high FROM identity.recovery_incident ORDER BY reason;") == "gap|1|2\nsaturated|0|1"
+    f.sql(a, seal(1), fail="55000")
+    f.sql(a, f"SELECT identity.rotate_recovery_checkpoint({key},1,{args},{new});", fail="55000")
+    assert f.sql(b, f"SELECT identity.seal_recovery_checkpoint('{ORG_B}','{consumer}',0,{args});") == "sealed"
+    f.sql(b, record(org=ORG_B), fail="55000")
+    for role in ("outbox_a_writer", "outbox_a_relay"):
+        f.sql(a, record(cursor=1, high=2), role=role, fail="42501")
+        f.sql(a, "SELECT * FROM identity.recovery_incident;", role=role, fail="42501")
+    f.sql(a, "BEGIN ISOLATION LEVEL REPEATABLE READ; " + record(cursor=1, high=2), fail="25000")
+    print("Durable incident first observation, rollback, continued recovery and rotation fence verified.")
+
+
+
 def rust_contract(f):
     with tempfile.TemporaryDirectory(prefix="rsuite-inbox-repository-") as directory:
         workspace = Path(directory)
@@ -532,6 +579,7 @@ def main():
         checkpoint_contract(f)
         rotation_contract(f)
         retention_contract(f)
+        incident_contract(f)
         rust_contract(f)
     finally:
         subprocess.run(["docker", "rm", "-f", "-v", cid], check=False,
