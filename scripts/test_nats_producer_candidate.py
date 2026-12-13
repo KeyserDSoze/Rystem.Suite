@@ -590,6 +590,10 @@ def run(workspace, bundle, evidence):
         # the admission signal is not yet a production producer fence.
         crash_contract(fixture, crash_executable, recovery_port, pg_port, pins)
         cleanup_contract(fixture, recovery_port, pins)
+        subprocess.run([*inbox_command, "real_advisory_gap_observation"],
+                       cwd=workspace, check=True, timeout=30,
+                       env={**os.environ, **pins, "RSUITE_NATS_FIXTURE_PORT": str(recovery_port),
+                            "RSUITE_INBOX_FIXTURE_PORT": pg_port})
         def reject_stale_pin():
             subprocess.run([*inbox_command, "real_recovery_rejects_recreated_topology"],
                            cwd=workspace, check=True, timeout=30,

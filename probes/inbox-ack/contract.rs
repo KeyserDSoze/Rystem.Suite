@@ -233,7 +233,7 @@ fn recovery_pin(suffix: &str) -> recovery::Incarnation {
 
 #[tokio::test]
 async fn real_exhaustion_discovery_to_resolution() {
-    use recovery::{ScopedRecovery, RecoveryError, SourceObservation};
+    use recovery::{ScopedRecovery, RecoveryError, SourceObservation, AdvisoryObservation};
     use repository::CheckpointResolution;
     let nats = std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
     let pg = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
@@ -251,6 +251,7 @@ async fn real_exhaustion_discovery_to_resolution() {
     assert_eq!(recovery_a.discover(2).await.unwrap_err(), RecoveryError::Unavailable);
     assert_eq!(recovery_a.next_advisory(&repo_a, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::TerminalConflict));
     assert_eq!(recovery_a.inspect_source(&repo_a, &owner, 1).await.unwrap_err(), RecoveryError::Inbox(InboxError::TerminalConflict));
+    assert_eq!(recovery_a.inspect_next_advisory(&repo_a, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::TerminalConflict));
     let evidence_a = recovery_a.discover(1).await.unwrap();
     let evidence_b = recovery_b.discover(1).await.unwrap();
     assert_eq!(evidence_a.advisory_sequence(), 1);
@@ -286,6 +287,14 @@ async fn real_exhaustion_discovery_to_resolution() {
     // Simulate prior committed domain effect whose ACK never reached the broker.
     let before_a = state(&owner).await;
     let before_b = state(&other).await;
+    assert_eq!(recovery_a.inspect_next_advisory(&repo_a, &owner).await.unwrap(),
+        AdvisoryObservation::Ready { advisory_sequence: 1, source_sequence: 1 });
+    assert_eq!(recovery_b.inspect_next_advisory(&repo_b, &other).await.unwrap(),
+        AdvisoryObservation::Ready { advisory_sequence: 1, source_sequence: 1 });
+    assert_eq!(recovery_a.inspect_next_advisory(&repo_a, &other).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::ScopeMismatch));
+    assert_eq!(recovery_a.inspect_next_advisory(&repo_b, &other).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::ScopeMismatch));
     assert_eq!(recovery_a.inspect_source(&repo_a, &owner, 0).await.unwrap_err(), RecoveryError::InvalidEvidence);
     assert_eq!(recovery_a.inspect_source(&repo_a, &owner, u64::MAX).await.unwrap_err(), RecoveryError::InvalidEvidence);
     assert_eq!(recovery_a.inspect_source(&repo_a, &other, 1).await.unwrap_err(), RecoveryError::Inbox(InboxError::ScopeMismatch));
@@ -322,6 +331,8 @@ async fn real_exhaustion_discovery_to_resolution() {
     let restarted = ScopedRecovery::new(connect(nats, "recovery-a").await, a, recovery_pin("a")).unwrap();
     let next = restarted.next_advisory(&repo_a, &owner).await.unwrap();
     assert_eq!(next, 2);
+    assert_eq!(restarted.inspect_next_advisory(&repo_a, &owner).await.unwrap(),
+        AdvisoryObservation::Idle { next_sequence: 2, high_watermark: 1 });
     assert_eq!(restarted.discover(next).await.unwrap_err(), RecoveryError::Unavailable);
     assert_eq!(restarted.next_advisory(&repo_a, &owner).await.unwrap(), 2);
     assert_eq!(recovery_b.next_advisory(&repo_b, &other).await.unwrap(), 2);
@@ -348,6 +359,38 @@ async fn real_exhaustion_discovery_to_resolution() {
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.event_quarantine WHERE event_id='48484848-4848-4848-4848-484848484848'")
         .fetch_one(&other).await.unwrap();
     assert_eq!(count, 0);
+}
+
+
+// Invoked after the existing cleanup fixture has deleted a real unprocessed advisory.
+#[tokio::test]
+async fn real_advisory_gap_observation() {
+    use recovery::{ScopedRecovery, AdvisoryObservation, SourceObservation, RecoveryError};
+    let nats = std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
+    let pg: u16 = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
+    let owner = pool(pg, "outbox_a").await;
+    let other = pool(pg, "outbox_b").await;
+    let a = scope(2);
+    let b = scope(3);
+    let repo_a = InboxRepository::new(a, "identity").unwrap();
+    let repo_b = InboxRepository::new(b, "identity").unwrap();
+    let recovery_a = ScopedRecovery::new(connect(nats, "recovery-a").await, a, recovery_pin("a")).unwrap();
+    let recovery_b = ScopedRecovery::new(connect(nats, "recovery-b").await, b, recovery_pin("b")).unwrap();
+    let before = state(&other).await;
+    assert_eq!(recovery_a.inspect_next_advisory(&repo_a, &owner).await.unwrap(),
+        AdvisoryObservation::Idle { next_sequence: 3, high_watermark: 2 });
+    assert_eq!(recovery_b.inspect_next_advisory(&repo_b, &other).await.unwrap(),
+        AdvisoryObservation::Gap { advisory_sequence: 2, high_watermark: 2 });
+    assert_eq!(recovery_b.inspect_source(&repo_b, &other, 2).await.unwrap(),
+        SourceObservation::NoTerminalReceipt { sequence: 2 });
+    assert_eq!(recovery_b.discover(2).await.unwrap_err(), RecoveryError::Unavailable);
+    assert_eq!(recovery_b.next_advisory(&repo_b, &other).await.unwrap(), 2);
+    let journal: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.recovery_journal")
+        .fetch_one(&other).await.unwrap();
+    let incidents: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.recovery_incident")
+        .fetch_one(&other).await.unwrap();
+    assert_eq!((journal, incidents), (1, 1));
+    assert_eq!(state(&other).await, before);
 }
 
 
