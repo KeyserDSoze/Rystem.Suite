@@ -46,3 +46,14 @@ only the reviewed host Serde pin transformation in its disposable checkout.
 The candidate's strict registry audit remains mandatory; the local chrono
 manifest experiment is not a registry audit or approval. No live lock, manifests,
 production verifier, security exceptions or dependency adoption are changed.
+
+## Isolated candidate compiler failure diagnostics (#240)
+
+The combined NATS fixture captures Cargo JSON to locate the exact test
+executable for the crash contract. If compilation fails, it now emits
+at most eight escaped, length-bounded compiler error summaries to stderr
+before propagating the original nonzero subprocess failure. Malformed
+records, warnings, artifacts and rendered source are not echoed. On
+success the JSON artifact stream is unchanged. This improves RED evidence
+without weakening compilation, lock identity, runtime tests or the
+strict audit gate; it is not a full compiler log archive.
