@@ -304,6 +304,16 @@ async fn real_exhaustion_discovery_to_resolution() {
     assert_eq!(recovery_b.resolve(&evidence_b, &repo_b, &other).await.unwrap(), CheckpointResolution::AlreadyApplied);
     assert_eq!(recovery_a.resolve(&evidence_a, &repo_a, &owner).await.unwrap(), CheckpointResolution::Stored);
     assert_eq!(recovery_a.inspect_source(&repo_a, &owner, 1).await.unwrap(), SourceObservation::Quarantined { sequence: 1 });
+    // Both tenants are actually enrolled in this separate fixture.
+    let scan_a = recovery_a.start_source_scan(&repo_a, &owner).await.unwrap();
+    let scan_b = recovery_b.start_source_scan(&repo_b, &other).await.unwrap();
+    let page_a = recovery_a.inspect_source_page(&repo_a, &owner, &scan_a, 32).await.unwrap();
+    let page_b = recovery_b.inspect_source_page(&repo_b, &other, &scan_b, 32).await.unwrap();
+    assert_eq!(page_a.observations(), &[SourceObservation::Quarantined { sequence: 1 }]);
+    assert_eq!(page_b.observations(), &[SourceObservation::Applied { sequence: 1 }]);
+    assert!(page_a.continuation().is_none() && page_b.continuation().is_none());
+    assert!(matches!(recovery_b.inspect_source_page(&repo_b, &other, &scan_a, 1).await,
+        Err(RecoveryError::IncarnationMismatch)));
     let repeated = recovery_a.discover(1).await.unwrap();
     assert_eq!(recovery_a.resolve(&repeated, &repo_a, &owner).await.unwrap(), CheckpointResolution::Duplicate);
     assert_eq!(recovery_b.resolve(&recovery_b.discover(1).await.unwrap(), &repo_b, &other).await.unwrap(),
@@ -436,7 +446,9 @@ async fn real_admitted_producer_and_uncertain_publication_reconciliation() {
     }
     assert!(matches!(recovery.inspect_source_page(&repo, &other, &initial_scan, 1).await,
         Err(RecoveryError::Inbox(InboxError::ScopeMismatch))));
-    let foreign = ScopedRecovery::new(connect(nats, "recovery-b").await, scope(3), recovery_pin("b")).unwrap();
+    // This isolated broker only enrolls tenant A; a foreign scope must
+    // reject the opaque cursor before any broker or database request.
+    let foreign = ScopedRecovery::new(connect(nats, "recovery-a").await, scope(3), pin.clone()).unwrap();
     let foreign_repo = InboxRepository::new(scope(3), "identity").unwrap();
     assert!(matches!(foreign.inspect_source_page(&foreign_repo, &other, &initial_scan, 1).await,
         Err(RecoveryError::IncarnationMismatch)));
