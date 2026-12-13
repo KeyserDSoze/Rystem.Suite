@@ -15,8 +15,9 @@ import tarfile
 import tomllib
 import urllib.request
 
-from probe_postgres_workspace import ROOT, materialize, transform, committed_lock, workspace_report
-from probe_combined_webauthn import combined_report
+from probe_postgres_workspace import ROOT, materialize, transform, committed_lock
+from probe_combined_webauthn import combined_report, validate_seed_chain
+from probe_serde_yank import replace_host_pin
 from probe_webauthn import MANIFEST_PATH, candidate_manifest, checkout_commit, lock_inventory, sha256
 from check_postgres_graph import TREE_ARGS, graph_report, require_postgres_only
 
@@ -59,12 +60,12 @@ def package_map(lock):
     return {(p["name"], p["version"], p["source"]): p for p in lock_inventory(lock)}
 
 
-def run(workspace, bundle, evidence, fingerprint):
+def run(workspace, bundle, evidence, fingerprint, *, serde_seed=False):
     baseline = committed_lock()
     seed = (bundle / "postgres-seed.lock").read_bytes()
     lock = (bundle / "Cargo.lock").read_bytes()
     recorded = json.loads((bundle / "report.json").read_text(encoding="utf-8"))
-    workspace_report(baseline, seed)
+    validate_seed_chain(bundle, baseline, seed, recorded, checkout_commit(ROOT), serde_seed=serde_seed)
     if (sha256(lock) != fingerprint or recorded["base_commit"] != checkout_commit(ROOT)
             or recorded["workspace_baseline_sha256"] != sha256(baseline)
             or any(recorded.get(k) != v for k, v in combined_report(seed, lock).items())):
@@ -78,6 +79,8 @@ def run(workspace, bundle, evidence, fingerprint):
     workspace.mkdir()
     materialize(workspace)
     transform(workspace)
+    if serde_seed:
+        replace_host_pin(workspace)
     manifest = workspace / MANIFEST_PATH
     source = candidate_manifest(manifest.read_text(encoding="utf-8")).encode("utf-8")
     if source != (bundle / "manifest.toml").read_bytes():
@@ -157,8 +160,9 @@ if __name__ == "__main__":
     parser.add_argument("--bundle", type=Path, required=True)
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--fingerprint", required=True)
+    parser.add_argument("--serde-seed", action="store_true")
     args = parser.parse_args()
     for path in (args.workspace, args.bundle, args.evidence):
         if path.resolve().is_relative_to(ROOT):
             parser.error("all experiment paths must be outside checkout")
-    run(args.workspace, args.bundle, args.evidence, args.fingerprint)
+    run(args.workspace, args.bundle, args.evidence, args.fingerprint, serde_seed=args.serde_seed)

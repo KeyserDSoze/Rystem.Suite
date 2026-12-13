@@ -80,6 +80,20 @@ def read_bundle(bundle, commit, baseline, fingerprint):
     return seed, candidate
 
 
+def read_serde_seed(bundle, baseline, commit):
+    seed = (bundle / "Cargo.lock").read_bytes()
+    pg, validated = read_bundle(bundle, commit, baseline, sha256(seed))
+    review = json.loads((bundle / "license-review.json").read_text(encoding="utf-8"))
+    sources = review.get("candidate_sources", {})
+    delta = review.get("license_delta", {})
+    if (review.get("base_commit") != commit
+            or not isinstance(sources, dict) or not sources.get(HOST_MANIFEST)
+            or delta.get("base_lock_sha256") != sha256(pg)
+            or delta.get("lock_sha256") != sha256(validated)):
+        raise ValueError("remediated seed review identity mismatch")
+    return pg, validated, review
+
+
 def write_json(path, value):
     path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
 

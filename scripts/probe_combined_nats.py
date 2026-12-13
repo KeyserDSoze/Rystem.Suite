@@ -15,7 +15,7 @@ from probe_postgres_workspace import (
     ROOT, committed_lock, review_evidence, workspace_report,
 )
 from probe_webauthn import cargo_metadata, checkout_commit, dependency_report, license_delta, sha256
-from probe_serde_yank import HOST_MANIFEST, read_bundle as read_remediation_bundle
+from probe_serde_yank import HOST_MANIFEST, read_serde_seed
 
 
 def combined_report(seed, candidate):
@@ -33,18 +33,6 @@ def verify_seed(seed, actual, recorded, commit, observed_sources):
         raise ValueError("PostgreSQL seed identity or source mismatch")
 
 
-def read_serde_seed(bundle, baseline, commit):
-    seed = (bundle / "Cargo.lock").read_bytes()
-    pg, validated = read_remediation_bundle(bundle, commit, baseline, sha256(seed))
-    review = json.loads((bundle / "license-review.json").read_text(encoding="utf-8"))
-    sources = review.get("candidate_sources", {})
-    delta = review.get("license_delta", {})
-    if (review.get("base_commit") != commit
-            or not isinstance(sources, dict) or not sources.get(HOST_MANIFEST)
-            or delta.get("base_lock_sha256") != sha256(pg)
-            or delta.get("lock_sha256") != sha256(validated)):
-        raise ValueError("remediated seed review identity mismatch")
-    return pg, validated, review
 
 
 def resolve(workspace, seed_bundle, bundle, *, serde_seed=False):

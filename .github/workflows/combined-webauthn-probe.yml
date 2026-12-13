@@ -7,6 +7,8 @@ on:
       - '.github/workflows/combined-webauthn-probe.yml'
       - 'scripts/probe_combined_webauthn.py'
       - 'scripts/probe_serde_with_chrono.py'
+      - 'scripts/probe_serde_yank.py'
+      - 'tests/test_serde_yank_probe.py'
       - 'tests/test_serde_with_chrono_probe.py'
       - 'scripts/probe_postgres_workspace.py'
       - 'scripts/probe_postgres_only.py'
@@ -32,13 +34,13 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s tests -p test_combined_webauthn_probe.py
-      - name: Reproduce isolated PostgreSQL seed
-        run: python3 scripts/probe_postgres_workspace.py "$RUNNER_TEMP/combined-workspace" --bundle "$RUNNER_TEMP/combined-seed"
+      - name: Reproduce exact isolated PostgreSQL and remediated Serde seed
+        run: python3 scripts/probe_serde_yank.py --destination "$RUNNER_TEMP/combined-workspace" --evidence "$RUNNER_TEMP/combined-seed"
       - name: Resolve combined candidate and record reachability
         id: combined
         run: |
           set -euo pipefail
-          python3 scripts/probe_combined_webauthn.py --workspace "$RUNNER_TEMP/combined-workspace" --seed "$RUNNER_TEMP/combined-seed" --bundle "$RUNNER_TEMP/combined-evidence"
+          python3 scripts/probe_combined_webauthn.py --serde-seed --workspace "$RUNNER_TEMP/combined-workspace" --seed "$RUNNER_TEMP/combined-seed" --bundle "$RUNNER_TEMP/combined-evidence"
           fingerprint="$(python3 -c 'import json,os; from pathlib import Path; print(json.loads((Path(os.environ["RUNNER_TEMP"])/"combined-evidence/report.json").read_text())["candidate_sha256"])')"
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -73,7 +75,7 @@ jobs:
           FINGERPRINT: ${{ needs.resolve.outputs.fingerprint }}
         run: |
           cargo audit --version
-          python3 scripts/probe_combined_webauthn.py --audit --bundle "$RUNNER_TEMP/combined-evidence" --fingerprint "$FINGERPRINT" --evidence "$RUNNER_TEMP/combined-audit.json"
+          python3 scripts/probe_combined_webauthn.py --serde-seed --audit --bundle "$RUNNER_TEMP/combined-evidence" --fingerprint "$FINGERPRINT" --evidence "$RUNNER_TEMP/combined-audit.json"
       - name: Preserve scanner evidence, including findings
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -104,7 +106,7 @@ jobs:
         env:
           FINGERPRINT: ${{ needs.resolve.outputs.fingerprint }}
         run: |
-          python3 scripts/probe_serde_with_chrono.py --workspace "$RUNNER_TEMP/chrono-workspace" --bundle "$RUNNER_TEMP/combined-evidence" --evidence "$RUNNER_TEMP/chrono-evidence" --fingerprint "$FINGERPRINT"
+          python3 scripts/probe_serde_with_chrono.py --serde-seed --workspace "$RUNNER_TEMP/chrono-workspace" --bundle "$RUNNER_TEMP/combined-evidence" --evidence "$RUNNER_TEMP/chrono-evidence" --fingerprint "$FINGERPRINT"
       - name: Preserve diagnostic evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
