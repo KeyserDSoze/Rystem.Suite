@@ -380,6 +380,15 @@ async fn real_admitted_producer_and_uncertain_publication_reconciliation() {
     let mut producer = ScopedProducer::new(connect(nats, "producer-a").await, a);
     let first = event(a, 170);
     let second = event(a, 171);
+    use recovery::PendingReconciliation;
+    assert_eq!(recovery.reconcile_pending(&repo, &owner).await.unwrap(), PendingReconciliation::Idle);
+    assert_eq!(recovery.reconcile_pending(&repo, &other).await.unwrap_err(), RecoveryError::Inbox(InboxError::ScopeMismatch));
+    let unrelated = InboxRepository::new(a, "not-enrolled").unwrap();
+    assert_eq!(recovery.reconcile_pending(&unrelated, &owner).await.unwrap_err(), RecoveryError::InvalidEvidence);
+    sqlx::query("UPDATE identity.recovery_checkpoint SET consumer_created='2026-01-01T00:00:00Z'").execute(&owner).await.unwrap();
+    assert_eq!(recovery.reconcile_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::TerminalConflict));
+    let values: Vec<String> = serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_A").unwrap()).unwrap();
+    sqlx::query("UPDATE identity.recovery_checkpoint SET consumer_created=$1").bind(&values[2]).execute(&owner).await.unwrap();
     assert_eq!(recovery.publish_admitted(&repo, &other, &mut producer, &first).await.unwrap_err(),
         RecoveryError::Inbox(InboxError::ScopeMismatch));
     assert_eq!(recovery.publish_admitted(&repo, &owner, &mut producer, &event(scope(3), 170)).await.unwrap_err(),
@@ -388,6 +397,17 @@ async fn real_admitted_producer_and_uncertain_publication_reconciliation() {
     // Persist the second reservation, then deliberately split publication
     // and database confirmation to simulate loss of the producer response.
     assert_eq!(recovery.reserve_publication(&repo, &owner, &second).await.unwrap(), 2);
+    assert_eq!(recovery.reconcile_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Unavailable);
+    // Trusted fixture owner deliberately corrupts the persisted evidence.
+    sqlx::query("UPDATE identity.recovery_checkpoint SET admission_frame=$1")
+        .bind(vec![0u8;53]).execute(&owner).await.unwrap();
+    assert_eq!(recovery.reconcile_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::InvalidEnvelope));
+    sqlx::query("UPDATE identity.recovery_checkpoint SET admission_frame=$1, admission_event='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'")
+        .bind(second.encode()).execute(&owner).await.unwrap();
+    assert_eq!(recovery.reconcile_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::Collision));
+    sqlx::query("UPDATE identity.recovery_checkpoint SET admission_event='abababab-abab-abab-abab-abababababab'").execute(&owner).await.unwrap();
+    assert_eq!(recovery.reconcile_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Unavailable);
+
     assert_eq!(recovery.reconcile_publication(&repo, &owner, &second).await.unwrap_err(), RecoveryError::Unavailable);
     assert_eq!(recovery.reserve_publication(&repo, &owner, &second).await.unwrap_err(),
         RecoveryError::Inbox(InboxError::TerminalConflict));
@@ -401,7 +421,10 @@ async fn real_admitted_producer_and_uncertain_publication_reconciliation() {
     let restarted = ScopedRecovery::new(connect(nats, "recovery-a").await, a, pin).unwrap();
     assert_eq!(restarted.reconcile_publication(&repo, &owner, &first).await.unwrap_err(),
         RecoveryError::Inbox(InboxError::Collision));
-    assert_eq!(restarted.reconcile_publication(&repo, &owner, &second).await.unwrap(), 2);
+    // The restarted worker requires no producer credentials or caller event.
+    assert_eq!(restarted.reconcile_pending(&repo, &owner).await.unwrap(),
+        PendingReconciliation::Confirmed { sequence: 2 });
+    assert_eq!(restarted.reconcile_pending(&repo, &owner).await.unwrap(), PendingReconciliation::Idle);
     let durable: (i64, bool) = sqlx::query_as("SELECT admission_floor, admission_event IS NULL FROM identity.recovery_checkpoint")
         .fetch_one(&owner).await.unwrap();
     assert_eq!(durable, (2, true));
