@@ -47,6 +47,63 @@ class CombinedCandidateContract(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 combined_report(lock(seed), lock(bad))
 
+    def test_seed_chain_is_bound_to_mode_commit_and_review(self):
+        import json
+        import tempfile
+        from probe_combined_webauthn import validate_seed_chain
+        from probe_serde_yank import bundle_record, remediation_report, HOST_MANIFEST
+        from probe_postgres_workspace import workspace_report, MEMBERS, FACADE
+        from probe_webauthn import sha256
+        from test_serde_yank_probe import lock as serde_lock
+
+        local = lock([(name, "0.1.0", None) for name in sorted(MEMBERS)]).split(b"\n", 1)[1]
+        facade = lock([(FACADE, "0.1.0", None)]).split(b"\n", 1)[1]
+        baseline = serde_lock("1.0.229", edge="syn 3.0.10") + local
+        pg = baseline + facade
+        seed = serde_lock("1.0.228") + local + facade
+        commit = "a" * 40
+        review = {"base_commit": commit, "candidate_sources": {
+            HOST_MANIFEST: "b" * 64,
+        }, "license_delta": {"base_lock_sha256": sha256(pg), "lock_sha256": sha256(seed)}}
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory)
+            nested = bundle / "serde-seed"
+            nested.mkdir()
+            (nested / "seed.Cargo.lock").write_bytes(pg)
+            (nested / "Cargo.lock").write_bytes(seed)
+            records = {
+                "bundle.json": bundle_record(commit, baseline, pg, seed),
+                "seed-report.json": workspace_report(baseline, pg),
+                "report.json": remediation_report(pg, seed),
+                "license-review.json": review,
+            }
+            for name, value in records.items():
+                (nested / name).write_text(json.dumps(value))
+            review_bytes = json.dumps(review).encode()
+            (bundle / "seed-review.json").write_bytes(review_bytes)
+            recorded = {"serde_seed": True, "seed_review_sha256": sha256(review_bytes)}
+            validate_seed_chain(bundle, baseline, seed, recorded, commit, serde_seed=True)
+            for bad_seed, bad_record, bad_commit, mode in (
+                (pg, recorded, commit, True),
+                (seed, {**recorded, "seed_review_sha256": "0" * 64}, commit, True),
+                (seed, recorded, "other", True),
+                (seed, recorded, commit, False),
+                (seed, {**recorded, "serde_seed": False}, commit, True),
+            ):
+                with self.subTest(mode=mode, record=bad_record), self.assertRaises(ValueError):
+                    validate_seed_chain(bundle, baseline, bad_seed, bad_record, bad_commit, serde_seed=mode)
+            (nested / "license-review.json").write_text("{}")
+            with self.assertRaises(ValueError):
+                validate_seed_chain(bundle, baseline, seed, recorded, commit, serde_seed=True)
+
+    def test_seed_review_must_match_observed_sources_and_manifest(self):
+        from probe_combined_webauthn import require_seed_review
+        review = {"base_commit": "commit", "candidate_sources": {"Cargo.toml": "a"}}
+        require_seed_review(review, review, b"manifest", b"manifest")
+        for observed, actual in (({}, b"manifest"), (review, b"changed")):
+            with self.assertRaises(ValueError):
+                require_seed_review(review, observed, b"manifest", actual)
+
 
 if __name__ == "__main__":
     unittest.main()
