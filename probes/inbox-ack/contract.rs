@@ -364,3 +364,42 @@ async fn real_recovery_crash_worker() {
         _ => panic!("unknown crash fixture mode"),
     }
 }
+
+
+#[tokio::test]
+async fn real_admitted_producer_and_uncertain_publication_reconciliation() {
+    use recovery::{ScopedRecovery, RecoveryError};
+    let nats = std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
+    let pg = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
+    let a = scope(2);
+    let owner = pool(pg, "admission_a").await;
+    let other = pool(pg, "outbox_b").await;
+    let repo = InboxRepository::new(a, "identity").unwrap();
+    let pin = recovery_pin("a");
+    let recovery = ScopedRecovery::new(connect(nats, "recovery-a").await, a, pin.clone()).unwrap();
+    let mut producer = ScopedProducer::new(connect(nats, "producer-a").await, a);
+    let first = event(a, 170);
+    let second = event(a, 171);
+    assert_eq!(recovery.publish_admitted(&repo, &other, &mut producer, &first).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::ScopeMismatch));
+    assert_eq!(recovery.publish_admitted(&repo, &owner, &mut producer, &event(scope(3), 170)).await.unwrap_err(),
+        RecoveryError::InvalidEvidence);
+    assert_eq!(recovery.publish_admitted(&repo, &owner, &mut producer, &first).await.unwrap(), 1);
+    // Persist the second reservation, then deliberately split publication
+    // and database confirmation to simulate loss of the producer response.
+    assert_eq!(recovery.reserve_publication(&repo, &owner, &second).await.unwrap(), 2);
+    assert_eq!(recovery.reconcile_publication(&repo, &owner, &second).await.unwrap_err(), RecoveryError::Unavailable);
+    assert_eq!(recovery.reserve_publication(&repo, &owner, &second).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::TerminalConflict));
+    assert_eq!(producer.publish_expected(&second, 2).await.unwrap().sequence(), 2);
+    drop(producer);
+    drop(recovery);
+    let restarted = ScopedRecovery::new(connect(nats, "recovery-a").await, a, pin).unwrap();
+    assert_eq!(restarted.reconcile_publication(&repo, &owner, &first).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::Collision));
+    assert_eq!(restarted.reconcile_publication(&repo, &owner, &second).await.unwrap(), 2);
+    let durable: (i64, bool) = sqlx::query_as("SELECT admission_floor, admission_event IS NULL FROM identity.recovery_checkpoint")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(durable, (2, true));
+    assert_eq!(state(&owner).await, (0, 0));
+}
