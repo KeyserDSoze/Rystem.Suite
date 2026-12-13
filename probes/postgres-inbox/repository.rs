@@ -385,29 +385,54 @@ impl InboxRepository {
         Ok(sequence)
     }
 
+    /// Read one durable reservation from an active enrolled generation.
+    /// None means an enrolled empty slot, never a missing checkpoint.
+    pub async fn load_pending_admission(
+        &self, pool: &PgPool, pin: [&str; 3],
+    ) -> Result<Option<(EventEnvelope, u64)>, InboxError> {
+        let mut tx = pool.begin().await.map_err(|_| InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let row: Option<(Option<i64>, Option<String>, Option<Vec<u8>>, i64)> = sqlx::query_as(
+            "SELECT admission_sequence,admission_event::text,admission_frame,admission_floor
+             FROM identity.recovery_checkpoint WHERE organization_id=$1::uuid AND consumer=$2
+               AND NOT sealed AND events_created=$3
+               AND exhaustion_created=$4 AND consumer_created=$5",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(pin[0]).bind(pin[1]).bind(pin[2])
+            .fetch_optional(&mut *tx).await.map_err(|_| InboxError::Storage)?;
+        let pending = match row.ok_or(InboxError::TerminalConflict)? {
+            (None, None, None, floor) if floor >= 0 => None,
+            (Some(sequence), Some(id), Some(frame), floor)
+                if floor >= 0 && sequence > floor => {
+                let event = EventEnvelope::decode(&frame)
+                    .map_err(|_| InboxError::InvalidEnvelope)?;
+                if event.encode() != frame {
+                    return Err(InboxError::InvalidEnvelope);
+                }
+                if event.scope() != self.scope {
+                    return Err(InboxError::ScopeMismatch);
+                }
+                if uuid(event.id().as_bytes()) != id {
+                    return Err(InboxError::Collision);
+                }
+                Some((event, sequence as u64))
+            }
+            _ => return Err(InboxError::Storage),
+        };
+        tx.commit().await.map_err(|_| InboxError::Storage)?;
+        Ok(pending)
+    }
+
     /// Read the exact pending reservation. Absence or a different envelope
     /// does not authorize a retry or replacement.
     pub async fn pending_admission(
         &self, pool: &PgPool, envelope: &EventEnvelope, pin: [&str; 3],
     ) -> Result<u64, InboxError> {
-        let frame = envelope.encode();
-        let event = self.validate_frame(&envelope.subject(), &frame)?;
-        let mut tx = pool.begin().await.map_err(|_| InboxError::Storage)?;
-        self.verify_marker(&mut tx).await?;
-        let row: Option<(i64, String, Vec<u8>)> = sqlx::query_as(
-            "SELECT admission_sequence,admission_event::text,admission_frame
-             FROM identity.recovery_checkpoint WHERE organization_id=$1::uuid AND consumer=$2
-               AND NOT sealed AND admission_event IS NOT NULL AND events_created=$3
-               AND exhaustion_created=$4 AND consumer_created=$5",
-        ).bind(&self.organization).bind(self.consumer.as_str()).bind(pin[0]).bind(pin[1]).bind(pin[2])
-            .fetch_optional(&mut *tx).await.map_err(|_| InboxError::Storage)?;
-        let (sequence, id, stored) = row.ok_or(InboxError::TerminalConflict)?;
-        if id != uuid(event.id().as_bytes()) || stored != frame {
+        self.validate_frame(&envelope.subject(), &envelope.encode())?;
+        let (stored, sequence) = self.load_pending_admission(pool, pin).await?
+            .ok_or(InboxError::TerminalConflict)?;
+        if stored.encode() != envelope.encode() {
             return Err(InboxError::Collision);
         }
-        let sequence = u64::try_from(sequence).ok().filter(|n| *n>0)
-            .ok_or(InboxError::Storage)?;
-        tx.commit().await.map_err(|_| InboxError::Storage)?;
         Ok(sequence)
     }
 
