@@ -406,7 +406,12 @@ async fn real_admitted_producer_and_uncertain_publication_reconciliation() {
     let mut producer = ScopedProducer::new(connect(nats, "producer-a").await, a);
     let first = event(a, 170);
     let second = event(a, 171);
-    use recovery::{PendingReconciliation, PendingAdmissionObservation};
+    use recovery::{PendingReconciliation, PendingAdmissionObservation, SourceObservation};
+    let empty_scan = recovery.start_source_scan(&repo, &owner).await.unwrap();
+    let empty = recovery.inspect_source_page(&repo, &owner, &empty_scan, 1).await.unwrap();
+    assert_eq!(empty.high_watermark(), 0);
+    assert!(empty.observations().is_empty());
+    assert!(empty.continuation().is_none());
     assert_eq!(recovery.inspect_pending(&repo, &owner).await.unwrap(), PendingAdmissionObservation::Idle);
     assert_eq!(recovery.inspect_pending(&repo, &other).await.unwrap_err(), RecoveryError::Inbox(InboxError::ScopeMismatch));
     assert_eq!(recovery.reconcile_pending(&repo, &owner).await.unwrap(), PendingReconciliation::Idle);
@@ -424,6 +429,17 @@ async fn real_admitted_producer_and_uncertain_publication_reconciliation() {
     assert_eq!(recovery.publish_admitted(&repo, &owner, &mut producer, &event(scope(3), 170)).await.unwrap_err(),
         RecoveryError::InvalidEvidence);
     assert_eq!(recovery.publish_admitted(&repo, &owner, &mut producer, &first).await.unwrap(), 1);
+    let initial_scan = recovery.start_source_scan(&repo, &owner).await.unwrap();
+    for invalid in [0, 33] {
+        assert!(matches!(recovery.inspect_source_page(&repo, &owner, &initial_scan, invalid).await,
+            Err(RecoveryError::InvalidEvidence)));
+    }
+    assert!(matches!(recovery.inspect_source_page(&repo, &other, &initial_scan, 1).await,
+        Err(RecoveryError::Inbox(InboxError::ScopeMismatch))));
+    let foreign = ScopedRecovery::new(connect(nats, "recovery-b").await, scope(3), recovery_pin("b")).unwrap();
+    let foreign_repo = InboxRepository::new(scope(3), "identity").unwrap();
+    assert!(matches!(foreign.inspect_source_page(&foreign_repo, &other, &initial_scan, 1).await,
+        Err(RecoveryError::IncarnationMismatch)));
     // Persist the second reservation, then deliberately split publication
     // and database confirmation to simulate loss of the producer response.
     assert_eq!(recovery.reserve_publication(&repo, &owner, &second).await.unwrap(), 2);
@@ -473,6 +489,30 @@ async fn real_admitted_producer_and_uncertain_publication_reconciliation() {
     let durable: (i64, bool) = sqlx::query_as("SELECT admission_floor, admission_event IS NULL FROM identity.recovery_checkpoint")
         .fetch_one(&owner).await.unwrap();
     assert_eq!(durable, (2, true));
+    let fixed = restarted.inspect_source_page(&repo, &owner, &initial_scan, 32).await.unwrap();
+    assert_eq!(fixed.high_watermark(), 1);
+    assert_eq!(fixed.observations(), &[SourceObservation::NoTerminalReceipt { sequence: 1 }]);
+    assert!(fixed.continuation().is_none());
+    let scan = restarted.start_source_scan(&repo, &owner).await.unwrap();
+    let page = restarted.inspect_source_page(&repo, &owner, &scan, 1).await.unwrap();
+    assert_eq!(page.high_watermark(), 2);
+    assert_eq!(page.observations(), &[SourceObservation::NoTerminalReceipt { sequence: 1 }]);
+    let continuation = page.continuation().unwrap();
+    let last = restarted.inspect_source_page(&repo, &owner, continuation, 32).await.unwrap();
+    assert_eq!(last.high_watermark(), 2);
+    assert_eq!(last.observations(), &[SourceObservation::NoTerminalReceipt { sequence: 2 }]);
+    assert!(last.continuation().is_none());
+    let all = restarted.inspect_source_page(&repo, &owner, &scan, 32).await.unwrap();
+    assert_eq!(all.observations(), &[SourceObservation::NoTerminalReceipt { sequence: 1 },
+        SourceObservation::NoTerminalReceipt { sequence: 2 }]);
+    // Fixture-only checkpoint movement invalidates the old diagnostic cursor.
+    sqlx::query("UPDATE identity.recovery_checkpoint SET last_advisory=1").execute(&owner).await.unwrap();
+    assert!(matches!(restarted.inspect_source_page(&repo, &owner, &scan, 1).await,
+        Err(RecoveryError::Inbox(InboxError::TerminalConflict))));
+    sqlx::query("UPDATE identity.recovery_checkpoint SET last_advisory=0").execute(&owner).await.unwrap();
+    assert_eq!(restarted.next_advisory(&repo, &owner).await.unwrap(), 1);
+    let journal: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.recovery_journal").fetch_one(&owner).await.unwrap();
+    assert_eq!(journal, 0);
     assert_eq!(state(&owner).await, (0, 0));
 }
 
