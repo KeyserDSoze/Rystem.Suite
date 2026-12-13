@@ -616,3 +616,79 @@ BEGIN
 END;
 $body$;
 REVOKE ALL ON FUNCTION identity.confirm_recovery_admission(uuid,text,uuid,bytea,bigint,text,text,text) FROM PUBLIC;
+
+
+-- An explicit administrative cancellation records the exact conflicting
+-- source evidence. It is not a terminal event receipt or proof that the
+-- original event may be discarded. Retention of this audit is independent
+-- of recovery journal pruning.
+CREATE TABLE identity.admission_cancellation (
+    organization_id uuid NOT NULL,
+    consumer text COLLATE "C" NOT NULL,
+    generation bigint NOT NULL CHECK (generation > 0),
+    source_sequence bigint NOT NULL CHECK (source_sequence > 0),
+    pending_event uuid NOT NULL,
+    pending_frame bytea NOT NULL CHECK (octet_length(pending_frame) BETWEEN 53 AND 65636),
+    occupied_event uuid NOT NULL CHECK (occupied_event <> pending_event),
+    occupied_frame bytea NOT NULL CHECK (octet_length(occupied_frame) BETWEEN 53 AND 65636),
+    cancelled_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (organization_id,consumer,generation,source_sequence),
+    FOREIGN KEY (organization_id,consumer)
+        REFERENCES identity.recovery_checkpoint(organization_id,consumer)
+);
+REVOKE ALL ON identity.admission_cancellation FROM PUBLIC;
+
+-- Trusted caller verifies the exact occupied source sequence under the
+-- pinned broker topology. Every original publish must have used the
+-- expected-last-sequence header; a late attempt can no longer append there.
+-- Never cancel based on timeout, an absent message or a high watermark alone.
+CREATE FUNCTION identity.cancel_fenced_admission(
+    p_org uuid,p_consumer text,p_event uuid,p_frame bytea,p_sequence bigint,
+    p_occupied uuid,p_occupied_frame bytea,
+    p_events text,p_exhaustion text,p_durable text
+) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    c identity.recovery_checkpoint%ROWTYPE;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'cancellation requires read committed' USING ERRCODE='25000';
+    END IF;
+    IF p_event IS NULL OR p_occupied IS NULL OR p_occupied=p_event
+       OR p_occupied='00000000-0000-0000-0000-000000000000'
+       OR p_sequence IS NULL OR p_sequence<=0
+       OR p_occupied_frame IS NULL OR octet_length(p_occupied_frame) NOT BETWEEN 53 AND 65636
+       OR substring(p_occupied_frame FROM 1 FOR 4)<>decode('52534501','hex')
+       OR substring(p_occupied_frame FROM 5 FOR 16)<>uuid_send(p_occupied)
+       OR substring(p_occupied_frame FROM 21 FOR 16)<>uuid_send(p_org)
+       OR substring(p_occupied_frame FROM 37 FOR 1)<>decode('01','hex') THEN
+        RAISE EXCEPTION 'invalid occupied sequence evidence' USING ERRCODE='23514';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity
+                   WHERE singleton AND organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign recovery scope' USING ERRCODE='23503';
+    END IF;
+    SELECT r.* INTO c FROM identity.recovery_checkpoint r
+        WHERE r.organization_id=p_org AND r.consumer=p_consumer FOR UPDATE;
+    IF NOT FOUND OR c.sealed OR c.admission_event IS NULL
+       OR c.events_created IS DISTINCT FROM p_events
+       OR c.exhaustion_created IS DISTINCT FROM p_exhaustion
+       OR c.consumer_created IS DISTINCT FROM p_durable THEN
+        RAISE EXCEPTION 'admission missing or pin mismatch' USING ERRCODE='55000';
+    END IF;
+    IF c.admission_event IS DISTINCT FROM p_event
+       OR c.admission_frame IS DISTINCT FROM p_frame
+       OR c.admission_sequence IS DISTINCT FROM p_sequence THEN
+        RAISE EXCEPTION 'admission cancellation collision' USING ERRCODE='23505';
+    END IF;
+    INSERT INTO identity.admission_cancellation(
+        organization_id,consumer,generation,source_sequence,pending_event,pending_frame,
+        occupied_event,occupied_frame)
+        VALUES(p_org,p_consumer,c.generation,p_sequence,p_event,p_frame,p_occupied,p_occupied_frame);
+    UPDATE identity.recovery_checkpoint SET admission_floor=p_sequence,
+        admission_event=NULL,admission_frame=NULL,admission_sequence=NULL
+        WHERE organization_id=p_org AND consumer=p_consumer;
+    RETURN 'cancelled';
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.cancel_fenced_admission(uuid,text,uuid,bytea,bigint,uuid,bytea,text,text,text) FROM PUBLIC;
