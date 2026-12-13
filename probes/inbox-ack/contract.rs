@@ -417,6 +417,8 @@ async fn real_admitted_producer_and_uncertain_publication_reconciliation() {
     assert!(producer.publish_expected(&second, 3).await.is_err());
     assert_eq!(recovery.reconcile_publication(&repo, &owner, &second).await.unwrap_err(), RecoveryError::Unavailable);
     assert_eq!(producer.publish_expected(&second, 2).await.unwrap().sequence(), 2);
+    // Exact successful publication is not a cancellation fence.
+    assert_eq!(recovery.cancel_fenced_pending(&repo, &owner).await.unwrap_err(), RecoveryError::InvalidEvidence);
     drop(producer);
     drop(recovery);
     let restarted = ScopedRecovery::new(connect(nats, "recovery-a").await, a, pin).unwrap();
@@ -426,6 +428,45 @@ async fn real_admitted_producer_and_uncertain_publication_reconciliation() {
     assert_eq!(restarted.reconcile_pending(&repo, &owner).await.unwrap(),
         PendingReconciliation::Confirmed { sequence: 2 });
     assert_eq!(restarted.reconcile_pending(&repo, &owner).await.unwrap(), PendingReconciliation::Idle);
+    let durable: (i64, bool) = sqlx::query_as("SELECT admission_floor, admission_event IS NULL FROM identity.recovery_checkpoint")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(durable, (2, true));
+    assert_eq!(state(&owner).await, (0, 0));
+}
+
+
+#[tokio::test]
+async fn real_admission_cancellation_fences_late_publish() {
+    use recovery::{ScopedRecovery, RecoveryError};
+    let nats = std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
+    let pg = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
+    let b = scope(3);
+    let owner = pool(pg, "admission_b").await;
+    let other = pool(pg, "admission_a").await;
+    let repo = InboxRepository::new(b, "identity").unwrap();
+    let recovery = ScopedRecovery::new(connect(nats, "recovery-b").await, b, recovery_pin("b")).unwrap();
+    let mut producer = ScopedProducer::new(connect(nats, "producer-b").await, b);
+    let pending = event(b, 181);
+    let occupied = event(b, 182);
+    let next = event(b, 183);
+    assert_eq!(recovery.cancel_fenced_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::TerminalConflict));
+    assert_eq!(recovery.reserve_publication(&repo, &owner, &pending).await.unwrap(), 1);
+    assert_eq!(recovery.cancel_fenced_pending(&repo, &other).await.unwrap_err(), RecoveryError::Inbox(InboxError::ScopeMismatch));
+    assert_eq!(recovery.cancel_fenced_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Unavailable);
+    // Deliberately simulate a conflicting publisher, outside the trusted
+    // admission boundary. This consumes the reserved sequence, not a fake
+    // control event or an automatic fence publication.
+    assert_eq!(producer.publish_expected(&occupied, 1).await.unwrap().sequence(), 1);
+    assert_eq!(recovery.reconcile_pending(&repo, &owner).await.unwrap_err(), RecoveryError::InvalidEvidence);
+    assert_eq!(recovery.cancel_fenced_pending(&repo, &owner).await.unwrap(), 1);
+    assert!(producer.publish_expected(&pending, 1).await.is_err());
+    let audit: (i64, Vec<u8>, Vec<u8>) = sqlx::query_as(
+        "SELECT source_sequence,pending_frame,occupied_frame FROM identity.admission_cancellation")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(audit, (1, pending.encode(), occupied.encode()));
+    assert_eq!(recovery.cancel_fenced_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::TerminalConflict));
+    assert_eq!(recovery.publish_admitted(&repo, &owner, &mut producer, &next).await.unwrap(), 2);
+    assert!(producer.publish_expected(&pending, 1).await.is_err());
     let durable: (i64, bool) = sqlx::query_as("SELECT admission_floor, admission_event IS NULL FROM identity.recovery_checkpoint")
         .fetch_one(&owner).await.unwrap();
     assert_eq!(durable, (2, true));
