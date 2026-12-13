@@ -344,12 +344,16 @@ def saturation_contract(port):
 
 
 
-def admitted_producer_contract(port, fixture, pg_port, workspace, command):
+def admitted_producer_contract(port, fixture, pg_port, workspace, command, suffix="a"): 
+    org = ORG_A if suffix == "a" else ORG_B
+    database = "admission_" + suffix
+    test = ("real_admitted_producer_and_uncertain_publication_reconciliation" if suffix == "a"
+            else "real_admission_cancellation_fences_late_publish")
     # Fresh broker and independent database: the normal recovery fixture
     # already owns its pinned checkpoint and must never be repinned.
-    with connection(port, "admin-a", "fixture-admin-a") as admin:
-        create_stream(admin, ORG_A)
-        create_consumer(admin, ORG_A)
+    with connection(port, f"admin-{suffix}", f"fixture-admin-{suffix}") as admin:
+        create_stream(admin, org)
+        create_consumer(admin, org)
         config = {"name": "EXHAUSTION", "subjects": [ADVISORY],
                   "storage": "file", "retention": "limits", "discard": "new",
                   "max_msgs": 8, "max_bytes": 65536, "max_msg_size": 4096,
@@ -358,32 +362,32 @@ def admitted_producer_contract(port, fixture, pg_port, workspace, command):
         assert "error" not in result, result
         pin = [admin.api("STREAM.INFO")["created"], result["created"],
                admin.request("$JS.API.CONSUMER.INFO.EVENTS.IDENTITY", b"")["created"]]
-    fixture.sql("postgres", "CREATE DATABASE admission_a OWNER outbox_fixture_owner;", owner=False)
-    fixture.sql("admission_a", f"""
+    fixture.sql("postgres", f"CREATE DATABASE {database} OWNER outbox_fixture_owner;", owner=False)
+    fixture.sql(database, f"""
         CREATE SCHEMA r_suite;
         CREATE SCHEMA identity;
         CREATE TABLE r_suite.organization_identity(
             singleton boolean PRIMARY KEY CHECK(singleton),
             organization_id uuid NOT NULL UNIQUE);
-        INSERT INTO r_suite.organization_identity VALUES(true,'{ORG_A}');
+        INSERT INTO r_suite.organization_identity VALUES(true,'{org}');
         CREATE TABLE identity.inbox_effects(applied integer NOT NULL);
         INSERT INTO identity.inbox_effects VALUES(0);
     """)
-    fixture.sql("admission_a", (ROOT / "probes/postgres-inbox/schema.sql").read_text())
-    fixture.sql("admission_a", """INSERT INTO identity.recovery_checkpoint(
+    fixture.sql(database, (ROOT / "probes/postgres-inbox/schema.sql").read_text())
+    fixture.sql(database, """INSERT INTO identity.recovery_checkpoint(
         organization_id,consumer,events_created,exhaustion_created,consumer_created)
         SELECT organization_id,'identity',:'events',:'exhaustion',:'durable'
         FROM r_suite.organization_identity;""",
         variables=dict(zip(("events", "exhaustion", "durable"), pin)))
-    subprocess.run([*command, "real_admitted_producer_and_uncertain_publication_reconciliation"],
+    subprocess.run([*command, test],
                    cwd=workspace, check=True, timeout=120,
-                   env={**os.environ, "RSUITE_RECOVERY_PIN_A": json.dumps(pin),
+                   env={**os.environ, f"RSUITE_RECOVERY_PIN_{suffix.upper()}": json.dumps(pin),
                         "RSUITE_NATS_FIXTURE_PORT": str(port), "RSUITE_INBOX_FIXTURE_PORT": pg_port})
-    with connection(port, "admin-a", "fixture-admin-a") as admin:
+    with connection(port, f"admin-{suffix}", f"fixture-admin-{suffix}") as admin:
         info = admin.api("STREAM.INFO")
         assert info["state"]["messages"] == 2 and info["state"]["last_seq"] == 2
         assert admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["state"]["messages"] == 0
-    print("Real admitted Rust publication and no-resend reconciliation verified.")
+    print(f"Real admitted Rust publication contract {test} verified.")
 
 
 
@@ -598,7 +602,9 @@ def run(workspace, bundle, evidence):
         print("Real recovery rejected recreated durable, source and advisory streams.")
 
         saturation_contract(start_broker(saturation_broker))
-        admitted_producer_contract(start_broker(admission_broker), fixture, pg_port, workspace, inbox_command)
+        admission_port = start_broker(admission_broker)
+        admitted_producer_contract(admission_port, fixture, pg_port, workspace, inbox_command)
+        admitted_producer_contract(admission_port, fixture, pg_port, workspace, inbox_command, suffix="b")
         if lockfile.read_bytes() != derived:
             raise ValueError("locked fixture modified test lock")
         print("Real Rust scoped producer, ACK, duplicate and exact retained bytes verified.")
