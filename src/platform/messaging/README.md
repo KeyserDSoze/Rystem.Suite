@@ -1201,3 +1201,47 @@ publishers and coordinate administrative mutations. Actual Rust/NATS
 publisher integration, duplicate/uncertain publication reconciliation,
 safe administrative cancellation and incident resolution remain open.
 No live migration, dependency or production ACL changes.
+
+
+## Checkpoint-bound admitted Rust publication (#232)
+
+ScopedRecovery::publish_admitted checks the trusted pinned topology,
+repository scope and enrolled durable cursor, observes finite source
+and advisory capacity, and commits the exclusive admission reservation
+before invoking the scoped producer. Admission conservatively requires
+the advisory high watermark to equal the committed cursor, a free
+source slot and estimated byte headroom, one consumer and sufficient
+estimated advisory budget for all retained source events. The SQL
+reservation also rejects an active incident, pending admission and
+regressed source watermark. The producer uses the existing message ID
+and expected stream headers plus Nats-Expected-Last-Sequence to fence
+the predicted sequence. Any failed or uncertain send leaves the
+reservation pending.
+
+A publish acknowledgement alone cannot release the reservation.
+reconcile_publication reads the exact pending event ID, frame and
+sequence, fetches the retained source message through the authenticated
+read-only client, checks the exact subject and canonical bytes, and
+rechecks the pinned topology before confirming in PostgreSQL. It
+does not publish, retry, ACK or delete anything. A missing message or
+collision leaves the reservation intact. The original persisted
+envelope is required as input; this is not yet a general pending
+admission scanner or safe cancellation procedure.
+
+The combined test uses a fresh broker and independent database. It
+exercises wrong tenant scope/pool, a normal admitted publication,
+a committed reservation with no retained message, conflicting
+reservation, broker rejection of an incorrect expected sequence,
+a deliberately split publication/confirmation and fresh adapter
+reconciliation without resend. The broker must retain exactly two
+source messages. The split path is a fixture simulation of uncertainty,
+not an actual network failure or producer process kill.
+
+Capacity is a conservative estimate (including fixed fixture overhead),
+not a distributed reservation of broker bytes. All publishers must use
+the reviewed admission boundary; lower-level candidate methods still
+exist for fixture tests and must not be exposed as bypasses. Authenticated
+producer and reader account pairing and serialized topology changes are
+trusted preconditions. Neither INFO reads nor PostgreSQL commit are a
+cross-system atomic fence. No production configuration, migration,
+dependency or ACL changes are introduced.
