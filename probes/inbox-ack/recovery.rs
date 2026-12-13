@@ -1,4 +1,5 @@
 //! Isolated read-only broker recovery; fixed reviewed stream incarnation.
+use crate::producer::ScopedProducer;
 use crate::repository::{CheckpointResolution, InboxError, InboxRepository};
 use async_nats::{Client, Request};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -149,7 +150,96 @@ impl ScopedRecovery {
         self.resolve(&evidence, repo, pool).await
     }
 
+    /// A single admitted publication. A failed send or verification never
+    /// releases the durable reservation and is never automatically retried.
+    pub async fn publish_admitted(&self, repo: &InboxRepository, pool: &PgPool,
+        producer: &mut ScopedProducer, envelope: &EventEnvelope) -> Result<u64, RecoveryError>
+    {
+        let sequence = self.reserve_publication(repo, pool, envelope).await?;
+        self.verify_incarnation().await?;
+        producer.publish_expected(envelope, sequence).await.map_err(|_| RecoveryError::Unavailable)?;
+        self.reconcile_publication(repo, pool, envelope).await
+    }
+
+    /// Trusted candidate-only split step for publication and crash testing.
+    /// The caller must not publish twice or bypass the reservation.
+    pub async fn reserve_publication(&self, repo: &InboxRepository, pool: &PgPool,
+        envelope: &EventEnvelope) -> Result<u64, RecoveryError>
+    {
+        if envelope.scope() != self.scope || repo.consumer() != "identity" {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        let cursor = self.next_advisory(repo, pool).await? - 1;
+        let (events, exhaustion) = self.topology().await?;
+        let source = &events["config"];
+        let advisory = &exhaustion["config"];
+        for config in [source, advisory] {
+            if config["retention"].as_str() != Some("limits")
+                || config["discard"].as_str() != Some("new")
+                || config["storage"].as_str() != Some("file")
+                || config["max_age"].as_u64() != Some(0)
+                || config["num_replicas"].as_u64() != Some(1)
+            {
+                return Err(RecoveryError::InvalidEvidence);
+            }
+        }
+        let number = |value: &Value| value.as_i64().filter(|n| *n >= 0)
+            .ok_or(RecoveryError::InvalidEvidence);
+        let source_state = &events["state"];
+        let advisory_state = &exhaustion["state"];
+        // No new admission while retained advisory work remains. This is
+        // deliberately stricter than the isolated capacity telemetry.
+        if source_state["consumer_count"].as_u64() != Some(1)
+            || advisory_state["last_seq"].as_u64() != Some(cursor)
+        {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        let high = number(&source_state["last_seq"])?;
+        let count = number(&source_state["messages"])?;
+        let slots = number(&source["max_msgs"])? - count;
+        let source_bytes = number(&source["max_bytes"])? - number(&source_state["bytes"])?;
+        let frame_size = envelope.encode().len() as i64;
+        let advisory_slots = number(&advisory["max_msgs"])? - number(&advisory_state["messages"])?;
+        let advisory_bytes = number(&advisory["max_bytes"])? - number(&advisory_state["bytes"])?;
+        let advisory_message = number(&advisory["max_msg_size"])?;
+        let allowance = advisory_message.checked_add(512).ok_or(RecoveryError::InvalidEvidence)?;
+        let budget = advisory_slots.min(advisory_bytes / allowance);
+        if count > high || slots <= 0 || source_bytes < frame_size + 512
+            || number(&source["max_msg_size"])? < frame_size + 256
+            || advisory_message == 0 || budget <= count
+        {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        repo.reserve_admission(pool, envelope, cursor as i64, high, count, slots, budget, self.pin.values())
+            .await.map_err(RecoveryError::Inbox)
+    }
+
+    /// Reconcile a pending reservation against exact retained source bytes.
+    /// Missing evidence or a collision leaves it pending. No resend.
+    pub async fn reconcile_publication(&self, repo: &InboxRepository, pool: &PgPool,
+        envelope: &EventEnvelope) -> Result<u64, RecoveryError>
+    {
+        if envelope.scope() != self.scope || repo.consumer() != "identity" {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        self.verify_incarnation().await?;
+        let sequence = repo.pending_admission(pool, envelope, self.pin.values())
+            .await.map_err(RecoveryError::Inbox)?;
+        let (subject, frame) = self.retained("EVENTS", sequence, 65636).await?;
+        if subject != envelope.subject() || frame != envelope.encode() {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        self.verify_incarnation().await?;
+        repo.confirm_admission(pool, envelope, sequence, self.pin.values())
+            .await.map_err(RecoveryError::Inbox)?;
+        Ok(sequence)
+    }
+
     async fn verify_incarnation(&self) -> Result<(), RecoveryError> {
+        self.topology().await.map(|_| ())
+    }
+
+    async fn topology(&self) -> Result<(Value, Value), RecoveryError> {
         let events = self.request("$JS.API.STREAM.INFO.EVENTS", b"{}".to_vec()).await?;
         let exhaustion = self.request("$JS.API.STREAM.INFO.EXHAUSTION", b"{}".to_vec()).await?;
         let consumer = self.request("$JS.API.CONSUMER.INFO.EVENTS.IDENTITY", b"{}".to_vec()).await?;
@@ -173,7 +263,7 @@ impl ScopedRecovery {
         {
             return Err(RecoveryError::IncarnationMismatch);
         }
-        Ok(())
+        Ok((events, exhaustion))
     }
 
     async fn retained(&self, stream: &'static str, sequence: u64, limit: usize)
