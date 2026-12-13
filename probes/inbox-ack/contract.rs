@@ -233,7 +233,7 @@ fn recovery_pin(suffix: &str) -> recovery::Incarnation {
 
 #[tokio::test]
 async fn real_exhaustion_discovery_to_resolution() {
-    use recovery::{ScopedRecovery, RecoveryError};
+    use recovery::{ScopedRecovery, RecoveryError, SourceObservation};
     use repository::CheckpointResolution;
     let nats = std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
     let pg = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
@@ -250,6 +250,7 @@ async fn real_exhaustion_discovery_to_resolution() {
     assert_eq!(recovery_a.discover(0).await.unwrap_err(), RecoveryError::InvalidEvidence);
     assert_eq!(recovery_a.discover(2).await.unwrap_err(), RecoveryError::Unavailable);
     assert_eq!(recovery_a.next_advisory(&repo_a, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::TerminalConflict));
+    assert_eq!(recovery_a.inspect_source(&repo_a, &owner, 1).await.unwrap_err(), RecoveryError::Inbox(InboxError::TerminalConflict));
     let evidence_a = recovery_a.discover(1).await.unwrap();
     let evidence_b = recovery_b.discover(1).await.unwrap();
     assert_eq!(evidence_a.advisory_sequence(), 1);
@@ -268,6 +269,7 @@ async fn real_exhaustion_discovery_to_resolution() {
     sqlx::query("UPDATE identity.recovery_checkpoint SET consumer_created='2026-01-01T00:00:00Z'").execute(&owner).await.unwrap();
     assert_eq!(recovery_a.next_advisory(&repo_a, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::TerminalConflict));
     assert_eq!(recovery_a.resolve(&evidence_a, &repo_a, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::TerminalConflict));
+    assert_eq!(recovery_a.inspect_source(&repo_a, &owner, 1).await.unwrap_err(), RecoveryError::Inbox(InboxError::TerminalConflict));
     let values: Vec<String> = serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_A").unwrap()).unwrap();
     sqlx::query("UPDATE identity.recovery_checkpoint SET consumer_created=$1").bind(&values[2]).execute(&owner).await.unwrap();
     assert_eq!(evidence_a.sequence(), 1);
@@ -284,10 +286,24 @@ async fn real_exhaustion_discovery_to_resolution() {
     // Simulate prior committed domain effect whose ACK never reached the broker.
     let before_a = state(&owner).await;
     let before_b = state(&other).await;
+    assert_eq!(recovery_a.inspect_source(&repo_a, &owner, 0).await.unwrap_err(), RecoveryError::InvalidEvidence);
+    assert_eq!(recovery_a.inspect_source(&repo_a, &owner, u64::MAX).await.unwrap_err(), RecoveryError::InvalidEvidence);
+    assert_eq!(recovery_a.inspect_source(&repo_a, &other, 1).await.unwrap_err(), RecoveryError::Inbox(InboxError::ScopeMismatch));
+    assert_eq!(recovery_a.inspect_source(&repo_b, &other, 1).await.unwrap_err(), RecoveryError::Inbox(InboxError::ScopeMismatch));
+    assert_eq!(wrong.inspect_source(&repo_b, &other, 1).await.unwrap_err(), RecoveryError::IncarnationMismatch);
+    assert_eq!(recovery_a.inspect_source(&repo_a, &owner, 2).await.unwrap(), SourceObservation::MissingRetainedEvidence { sequence: 2 });
+    assert_eq!(recovery_a.inspect_source(&repo_a, &owner, 1).await.unwrap(), SourceObservation::NoTerminalReceipt { sequence: 1 });
+    assert_eq!(recovery_b.inspect_source(&repo_b, &other, 1).await.unwrap(), SourceObservation::NoTerminalReceipt { sequence: 1 });
+    assert_eq!(state(&owner).await, before_a);
+    assert_eq!(state(&other).await, before_b);
+    assert_eq!(recovery_a.next_advisory(&repo_a, &owner).await.unwrap(), 1);
     let event_b = evidence_b.envelope();
     repo_b.process(&other, &event_b.subject(), &event_b.encode(), effect).await.unwrap();
+    assert_eq!(recovery_b.inspect_source(&repo_b, &other, 1).await.unwrap(), SourceObservation::Applied { sequence: 1 });
+    assert_eq!(recovery_b.next_advisory(&repo_b, &other).await.unwrap(), 1);
     assert_eq!(recovery_b.resolve(&evidence_b, &repo_b, &other).await.unwrap(), CheckpointResolution::AlreadyApplied);
     assert_eq!(recovery_a.resolve(&evidence_a, &repo_a, &owner).await.unwrap(), CheckpointResolution::Stored);
+    assert_eq!(recovery_a.inspect_source(&repo_a, &owner, 1).await.unwrap(), SourceObservation::Quarantined { sequence: 1 });
     let repeated = recovery_a.discover(1).await.unwrap();
     assert_eq!(recovery_a.resolve(&repeated, &repo_a, &owner).await.unwrap(), CheckpointResolution::Duplicate);
     assert_eq!(recovery_b.resolve(&recovery_b.discover(1).await.unwrap(), &repo_b, &other).await.unwrap(),
@@ -309,6 +325,16 @@ async fn real_exhaustion_discovery_to_resolution() {
     let frame: Vec<u8> = sqlx::query_scalar("SELECT frame FROM identity.event_quarantine WHERE event_id='47474747-4747-4747-4747-474747474747'")
         .fetch_one(&owner).await.unwrap();
     assert_eq!(frame, evidence_a.envelope().encode());
+    // Deliberate fixture-only corruption preserves the key but changes its frame.
+    let conflicting = EventEnvelope::new(evidence_a.envelope().id(), a,
+        EventKind::new("organization-updated").unwrap(), EventVersion::new(1).unwrap(),
+        101, b"conflicting receipt").unwrap();
+    sqlx::query("UPDATE identity.event_quarantine SET frame=$1 WHERE event_id='47474747-4747-4747-4747-474747474747'")
+        .bind(conflicting.encode()).execute(&owner).await.unwrap();
+    assert_eq!(recovery_a.inspect_source(&repo_a, &owner, 1).await.unwrap_err(), RecoveryError::Inbox(InboxError::Collision));
+    sqlx::query("UPDATE identity.event_quarantine SET frame=$1 WHERE event_id='47474747-4747-4747-4747-474747474747'")
+        .bind(frame).execute(&owner).await.unwrap();
+    assert_eq!(recovery_a.next_advisory(&repo_a, &owner).await.unwrap(), 2);
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.event_quarantine WHERE event_id='48484848-4848-4848-4848-484848484848'")
         .fetch_one(&other).await.unwrap();
     assert_eq!(count, 0);
