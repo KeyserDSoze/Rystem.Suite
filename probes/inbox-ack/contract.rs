@@ -380,13 +380,16 @@ async fn real_admitted_producer_and_uncertain_publication_reconciliation() {
     let mut producer = ScopedProducer::new(connect(nats, "producer-a").await, a);
     let first = event(a, 170);
     let second = event(a, 171);
-    use recovery::PendingReconciliation;
+    use recovery::{PendingReconciliation, PendingAdmissionObservation};
+    assert_eq!(recovery.inspect_pending(&repo, &owner).await.unwrap(), PendingAdmissionObservation::Idle);
+    assert_eq!(recovery.inspect_pending(&repo, &other).await.unwrap_err(), RecoveryError::Inbox(InboxError::ScopeMismatch));
     assert_eq!(recovery.reconcile_pending(&repo, &owner).await.unwrap(), PendingReconciliation::Idle);
     assert_eq!(recovery.reconcile_pending(&repo, &other).await.unwrap_err(), RecoveryError::Inbox(InboxError::ScopeMismatch));
     let unrelated = InboxRepository::new(a, "not-enrolled").unwrap();
     assert_eq!(recovery.reconcile_pending(&unrelated, &owner).await.unwrap_err(), RecoveryError::InvalidEvidence);
     sqlx::query("UPDATE identity.recovery_checkpoint SET consumer_created='2026-01-01T00:00:00Z'").execute(&owner).await.unwrap();
     assert_eq!(recovery.reconcile_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::TerminalConflict));
+    assert_eq!(recovery.inspect_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::TerminalConflict));
     let values: Vec<String> = serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_A").unwrap()).unwrap();
     assert_eq!(unrelated.load_pending_admission(&owner, [&values[0], &values[1], &values[2]]).await.unwrap_err(), InboxError::TerminalConflict);
     sqlx::query("UPDATE identity.recovery_checkpoint SET consumer_created=$1").bind(&values[2]).execute(&owner).await.unwrap();
@@ -398,11 +401,13 @@ async fn real_admitted_producer_and_uncertain_publication_reconciliation() {
     // Persist the second reservation, then deliberately split publication
     // and database confirmation to simulate loss of the producer response.
     assert_eq!(recovery.reserve_publication(&repo, &owner, &second).await.unwrap(), 2);
+    assert_eq!(recovery.inspect_pending(&repo, &owner).await.unwrap(), PendingAdmissionObservation::MissingRetainedEvidence { sequence: 2 });
     assert_eq!(recovery.reconcile_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Unavailable);
     // Trusted fixture owner deliberately corrupts the persisted evidence.
     sqlx::query("UPDATE identity.recovery_checkpoint SET admission_frame=$1")
         .bind(vec![0u8;53]).execute(&owner).await.unwrap();
     assert_eq!(recovery.reconcile_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::InvalidEnvelope));
+    assert_eq!(recovery.inspect_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::InvalidEnvelope));
     sqlx::query("UPDATE identity.recovery_checkpoint SET admission_frame=$1, admission_event='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'")
         .bind(second.encode()).execute(&owner).await.unwrap();
     assert_eq!(recovery.reconcile_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::Collision));
@@ -417,6 +422,17 @@ async fn real_admitted_producer_and_uncertain_publication_reconciliation() {
     assert!(producer.publish_expected(&second, 3).await.is_err());
     assert_eq!(recovery.reconcile_publication(&repo, &owner, &second).await.unwrap_err(), RecoveryError::Unavailable);
     assert_eq!(producer.publish_expected(&second, 2).await.unwrap().sequence(), 2);
+    assert_eq!(recovery.inspect_pending(&repo, &owner).await.unwrap(), PendingAdmissionObservation::ExactRetainedPublication { sequence: 2 });
+    let changed = EventEnvelope::new(second.id(), a, EventKind::new("organization-updated").unwrap(),
+        EventVersion::new(1).unwrap(), 101, b"different bytes").unwrap();
+    sqlx::query("UPDATE identity.recovery_checkpoint SET admission_frame=$1")
+        .bind(changed.encode()).execute(&owner).await.unwrap();
+    assert_eq!(recovery.inspect_pending(&repo, &owner).await.unwrap_err(), RecoveryError::InvalidEvidence);
+    sqlx::query("UPDATE identity.recovery_checkpoint SET admission_frame=$1")
+        .bind(second.encode()).execute(&owner).await.unwrap();
+    let still_pending: (i64, i64, Vec<u8>) = sqlx::query_as("SELECT admission_floor, admission_sequence, admission_frame FROM identity.recovery_checkpoint")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(still_pending, (1, 2, second.encode()));
     // Exact successful publication is not a cancellation fence.
     assert_eq!(recovery.cancel_fenced_pending(&repo, &owner).await.unwrap_err(), RecoveryError::InvalidEvidence);
     drop(producer);
@@ -437,7 +453,7 @@ async fn real_admitted_producer_and_uncertain_publication_reconciliation() {
 
 #[tokio::test]
 async fn real_admission_cancellation_fences_late_publish() {
-    use recovery::{ScopedRecovery, RecoveryError};
+    use recovery::{ScopedRecovery, RecoveryError, PendingAdmissionObservation};
     let nats = std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
     let pg = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
     let b = scope(3);
@@ -457,6 +473,12 @@ async fn real_admission_cancellation_fences_late_publish() {
     // admission boundary. This consumes the reserved sequence, not a fake
     // control event or an automatic fence publication.
     assert_eq!(producer.publish_expected(&occupied, 1).await.unwrap().sequence(), 1);
+    assert_eq!(recovery.inspect_pending(&repo, &owner).await.unwrap(), PendingAdmissionObservation::DistinctRetainedOccupant { sequence: 1 });
+    let before_cancel: (i64, i64, Vec<u8>) = sqlx::query_as("SELECT admission_floor, admission_sequence, admission_frame FROM identity.recovery_checkpoint")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(before_cancel, (0, 1, pending.encode()));
+    let audit_count: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.admission_cancellation").fetch_one(&owner).await.unwrap();
+    assert_eq!(audit_count, 0);
     assert_eq!(recovery.reconcile_pending(&repo, &owner).await.unwrap_err(), RecoveryError::InvalidEvidence);
     assert_eq!(recovery.cancel_fenced_pending(&repo, &owner).await.unwrap(), 1);
     assert!(producer.publish_expected(&pending, 1).await.is_err());
