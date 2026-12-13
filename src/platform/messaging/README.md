@@ -1323,3 +1323,29 @@ reservation remains pending. Operator authorization, production
 admission enforcement, audit retention and broader lost-advisory
 reconciliation remain separate. No live migration, dependency or
 production ACL changes.
+
+## Read-only pending admission inspection (#237)
+
+ScopedRecovery::inspect_pending reports a scoped snapshot of the
+enrolled reservation: Idle, MissingRetainedEvidence,
+ExactRetainedPublication or DistinctRetainedOccupant. It validates
+the tenant database marker, active pin, canonical stored envelope,
+exact retained sequence, subject, frame and tenant. Only the broker's
+explicit message-not-found error (404/10037, without a message)
+is classified as missing; other broker errors remain failures.
+A retained frame with the same event ID but different bytes is
+invalid evidence, never a distinct occupant.
+
+The adapter rechecks the broker incarnation and rereads the exact
+pending tuple after observation. A changed tuple is rejected.
+No inspection writes a checkpoint, creates a cancellation audit,
+confirms, publishes, acknowledges or deletes anything. The result
+contains only a classification and sequence, not event contents.
+
+MissingRetainedEvidence is not proof of an empty sequence, of
+non-publication, or of permission to cancel or resend. Retained
+evidence may change after the observation; the SQL/NATS reads are
+not an atomic fence and externally serialized topology changes
+remain a precondition. Existing explicit confirmation/cancellation
+must independently revalidate evidence. No live migration,
+dependency, ACL or production changes.
