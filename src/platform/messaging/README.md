@@ -1245,3 +1245,35 @@ producer and reader account pairing and serialized topology changes are
 trusted preconditions. Neither INFO reads nor PostgreSQL commit are a
 cross-system atomic fence. No production configuration, migration,
 dependency or ACL changes are introduced.
+
+
+## Durable pending admission discovery (#233)
+
+InboxRepository::load_pending_admission reads the active enrolled
+checkpoint with the expected tenant marker and exact incarnation.
+An empty reservation is distinct from a missing or sealed checkpoint
+or stale pin. A pending row must contain a complete canonical
+envelope, matching event ID and scope, and a positive source sequence
+above the confirmed floor. Malformed or conflicting evidence is
+rejected rather than silently treated as an empty slot.
+
+ScopedRecovery::reconcile_pending needs no producer credentials
+or caller-supplied event. It reads the stored reservation, verifies
+the exact retained source subject and frame using the read-only
+broker client, rechecks the incarnation, and confirms only the
+observed event and sequence via the locked SQL routine. It returns
+Idle or Confirmed only after the relevant durable read or commit.
+Concurrent modification may cause a conflict; it never substitutes
+a different reservation, retries publication or clears an uncertain
+reservation when broker evidence is unavailable.
+
+The combined fixture covers empty and missing enrollment, wrong
+tenant pool, stale database pin, malformed stored frame, event ID
+collision and missing retained evidence. After publication without
+database confirmation, a fresh recovery adapter reconciles directly
+from the durable frame and observes an empty slot on repetition.
+No cancellation, actual producer process-kill test, cross-system
+atomic fence, or live migration/ACL/dependency change is introduced.
+Trusted topology replacement and prevention of bypass publishers
+remain prerequisites. A pending reservation without retained evidence
+still needs an explicit safe administrative resolution protocol.
