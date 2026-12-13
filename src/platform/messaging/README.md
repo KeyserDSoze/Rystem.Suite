@@ -1423,3 +1423,28 @@ it, then reuses the real administrator-injected gap fixture to check
 Gap in tenant B while A remains Idle after committed cleanup. It checks
 that the terminal state, journal and incident latch are not modified
 by inspection. No production dependencies, migrations or ACL changes.
+
+## Durable Rust gap incident latch (#242)
+
+ScopedRecovery::latch_next_gap performs a fresh typed advisory inspection
+and persists only a Gap through the existing owner-only incident routine.
+The repository binds the observed missing sequence minus one as the
+expected committed cursor, the observed high watermark and the active
+incarnation. The routine locks the checkpoint row and refuses stale
+observations; the adapter reports Recorded or Existing only after commit.
+Repeated observations preserve the original incident timestamp and values.
+Ready and Idle return NotObserved, which does not certify that an earlier
+incident is absent. Errors must not be interpreted as permission to admit.
+
+The real isolated gap fixture now invokes the Rust adapter before the
+Python maintenance observer, proving first insertion, idempotent repeat,
+scope rejection, stale cursor refusal and identical durable incident
+visibility across both adapters. It checks that terminal state, journal,
+cursor and the other tenant's gap state are unchanged. Existing incident
+admission and rotation fences remain in force.
+
+A gap does not identify a particular exhausted source event. No synthetic
+advisory, quarantine, ACK, cursor advance or incident clearance is
+authorized by this operation. The broker observation and SQL transaction
+are not atomic across systems; trusted topology serialization remains
+required. No production dependencies, migrations or ACL changes.
