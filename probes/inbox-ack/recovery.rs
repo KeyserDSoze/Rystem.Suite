@@ -72,6 +72,31 @@ impl Incarnation {
     }
 }
 
+/// In-process diagnostic continuation, not a durable recovery checkpoint.
+/// Private fields prevent callers from extending its original scan boundary.
+pub struct SourceScanCursor {
+    scope: EventScope,
+    pin: Incarnation,
+    advisory_next: u64,
+    high: u64,
+    next: u64,
+}
+
+pub struct SourcePage {
+    high: u64,
+    observations: Vec<SourceObservation>,
+    continuation: Option<SourceScanCursor>,
+}
+
+impl SourcePage {
+    pub fn high_watermark(&self) -> u64 { self.high }
+    pub fn observations(&self) -> &[SourceObservation] { &self.observations }
+    pub fn continuation(&self) -> Option<&SourceScanCursor> { self.continuation.as_ref() }
+    pub fn into_continuation(self) -> Option<SourceScanCursor> { self.continuation }
+}
+
+const MAX_SOURCE_PAGE: usize = 32;
+
 /// Construct with the trusted account's authenticated read-only client and
 /// administrator pin. Topology replacement must be serialized externally.
 pub struct ScopedRecovery {
@@ -197,6 +222,74 @@ impl ScopedRecovery {
             return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
         }
         Ok(observation)
+    }
+
+    /// Fix a finite scan boundary without advancing the recovery checkpoint.
+    pub async fn start_source_scan(&self, repo: &InboxRepository, pool: &PgPool)
+        -> Result<SourceScanCursor, RecoveryError>
+    {
+        let advisory_next = self.next_advisory(repo, pool).await?;
+        let high = self.source_high_watermark().await?;
+        if self.next_advisory(repo, pool).await? != advisory_next {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        Ok(SourceScanCursor {
+            scope: self.scope, pin: self.pin.clone(), advisory_next, high, next: 1,
+        })
+    }
+
+    /// Inspect at most 32 sequence positions, including absent retained
+    /// frames. Any error discards the entire page; no continuation advances.
+    /// New publications beyond the original high watermark are excluded.
+    pub async fn inspect_source_page(&self, repo: &InboxRepository, pool: &PgPool,
+        cursor: &SourceScanCursor, limit: usize) -> Result<SourcePage, RecoveryError>
+    {
+        if !(1..=MAX_SOURCE_PAGE).contains(&limit) {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        if cursor.scope != self.scope || cursor.pin != self.pin {
+            return Err(RecoveryError::IncarnationMismatch);
+        }
+        self.verify_scan_boundary(repo, pool, cursor).await?;
+        let mut next = cursor.next;
+        let mut observations = Vec::with_capacity(limit);
+        while next <= cursor.high && observations.len() < limit {
+            observations.push(self.inspect_source(repo, pool, next).await?);
+            next += 1; // high is bounded by i64::MAX.
+        }
+        self.verify_scan_boundary(repo, pool, cursor).await?;
+        let continuation = if next <= cursor.high {
+            Some(SourceScanCursor {
+                scope: cursor.scope, pin: cursor.pin.clone(),
+                advisory_next: cursor.advisory_next, high: cursor.high, next,
+            })
+        } else {
+            None
+        };
+        Ok(SourcePage { high: cursor.high, observations, continuation })
+    }
+
+    async fn source_high_watermark(&self) -> Result<u64, RecoveryError> {
+        let (events, _) = self.topology().await?;
+        events["state"]["last_seq"].as_u64()
+            .filter(|value| *value <= i64::MAX as u64)
+            .ok_or(RecoveryError::InvalidEvidence)
+    }
+
+    async fn verify_scan_boundary(&self, repo: &InboxRepository, pool: &PgPool,
+        cursor: &SourceScanCursor) -> Result<(), RecoveryError>
+    {
+        if self.next_advisory(repo, pool).await? != cursor.advisory_next {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        if self.source_high_watermark().await? < cursor.high {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        // Check the database again after the broker observation.
+        if self.next_advisory(repo, pool).await? != cursor.advisory_next {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        Ok(())
     }
 
     /// One bounded recovery step. Observe the durable cursor, discover its
