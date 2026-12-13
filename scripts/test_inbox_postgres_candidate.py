@@ -628,6 +628,60 @@ def admission_contract(f):
 
 
 
+
+def cancellation_contract(f):
+    a, b = "outbox_a", "outbox_b"
+    consumer = "cancellation-projection"
+    key = f"'{ORG_A}','{consumer}'"
+    args = ",".join(f"'{v}'" for v in PIN)
+    for db, org in ((a, ORG_A), (b, ORG_B)):
+        f.sql(db, f"INSERT INTO identity.recovery_checkpoint(organization_id,consumer,events_created,exhaustion_created,consumer_created) VALUES ('{org}','{consumer}',{args});")
+
+    def frame(org, number, payload=b"fixture"):
+        return f"decode('{envelope(org, number, payload).hex()}','hex')"
+
+    def reserve(number=181, high=0):
+        return f"SELECT identity.reserve_recovery_admission({key},0,{high},{high},1,8,'{event_id(number)}',{frame(ORG_A, number)},{args});"
+
+    def cancel(number=181, occupied=182, seq=1, org=ORG_A, pin=PIN, occupied_org=ORG_A, payload=b"fixture"):
+        values = ",".join(f"'{v}'" for v in pin)
+        return (f"SELECT identity.cancel_fenced_admission('{org}','{consumer}',"
+                f"'{event_id(number)}',{frame(org, number)},{seq},"
+                f"'{event_id(occupied)}',{frame(occupied_org, occupied, payload)},{values});")
+
+    def state(db):
+        return f.sql(db, f"SELECT admission_floor,coalesce(admission_sequence,0),admission_event IS NOT NULL FROM identity.recovery_checkpoint WHERE consumer='{consumer}';")
+
+    f.sql(a, cancel(), fail="55000")
+    assert f.sql(a, reserve()) == "1"
+    f.sql(a, cancel(occupied=181), fail="23514")
+    f.sql(a, cancel(occupied=181, payload=b"changed"), fail="23514")
+    f.sql(a, cancel(occupied_org=ORG_B), fail="23514")
+    f.sql(a, cancel(number=183), fail="23505")
+    f.sql(a, cancel(seq=2), fail="23505")
+    f.sql(a, cancel(pin=NEW_PIN), fail="55000")
+    f.sql(b, cancel(), fail="23503")
+    assert f.sql(a, "BEGIN; " + cancel() + " ROLLBACK;") == "cancelled"
+    assert state(a) == "0|1|t"
+    assert f.sql(a, "SELECT count(*) FROM identity.admission_cancellation;") == "0"
+    assert f.sql(a, cancel()) == "cancelled"
+    assert state(a) == "1|0|f" and state(b) == "0|0|f"
+    assert f.sql(a, "SELECT generation,source_sequence,pending_event,occupied_event FROM identity.admission_cancellation;") == "1|1|" + event_id(181) + "|" + event_id(182)
+    f.sql(a, cancel(), fail="55000")
+    f.sql(a, reserve(183), fail="55000")
+    assert f.sql(a, reserve(183, high=1)) == "2"
+    f.sql(a, cancel(), fail="23505")
+    assert state(a) == "1|2|t"
+    assert f.sql(a, cancel(number=183, occupied=184, seq=2)) == "cancelled"
+    assert state(a) == "2|0|f"
+    assert f.sql(a, "SELECT count(*) FROM identity.admission_cancellation;") == "2"
+    for role in ("outbox_a_writer", "outbox_a_relay"):
+        f.sql(a, cancel(), role=role, fail="42501")
+        f.sql(a, "SELECT * FROM identity.admission_cancellation;", role=role, fail="42501")
+    print("Occupied-sequence cancellation, exact audit, rollback and stale reservation refusal verified.")
+
+
+
 def rust_contract(f):
     with tempfile.TemporaryDirectory(prefix="rsuite-inbox-repository-") as directory:
         workspace = Path(directory)
@@ -685,6 +739,7 @@ def main():
         retention_contract(f)
         incident_contract(f)
         admission_contract(f)
+        cancellation_contract(f)
         rust_contract(f)
     finally:
         subprocess.run(["docker", "rm", "-f", "-v", cid], check=False,
