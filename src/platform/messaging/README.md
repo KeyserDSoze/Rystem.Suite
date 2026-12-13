@@ -1376,3 +1376,25 @@ invalid sequence and a deliberately conflicting stored receipt, and
 checks the cursor and journal remain unchanged by inspection. No
 production migration, dependency or ACL changes. Bounded scanning and
 independent evidence of actual exhaustion remain separate work.
+
+## Bounded pinned source scan pages (#239)
+
+ScopedRecovery::start_source_scan fixes a source sequence high watermark
+for the enrolled tenant, pinned stream/consumer incarnation and committed
+advisory cursor. Its opaque in-process cursor starts at sequence one
+and cannot be extended by callers. inspect_source_page accepts 1–32
+sequence positions and returns ordered terminal observations, the original
+high watermark and an optional continuation. Missing retained evidence
+occupies a position too; new publications beyond the original boundary
+are excluded until a new scan. Empty streams return an empty final page.
+
+The adapter verifies the tenant/pin, durable advisory cursor and nonregressed
+broker high watermark around every page, and reuses the exact single-source
+inspection. Any failure discards the page and leaves the supplied cursor
+unchanged. A continuation can be consumed or replayed in the same pinned
+scope; no durable scanner checkpoint or exactly-once scan is provided.
+The scan is bounded per page, not a simultaneous snapshot of all messages
+or receipts. Missing evidence is not proof of non-publication or exhaustion.
+No terminal receipt, recovery journal, ACK, incident state or broker message
+is changed. Trusted topology serialization remains required. No production
+dependencies, migrations or ACL changes.
