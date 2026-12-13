@@ -31,3 +31,18 @@ security verdict or a replacement for the fingerprint-bound JSON audit artifact.
 Do not echo advisory text or arbitrary warning category names into CI logs.
 Invalid JSON still fails parsing. No warning exceptions, scanner bypass or live
 dependency adoption are authorized by this diagnostic change (#235).
+
+## Combined WebAuthn remediation candidate (#236)
+
+The combined registry WebAuthn probe now resolves from the disposable
+PostgreSQL-only / Serde 1.0.228 seed used by the remediation proof. The explicit
+`--serde-seed` mode is required consistently for resolution, audit and the
+separate chrono mechanism diagnostic. The original PostgreSQL-only mode remains
+available without that flag. Resolution compares observed seed source and license
+metadata with the recorded review and requires the committed WebAuthn manifest.
+Audit and chrono replay verify the seed mode, exact nested seed chain, commit,
+review fingerprint and combined candidate identity; chrono replay also applies
+only the reviewed host Serde pin transformation in its disposable checkout.
+The candidate's strict registry audit remains mandatory; the local chrono
+manifest experiment is not a registry audit or approval. No live lock, manifests,
+production verifier, security exceptions or dependency adoption are changed.
