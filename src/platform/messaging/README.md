@@ -1277,3 +1277,49 @@ atomic fence, or live migration/ACL/dependency change is introduced.
 Trusted topology replacement and prevention of bypass publishers
 remain prerequisites. A pending reservation without retained evidence
 still needs an explicit safe administrative resolution protocol.
+
+
+## Audited occupied-sequence admission cancellation (#234)
+
+Cancellation is an explicit trusted administrative action, not an
+automatic fallback for uncertain publication. An absent source
+message, timeout, high watermark alone, or a retained message with
+the same event ID is never sufficient. The read-only recovery
+adapter loads the exact pending reservation, verifies the pinned
+topology, and requires a different canonical event in the same
+tenant at the reserved sequence. It rechecks the pin before calling
+cancel_fenced_admission.
+
+The SQL routine locks the checkpoint row and matches the exact
+pending ID, frame, sequence and active incarnation. It records both
+full frames and IDs, generation, occupied sequence and timestamp in
+the owner-only admission_cancellation audit, advances the admission
+floor to that occupied sequence, and clears the reservation in one
+transaction. A rollback preserves the original reservation. It does
+not create an inbox receipt, quarantine, outbox delivery confirmation
+or authority to discard the original event. The audit is independent
+of recovery journal pruning; an operational retention policy is not
+yet implemented.
+
+The combined fixture uses the second tenant of the isolated admission
+broker to deliberately inject a conflicting publication at the reserved
+sequence. It requires refusal while the sequence is empty, refusal to
+cancel an exact successful publication, audited cancellation on the
+different retained frame, rejection of a delayed original publish
+using its original expected-last-sequence header, and subsequent
+admission at the next sequence. SQL tests cover rollback, same-ID
+collision, wrong scope/pin, stale reservation and denied roles.
+
+The proof is conditional on the original publication using the
+expected-last-sequence header, the same stream incarnation remaining
+active, and trusted administration serializing topology replacement
+and source deletion against this operation. It does not prove that
+an arbitrary bypass publisher has not published the original event
+elsewhere, prevent future unfenced sends, or fence old clients after
+stream recreation. The deliberate conflicting publisher is a fixture
+fault injection, not a supported production path. No new fence event
+is published by cancellation; if the sequence remains empty, the
+reservation remains pending. Operator authorization, production
+admission enforcement, audit retention and broader lost-advisory
+reconciliation remain separate. No live migration, dependency or
+production ACL changes.
