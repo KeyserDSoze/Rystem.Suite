@@ -1398,3 +1398,28 @@ or receipts. Missing evidence is not proof of non-publication or exhaustion.
 No terminal receipt, recovery journal, ACK, incident state or broker message
 is changed. Trusted topology serialization remains required. No production
 dependencies, migrations or ACL changes.
+
+## Typed next-advisory inspection (#241)
+
+ScopedRecovery::inspect_next_advisory checks the enrolled tenant,
+pinned stream/consumer incarnation and durable next advisory cursor.
+It reads the bounded advisory high watermark, refuses a regressed
+watermark, and distinguishes Idle (next beyond the observed high),
+Gap (explicit message-not-found within that high), and Ready (validated
+retained advisory and canonical source frame). Ready reports only
+the two sequence numbers. It uses the same evidence decoder as
+discover, and rechecks the high watermark, pin and cursor before
+returning. A changed watermark or cursor fails closed.
+
+This is a non-authorizing diagnostic observation, not an atomic
+distributed snapshot. Idle does not establish that no advisory was
+lost before sequence allocation. A missing retained source or malformed
+advisory cannot become Ready. Gap does not identify a particular
+exhausted event, and never authorizes synthetic advisory creation,
+quarantine, ACK, cursor advance or incident clearance.
+
+The isolated contract checks Ready before resolution and Idle after
+it, then reuses the real administrator-injected gap fixture to check
+Gap in tenant B while A remains Idle after committed cleanup. It checks
+that the terminal state, journal and incident latch are not modified
+by inspection. No production dependencies, migrations or ACL changes.
