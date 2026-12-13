@@ -18,6 +18,13 @@ pub enum RecoveryError {
     Inbox(InboxError),
 }
 
+/// Result of a single read-only discovery and durable confirmation step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingReconciliation {
+    Idle,
+    Confirmed { sequence: u64 },
+}
+
 /// Exact server creation identities recorded by a trusted administrator.
 /// Never derive the expected pin from untrusted discovery responses.
 #[derive(Clone, PartialEq, Eq)]
@@ -225,6 +232,35 @@ impl ScopedRecovery {
         self.verify_incarnation().await?;
         let sequence = repo.pending_admission(pool, envelope, self.pin.values())
             .await.map_err(RecoveryError::Inbox)?;
+        self.confirm_retained_publication(repo, pool, envelope, sequence).await
+    }
+
+    /// Reconcile the reservation stored in this tenant's database without
+    /// producer credentials or caller-supplied event. No retry or release
+    /// is permitted if exact evidence is absent.
+    pub async fn reconcile_pending(&self, repo: &InboxRepository, pool: &PgPool)
+        -> Result<PendingReconciliation, RecoveryError>
+    {
+        if repo.consumer() != "identity" {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        if repo.scope() != self.scope {
+            return Err(RecoveryError::Inbox(InboxError::ScopeMismatch));
+        }
+        self.verify_incarnation().await?;
+        let Some((envelope, sequence)) = repo.load_pending_admission(pool, self.pin.values())
+            .await.map_err(RecoveryError::Inbox)? else {
+                return Ok(PendingReconciliation::Idle);
+            };
+        self.confirm_retained_publication(repo, pool, &envelope, sequence).await?;
+        Ok(PendingReconciliation::Confirmed { sequence })
+    }
+
+    // Confirm only the observed reservation, never a later one found by a
+    // second scan. The SQL routine rechecks exact frame and sequence under lock.
+    async fn confirm_retained_publication(&self, repo: &InboxRepository, pool: &PgPool,
+        envelope: &EventEnvelope, sequence: u64) -> Result<u64, RecoveryError>
+    {
         let (subject, frame) = self.retained("EVENTS", sequence, 65636).await?;
         if subject != envelope.subject() || frame != envelope.encode() {
             return Err(RecoveryError::InvalidEvidence);
