@@ -44,6 +44,15 @@ pub enum SourceObservation {
     Quarantined { sequence: u64 },
 }
 
+/// Read-only observation of the next durable advisory position.
+/// Idle does not establish that all exhausted events emitted retained advisories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvisoryObservation {
+    Idle { next_sequence: u64, high_watermark: u64 },
+    Gap { advisory_sequence: u64, high_watermark: u64 },
+    Ready { advisory_sequence: u64, source_sequence: u64 },
+}
+
 /// Exact server creation identities recorded by a trusted administrator.
 /// Never derive the expected pin from untrusted discovery responses.
 #[derive(Clone, PartialEq, Eq)]
@@ -141,6 +150,12 @@ impl ScopedRecovery {
         }
         self.verify_incarnation().await?;
         let (subject, body) = self.retained("EXHAUSTION", advisory_sequence, 4096).await?;
+        self.decode_retained_advisory(advisory_sequence, subject, body).await
+    }
+
+    async fn decode_retained_advisory(&self, advisory_sequence: u64,
+        subject: String, body: Vec<u8>) -> Result<RetainedEvidence, RecoveryError>
+    {
         let advisory: Value = serde_json::from_slice(&body).map_err(|_| RecoveryError::InvalidEvidence)?;
         if subject != ADVISORY
             || advisory["type"].as_str() != Some("io.nats.jetstream.advisory.v1.max_deliver")
@@ -188,6 +203,47 @@ impl ScopedRecovery {
         }
         self.verify_incarnation().await?;
         repo.next_advisory(pool, self.pin.values()).await.map_err(RecoveryError::Inbox)
+    }
+
+    /// Distinguish idle from an observed hole in allocated advisory sequences.
+    /// No observation authorizes mutation or synthetic exhaustion evidence.
+    pub async fn inspect_next_advisory(&self, repo: &InboxRepository, pool: &PgPool)
+        -> Result<AdvisoryObservation, RecoveryError>
+    {
+        let next = self.next_advisory(repo, pool).await?;
+        let high = self.advisory_high_watermark().await?;
+        if next == 0 || next > i64::MAX as u64 || high < next - 1 {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        let observation = if next > high {
+            AdvisoryObservation::Idle { next_sequence: next, high_watermark: high }
+        } else {
+            match self.retained_optional("EXHAUSTION", next, 4096).await? {
+                None => AdvisoryObservation::Gap { advisory_sequence: next, high_watermark: high },
+                Some((subject, body)) => {
+                    let evidence = self.decode_retained_advisory(next, subject, body).await?;
+                    AdvisoryObservation::Ready {
+                        advisory_sequence: evidence.advisory_sequence(),
+                        source_sequence: evidence.sequence(),
+                    }
+                }
+            }
+        };
+        // Refuse changing observations rather than returning a stale classification.
+        if self.advisory_high_watermark().await? != high {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        if self.next_advisory(repo, pool).await? != next {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        Ok(observation)
+    }
+
+    async fn advisory_high_watermark(&self) -> Result<u64, RecoveryError> {
+        let (_, exhaustion) = self.topology().await?;
+        exhaustion["state"]["last_seq"].as_u64()
+            .filter(|value| *value <= i64::MAX as u64)
+            .ok_or(RecoveryError::InvalidEvidence)
     }
 
     /// Correlate one exact source frame with its durable terminal receipt
