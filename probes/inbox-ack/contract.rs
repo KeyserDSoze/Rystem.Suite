@@ -391,6 +391,10 @@ async fn real_admitted_producer_and_uncertain_publication_reconciliation() {
     assert_eq!(recovery.reconcile_publication(&repo, &owner, &second).await.unwrap_err(), RecoveryError::Unavailable);
     assert_eq!(recovery.reserve_publication(&repo, &owner, &second).await.unwrap_err(),
         RecoveryError::Inbox(InboxError::TerminalConflict));
+    // The reserved sequence is two: an intentionally incorrect expected
+    // last sequence must not create another retained message.
+    assert!(producer.publish_expected(&second, 3).await.is_err());
+    assert_eq!(recovery.reconcile_publication(&repo, &owner, &second).await.unwrap_err(), RecoveryError::Unavailable);
     assert_eq!(producer.publish_expected(&second, 2).await.unwrap().sequence(), 2);
     drop(producer);
     drop(recovery);
