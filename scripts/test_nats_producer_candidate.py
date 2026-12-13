@@ -343,6 +343,50 @@ def saturation_contract(port):
 
 
 
+
+def admitted_producer_contract(port, fixture, pg_port, workspace, command):
+    # Fresh broker and independent database: the normal recovery fixture
+    # already owns its pinned checkpoint and must never be repinned.
+    with connection(port, "admin-a", "fixture-admin-a") as admin:
+        create_stream(admin, ORG_A)
+        create_consumer(admin, ORG_A)
+        config = {"name": "EXHAUSTION", "subjects": [ADVISORY],
+                  "storage": "file", "retention": "limits", "discard": "new",
+                  "max_msgs": 8, "max_bytes": 65536, "max_msg_size": 4096,
+                  "max_age": 0, "num_replicas": 1}
+        result = admin.request("$JS.API.STREAM.CREATE.EXHAUSTION", json.dumps(config).encode())
+        assert "error" not in result, result
+        pin = [admin.api("STREAM.INFO")["created"], result["created"],
+               admin.request("$JS.API.CONSUMER.INFO.EVENTS.IDENTITY", b"")["created"]]
+    fixture.sql("postgres", "CREATE DATABASE admission_a OWNER outbox_fixture_owner;", owner=False)
+    fixture.sql("admission_a", f"""
+        CREATE SCHEMA r_suite;
+        CREATE SCHEMA identity;
+        CREATE TABLE r_suite.organization_identity(
+            singleton boolean PRIMARY KEY CHECK(singleton),
+            organization_id uuid NOT NULL UNIQUE);
+        INSERT INTO r_suite.organization_identity VALUES(true,'{ORG_A}');
+        CREATE TABLE identity.inbox_effects(applied integer NOT NULL);
+        INSERT INTO identity.inbox_effects VALUES(0);
+    """)
+    fixture.sql("admission_a", (ROOT / "probes/postgres-inbox/schema.sql").read_text())
+    fixture.sql("admission_a", """INSERT INTO identity.recovery_checkpoint(
+        organization_id,consumer,events_created,exhaustion_created,consumer_created)
+        SELECT organization_id,'identity',:'events',:'exhaustion',:'durable'
+        FROM r_suite.organization_identity;""",
+        variables=dict(zip(("events", "exhaustion", "durable"), pin)))
+    subprocess.run([*command, "real_admitted_producer_and_uncertain_publication_reconciliation"],
+                   cwd=workspace, check=True, timeout=120,
+                   env={**os.environ, "RSUITE_RECOVERY_PIN_A": json.dumps(pin),
+                        "RSUITE_NATS_FIXTURE_PORT": str(port), "RSUITE_INBOX_FIXTURE_PORT": pg_port})
+    with connection(port, "admin-a", "fixture-admin-a") as admin:
+        info = admin.api("STREAM.INFO")
+        assert info["state"]["messages"] == 2 and info["state"]["last_seq"] == 2
+        assert admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["state"]["messages"] == 0
+    print("Real admitted Rust publication and no-resend reconciliation verified.")
+
+
+
 def run(workspace, bundle, evidence):
     for path in (workspace, bundle, evidence):
         if path.resolve().is_relative_to(ROOT):
@@ -414,6 +458,7 @@ def run(workspace, bundle, evidence):
     inbox_broker = name + "-inbox"
     recovery_broker = name + "-recovery"
     saturation_broker = name + "-saturation"
+    admission_broker = name + "-admission"
     try:
         port = start_broker(name)
         with connection(port, "admin-a", "fixture-admin-a") as a, connection(
@@ -553,6 +598,7 @@ def run(workspace, bundle, evidence):
         print("Real recovery rejected recreated durable, source and advisory streams.")
 
         saturation_contract(start_broker(saturation_broker))
+        admitted_producer_contract(start_broker(admission_broker), fixture, pg_port, workspace, inbox_command)
         if lockfile.read_bytes() != derived:
             raise ValueError("locked fixture modified test lock")
         print("Real Rust scoped producer, ACK, duplicate and exact retained bytes verified.")
@@ -562,8 +608,11 @@ def run(workspace, bundle, evidence):
         subprocess.run(["docker", "logs", inbox_broker], check=False)
         subprocess.run(["docker", "logs", recovery_broker], check=False)
         subprocess.run(["docker", "logs", saturation_broker], check=False)
+        subprocess.run(["docker", "logs", admission_broker], check=False)
         raise
     finally:
+        subprocess.run(["docker", "rm", "-f", "-v", admission_broker], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["docker", "rm", "-f", "-v", saturation_broker], check=False,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["docker", "rm", "-f", "-v", recovery_broker], check=False,
