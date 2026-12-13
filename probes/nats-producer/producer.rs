@@ -25,10 +25,34 @@ impl ScopedProducer {
         &mut self,
         envelope: &EventEnvelope,
     ) -> Result<PublishReceipt, TransportError> {
+        self.publish_inner(envelope, None).await
+    }
+
+    /// The reserved sequence must be the next source sequence. JetStream
+    /// rejects publication if another publisher advanced the stream.
+    pub async fn publish_expected(
+        &mut self, envelope: &EventEnvelope, sequence: u64,
+    ) -> Result<PublishReceipt, TransportError> {
+        if sequence == 0 || sequence > i64::MAX as u64 {
+            return Err(TransportError::Unconfirmed);
+        }
+        let receipt = self.publish_inner(envelope, Some(sequence - 1)).await?;
+        if receipt.sequence() != sequence {
+            return Err(TransportError::Unconfirmed);
+        }
+        Ok(receipt)
+    }
+
+    async fn publish_inner(
+        &mut self, envelope: &EventEnvelope, expected_last: Option<u64>,
+    ) -> Result<PublishReceipt, TransportError> {
         let request = self.boundary.prepare(envelope)?;
         let mut headers = HeaderMap::new();
         headers.insert("Nats-Msg-Id", request.message_id());
         headers.insert("Nats-Expected-Stream", request.expected_stream());
+        if let Some(last) = expected_last {
+            headers.insert("Nats-Expected-Last-Sequence", last.to_string().as_str());
+        }
         // Bound both admission/send and correlated broker response. A timeout
         // or error is not proof of non-persistence; reuse the persisted ID.
         let acknowledgement = tokio::time::timeout(Duration::from_secs(3), async {
