@@ -233,7 +233,7 @@ fn recovery_pin(suffix: &str) -> recovery::Incarnation {
 
 #[tokio::test]
 async fn real_exhaustion_discovery_to_resolution() {
-    use recovery::{ScopedRecovery, RecoveryError, SourceObservation, AdvisoryObservation};
+    use recovery::{ScopedRecovery, RecoveryError, SourceObservation, AdvisoryObservation, GapLatch};
     use repository::CheckpointResolution;
     let nats = std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
     let pg = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
@@ -287,6 +287,11 @@ async fn real_exhaustion_discovery_to_resolution() {
     // Simulate prior committed domain effect whose ACK never reached the broker.
     let before_a = state(&owner).await;
     let before_b = state(&other).await;
+    assert_eq!(recovery_a.latch_next_gap(&repo_a, &owner).await.unwrap(),
+        GapLatch::NotObserved);
+    let no_incidents: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.recovery_incident")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(no_incidents, 0);
     assert_eq!(recovery_a.inspect_next_advisory(&repo_a, &owner).await.unwrap(),
         AdvisoryObservation::Ready { advisory_sequence: 1, source_sequence: 1 });
     assert_eq!(recovery_b.inspect_next_advisory(&repo_b, &other).await.unwrap(),
@@ -365,7 +370,8 @@ async fn real_exhaustion_discovery_to_resolution() {
 // Invoked after the existing cleanup fixture has deleted a real unprocessed advisory.
 #[tokio::test]
 async fn real_advisory_gap_observation() {
-    use recovery::{ScopedRecovery, AdvisoryObservation, SourceObservation, RecoveryError};
+    use recovery::{ScopedRecovery, AdvisoryObservation, SourceObservation, RecoveryError, GapLatch};
+    use repository::IncidentDisposition;
     let nats = std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
     let pg: u16 = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
     let owner = pool(pg, "outbox_a").await;
@@ -377,6 +383,14 @@ async fn real_advisory_gap_observation() {
     let recovery_a = ScopedRecovery::new(connect(nats, "recovery-a").await, a, recovery_pin("a")).unwrap();
     let recovery_b = ScopedRecovery::new(connect(nats, "recovery-b").await, b, recovery_pin("b")).unwrap();
     let before = state(&other).await;
+    let initial: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.recovery_incident")
+        .fetch_one(&other).await.unwrap();
+    assert_eq!(initial, 0);
+    assert_eq!(recovery_a.latch_next_gap(&repo_a, &owner).await.unwrap(), GapLatch::NotObserved);
+    assert_eq!(recovery_b.latch_next_gap(&repo_b, &owner).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::ScopeMismatch));
+    assert_eq!(recovery_b.latch_next_gap(&repo_a, &owner).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::ScopeMismatch));
     assert_eq!(recovery_a.inspect_next_advisory(&repo_a, &owner).await.unwrap(),
         AdvisoryObservation::Idle { next_sequence: 3, high_watermark: 2 });
     assert_eq!(recovery_b.inspect_next_advisory(&repo_b, &other).await.unwrap(),
@@ -387,6 +401,26 @@ async fn real_advisory_gap_observation() {
     assert_eq!(recovery_b.next_advisory(&repo_b, &other).await.unwrap(), 2);
     let journal: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.recovery_journal")
         .fetch_one(&other).await.unwrap();
+    assert_eq!(recovery_b.latch_next_gap(&repo_b, &other).await.unwrap(),
+        GapLatch::Latched { advisory_sequence: 2, high_watermark: 2, disposition: IncidentDisposition::Recorded });
+    let recorded: (i64, i64, String) = sqlx::query_as(
+        "SELECT observed_cursor,observed_high,observed_at::text FROM identity.recovery_incident WHERE reason='gap'")
+        .fetch_one(&other).await.unwrap();
+    assert_eq!((recorded.0, recorded.1), (1, 2));
+    assert_eq!(recovery_b.latch_next_gap(&repo_b, &other).await.unwrap(),
+        GapLatch::Latched { advisory_sequence: 2, high_watermark: 2, disposition: IncidentDisposition::Existing });
+    let repeated: (i64, i64, String) = sqlx::query_as(
+        "SELECT observed_cursor,observed_high,observed_at::text FROM identity.recovery_incident WHERE reason='gap'")
+        .fetch_one(&other).await.unwrap();
+    assert_eq!(recorded, repeated);
+    let pin: Vec<String> = serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_B").unwrap()).unwrap();
+    let pin = [&pin[0][..], &pin[1][..], &pin[2][..]];
+    assert_eq!(repo_b.record_gap_incident(&other, 1, 2, pin).await.unwrap_err(), InboxError::TerminalConflict);
+    assert_eq!(repo_b.record_gap_incident(&other, 2, 1, pin).await.unwrap_err(), InboxError::InvalidTerminalDecision);
+    assert_eq!(repo_b.record_gap_incident(&other, 0, 2, pin).await.unwrap_err(), InboxError::InvalidTerminalDecision);
+    let a_gaps: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.recovery_incident WHERE reason='gap'")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(a_gaps, 0);
     let incidents: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.recovery_incident")
         .fetch_one(&other).await.unwrap();
     assert_eq!((journal, incidents), (1, 1));

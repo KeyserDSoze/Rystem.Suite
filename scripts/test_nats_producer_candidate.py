@@ -176,7 +176,7 @@ def crash_contract(fixture, executable, port, pg_port, pins):
 
 
 
-def cleanup_contract(fixture, port, pins):
+def cleanup_contract(fixture, port, pins, inspect_gap):
     pin_a = json.loads(pins["RSUITE_RECOVERY_PIN_A"])
     pin_b = json.loads(pins["RSUITE_RECOVERY_PIN_B"])
     with connection(port, "maintenance-a", "fixture-maintenance-a") as maintenance:
@@ -247,6 +247,8 @@ def cleanup_contract(fixture, port, pins):
             assert inspect_next(maintenance, fixture, ORG_B, pin_b) == "ready"
             expect_invalid(cleanup_committed, maintenance, fixture, ORG_B, pin_b, 2)
         assert admin.request("$JS.API.STREAM.MSG.DELETE.EXHAUSTION", b'{"seq":2}')["success"]
+        # Rust must record the first durable gap, before the Python observer.
+        inspect_gap()
         with connection(port, "maintenance-b", "fixture-maintenance-b") as maintenance:
             assert inspect_next(maintenance, fixture, ORG_B, pin_b) == "gap"
             assert observe_incident(maintenance, fixture, ORG_B, pin_b) == ("gap",)
@@ -589,11 +591,12 @@ def run(workspace, bundle, evidence):
         # Fixture deliberately continues processing retained evidence;
         # the admission signal is not yet a production producer fence.
         crash_contract(fixture, crash_executable, recovery_port, pg_port, pins)
-        cleanup_contract(fixture, recovery_port, pins)
-        subprocess.run([*inbox_command, "real_advisory_gap_observation"],
-                       cwd=workspace, check=True, timeout=30,
-                       env={**os.environ, **pins, "RSUITE_NATS_FIXTURE_PORT": str(recovery_port),
-                            "RSUITE_INBOX_FIXTURE_PORT": pg_port})
+        def inspect_gap():
+            subprocess.run([*inbox_command, "real_advisory_gap_observation"],
+                           cwd=workspace, check=True, timeout=30,
+                           env={**os.environ, **pins, "RSUITE_NATS_FIXTURE_PORT": str(recovery_port),
+                                "RSUITE_INBOX_FIXTURE_PORT": pg_port})
+        cleanup_contract(fixture, recovery_port, pins, inspect_gap)
         def reject_stale_pin():
             subprocess.run([*inbox_command, "real_recovery_rejects_recreated_topology"],
                            cwd=workspace, check=True, timeout=30,
