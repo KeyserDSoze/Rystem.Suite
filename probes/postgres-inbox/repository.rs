@@ -49,6 +49,13 @@ pub enum CheckpointResolution {
     Duplicate,
 }
 
+/// Whether a committed generation incident was newly inserted or preserved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncidentDisposition {
+    Recorded,
+    Existing,
+}
+
 pub type EffectFuture<'a> = Pin<Box<dyn Future<Output = Result<(), InboxError>> + Send + 'a>>;
 
 /// A trusted caller supplies a DB-local handler and authenticated pool.
@@ -322,6 +329,32 @@ impl InboxRepository {
         };
         tx.commit().await.map_err(|_| InboxError::Storage)?;
         Ok(next)
+    }
+
+    /// Trusted observed allocated gap; the SQL routine locks the active
+    /// checkpoint and checks the exact expected cursor and incarnation.
+    /// No terminal receipt or recovery journal entry is created.
+    pub async fn record_gap_incident(
+        &self, pool: &PgPool, missing_sequence: u64, high: u64, pin: [&str; 3],
+    ) -> Result<IncidentDisposition, InboxError> {
+        let missing = i64::try_from(missing_sequence).ok().filter(|n| *n > 0)
+            .ok_or(InboxError::InvalidTerminalDecision)?;
+        let high = i64::try_from(high).ok().filter(|n| *n >= missing)
+            .ok_or(InboxError::InvalidTerminalDecision)?;
+        let mut tx = pool.begin().await.map_err(|_| InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let status: String = sqlx::query_scalar(
+            "SELECT identity.record_recovery_incident($1::uuid,$2,$3,$4,'gap',$5,$6,$7)",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(missing - 1).bind(high)
+            .bind(pin[0]).bind(pin[1]).bind(pin[2])
+            .fetch_one(&mut *tx).await.map_err(registration_error)?;
+        let disposition = match status.as_str() {
+            "recorded" => IncidentDisposition::Recorded,
+            "existing" => IncidentDisposition::Existing,
+            _ => return Err(InboxError::Storage),
+        };
+        tx.commit().await.map_err(|_| InboxError::Storage)?;
+        Ok(disposition)
     }
 
     /// Commit the terminal outcome and exact advisory journal together.

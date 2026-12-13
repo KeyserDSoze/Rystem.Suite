@@ -1,6 +1,6 @@
 //! Isolated read-only broker recovery; fixed reviewed stream incarnation.
 use crate::producer::ScopedProducer;
-use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome};
+use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition};
 use async_nats::{Client, Request};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use r_suite_messaging::{Application, EventEnvelope, EventScope};
@@ -51,6 +51,14 @@ pub enum AdvisoryObservation {
     Idle { next_sequence: u64, high_watermark: u64 },
     Gap { advisory_sequence: u64, high_watermark: u64 },
     Ready { advisory_sequence: u64, source_sequence: u64 },
+}
+
+/// A committed gap latch, or a fresh observation without an allocated gap.
+/// NotObserved does not mean that no earlier incident exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GapLatch {
+    NotObserved,
+    Latched { advisory_sequence: u64, high_watermark: u64, disposition: IncidentDisposition },
 }
 
 /// Exact server creation identities recorded by a trusted administrator.
@@ -237,6 +245,22 @@ impl ScopedRecovery {
             return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
         }
         Ok(observation)
+    }
+
+    /// Persist only a freshly observed allocated gap. Never consume a
+    /// caller-supplied diagnostic snapshot as authority to write.
+    pub async fn latch_next_gap(&self, repo: &InboxRepository, pool: &PgPool)
+        -> Result<GapLatch, RecoveryError>
+    {
+        match self.inspect_next_advisory(repo, pool).await? {
+            AdvisoryObservation::Gap { advisory_sequence, high_watermark } => {
+                let disposition = repo.record_gap_incident(pool, advisory_sequence,
+                    high_watermark, self.pin.values()).await.map_err(RecoveryError::Inbox)?;
+                Ok(GapLatch::Latched { advisory_sequence, high_watermark, disposition })
+            }
+            AdvisoryObservation::Idle { .. } | AdvisoryObservation::Ready { .. } =>
+                Ok(GapLatch::NotObserved),
+        }
     }
 
     async fn advisory_high_watermark(&self) -> Result<u64, RecoveryError> {
