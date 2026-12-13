@@ -459,6 +459,36 @@ impl InboxRepository {
         Ok(())
     }
 
+    /// Record cancellation only with trusted occupied-sequence evidence.
+    /// This does not mark the original event as delivered or processed.
+    pub async fn cancel_fenced_admission(
+        &self, pool: &PgPool, pending: &EventEnvelope, sequence: u64,
+        occupied: &EventEnvelope, pin: [&str; 3],
+    ) -> Result<(), InboxError> {
+        let pending_frame = pending.encode();
+        let occupied_frame = occupied.encode();
+        self.validate_frame(&pending.subject(), &pending_frame)?;
+        self.validate_frame(&occupied.subject(), &occupied_frame)?;
+        if pending.id() == occupied.id() {
+            return Err(InboxError::InvalidTerminalDecision);
+        }
+        let sequence = i64::try_from(sequence).ok().filter(|n| *n>0)
+            .ok_or(InboxError::InvalidTerminalDecision)?;
+        let mut tx = pool.begin().await.map_err(|_| InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let result: String = sqlx::query_scalar(
+            "SELECT identity.cancel_fenced_admission($1::uuid,$2,$3::uuid,$4,$5,$6::uuid,$7,$8,$9,$10)",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(uuid(pending.id().as_bytes()))
+            .bind(&pending_frame).bind(sequence).bind(uuid(occupied.id().as_bytes()))
+            .bind(&occupied_frame).bind(pin[0]).bind(pin[1]).bind(pin[2])
+            .fetch_one(&mut *tx).await.map_err(registration_error)?;
+        if result != "cancelled" {
+            return Err(InboxError::Storage);
+        }
+        tx.commit().await.map_err(|_| InboxError::Storage)?;
+        Ok(())
+    }
+
     fn validate_frame(&self, subject: &str, frame: &[u8]) -> Result<EventEnvelope, InboxError> {
         let event = EventEnvelope::decode_for_subject(subject, frame)
             .map_err(|_| InboxError::InvalidEnvelope)?;
