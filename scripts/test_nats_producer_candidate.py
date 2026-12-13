@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
@@ -391,6 +392,35 @@ def admitted_producer_contract(port, fixture, pg_port, workspace, command, suffi
 
 
 
+def compile_candidate(command, workspace):
+    """Keep Cargo artifact JSON on success and bounded error summaries on failure."""
+    try:
+        return subprocess.check_output([*command, "--no-run", "--message-format=json"],
+                                       cwd=workspace, text=True)
+    except subprocess.CalledProcessError as error:
+        reported = 0
+        for line in (error.output or "").splitlines():
+            if reported == 8:
+                break
+            try:
+                record = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(record, dict) or record.get("reason") != "compiler-message":
+                continue
+            message = record.get("message")
+            if not isinstance(message, dict) or message.get("level") != "error":
+                continue
+            summary = message.get("message")
+            if not isinstance(summary, str):
+                continue
+            # Quote and escape controls; never replay rendered source or CI commands.
+            safe = json.dumps(summary[:400], ensure_ascii=True)[:440]
+            print("Cargo compiler error: " + safe, file=sys.stderr, flush=True)
+            reported += 1
+        raise
+
+
 def run(workspace, bundle, evidence):
     for path in (workspace, bundle, evidence):
         if path.resolve().is_relative_to(ROOT):
@@ -449,8 +479,7 @@ def run(workspace, bundle, evidence):
             shutil.copyfile(candidate, inbox_target / candidate.name)
     inbox_command = ["cargo", "test", "--locked", "-p", "r-suite-messaging",
                      "--test", "inbox_ack_candidate"]
-    build = subprocess.check_output([*inbox_command, "--no-run", "--message-format=json"],
-                                    cwd=workspace, text=True)
+    build = compile_candidate(inbox_command, workspace)
     executables = [item["executable"] for item in map(json.loads, build.splitlines())
                    if item.get("reason") == "compiler-artifact"
                    and item.get("target", {}).get("name") == "inbox_ack_candidate"
