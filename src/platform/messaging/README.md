@@ -1349,3 +1349,30 @@ not an atomic fence and externally serialized topology changes
 remain a precondition. Existing explicit confirmation/cancellation
 must independently revalidate evidence. No live migration,
 dependency, ACL or production changes.
+
+## Read-only retained source terminal-state inspection (#238)
+
+ScopedRecovery::inspect_source observes one exact positive source
+sequence independently of advisory storage. It requires the enrolled
+identity consumer, matching tenant marker and active pinned topology
+before the GET. The retained subject and canonical frame must match
+the scope. It uses the existing locked terminal reconciliation
+routine, which verifies the exact frame and the quarantine source
+sequence when applicable. It rechecks the pin and durable advisory
+cursor before returning.
+
+MissingRetainedEvidence, NoTerminalReceipt, Applied and Quarantined
+are diagnostic states only. Missing source evidence does not establish
+non-publication. A retained frame with no terminal receipt may still
+be in flight, pending delivery or exhausted: this is not evidence of
+exhaustion. No receipt is created, no cursor or journal advanced, no
+handler invoked, no ACK sent and no incident cleared by inspection.
+Identity collisions fail closed. The result is a snapshot, not an
+atomic cross-system fence or reservation of the receipt key.
+
+The real isolated contract compares both tenants before and after
+terminal resolution, tests wrong scope/pool, stale/missing enrollment,
+invalid sequence and a deliberately conflicting stored receipt, and
+checks the cursor and journal remain unchanged by inspection. No
+production migration, dependency or ACL changes. Bounded scanning and
+independent evidence of actual exhaustion remain separate work.
