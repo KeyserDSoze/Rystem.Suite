@@ -1,6 +1,6 @@
 //! Isolated read-only broker recovery; fixed reviewed stream incarnation.
 use crate::producer::ScopedProducer;
-use crate::repository::{CheckpointResolution, InboxError, InboxRepository};
+use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome};
 use async_nats::{Client, Request};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use r_suite_messaging::{Application, EventEnvelope, EventScope};
@@ -32,6 +32,16 @@ pub enum PendingAdmissionObservation {
     MissingRetainedEvidence { sequence: u64 },
     ExactRetainedPublication { sequence: u64 },
     DistinctRetainedOccupant { sequence: u64 },
+}
+
+/// A terminal-state snapshot for one retained source sequence.
+/// No receipt does not imply exhaustion or confer authority to mutate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceObservation {
+    MissingRetainedEvidence { sequence: u64 },
+    NoTerminalReceipt { sequence: u64 },
+    Applied { sequence: u64 },
+    Quarantined { sequence: u64 },
 }
 
 /// Exact server creation identities recorded by a trusted administrator.
@@ -153,6 +163,40 @@ impl ScopedRecovery {
         }
         self.verify_incarnation().await?;
         repo.next_advisory(pool, self.pin.values()).await.map_err(RecoveryError::Inbox)
+    }
+
+    /// Correlate one exact source frame with its durable terminal receipt
+    /// without relying on an advisory. No receipt is not exhaustion proof.
+    pub async fn inspect_source(&self, repo: &InboxRepository, pool: &PgPool, sequence: u64)
+        -> Result<SourceObservation, RecoveryError>
+    {
+        if sequence == 0 || sequence > i64::MAX as u64 {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        let cursor = self.next_advisory(repo, pool).await?;
+        let observation = match self.retained_optional("EVENTS", sequence, 65636).await? {
+            None => SourceObservation::MissingRetainedEvidence { sequence },
+            Some((subject, frame)) => {
+                let event = EventEnvelope::decode_for_subject(&subject, &frame)
+                    .map_err(|_| RecoveryError::InvalidEvidence)?;
+                if event.scope() != self.scope || event.encode() != frame {
+                    return Err(RecoveryError::InvalidEvidence);
+                }
+                match repo.reconcile(pool, &subject, &frame, sequence).await
+                    .map_err(RecoveryError::Inbox)?
+                {
+                    TerminalOutcome::Missing => SourceObservation::NoTerminalReceipt { sequence },
+                    TerminalOutcome::Applied => SourceObservation::Applied { sequence },
+                    TerminalOutcome::Quarantined => SourceObservation::Quarantined { sequence },
+                }
+            }
+        };
+        // Recheck the enrolled pin and cursor, but do not claim atomicity
+        // across the broker and the database or reserve the receipt key.
+        if self.next_advisory(repo, pool).await? != cursor {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        Ok(observation)
     }
 
     /// One bounded recovery step. Observe the durable cursor, discover its
