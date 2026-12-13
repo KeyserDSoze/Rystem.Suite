@@ -271,6 +271,35 @@ impl ScopedRecovery {
         Ok(sequence)
     }
 
+    /// Explicit trusted administrative action, not an automatic recovery
+    /// fallback. A missing message or the same event ID is never a fence.
+    pub async fn cancel_fenced_pending(&self, repo: &InboxRepository, pool: &PgPool)
+        -> Result<u64, RecoveryError>
+    {
+        if repo.consumer() != "identity" {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        if repo.scope() != self.scope {
+            return Err(RecoveryError::Inbox(InboxError::ScopeMismatch));
+        }
+        self.verify_incarnation().await?;
+        let (pending, sequence) = repo.load_pending_admission(pool, self.pin.values())
+            .await.map_err(RecoveryError::Inbox)?
+            .ok_or(RecoveryError::Inbox(InboxError::TerminalConflict))?;
+        let (subject, frame) = self.retained("EVENTS", sequence, 65636).await?;
+        let occupied = EventEnvelope::decode_for_subject(&subject, &frame)
+            .map_err(|_| RecoveryError::InvalidEvidence)?;
+        if occupied.scope() != self.scope || occupied.encode() != frame
+            || occupied.id() == pending.id()
+        {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        self.verify_incarnation().await?;
+        repo.cancel_fenced_admission(pool, &pending, sequence, &occupied, self.pin.values())
+            .await.map_err(RecoveryError::Inbox)?;
+        Ok(sequence)
+    }
+
     async fn verify_incarnation(&self) -> Result<(), RecoveryError> {
         self.topology().await.map(|_| ())
     }
