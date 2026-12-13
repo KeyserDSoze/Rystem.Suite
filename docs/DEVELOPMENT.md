@@ -19,3 +19,15 @@ cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
 cargo build --workspace --release --locked
 ```
 Rust toolchain pinned to 1.89.0; CI tests Linux, Windows and macOS. Live HTTP/SIGTERM smoke on Linux. See issue #2 for RED/GREEN evidence.
+
+## Exact-lock candidate audit diagnostics
+
+The shared RustSec report gate rejects nonzero scanner status, malformed structured
+reports, non-integer vulnerability counts, nonempty vulnerability lists and any
+nonempty warning category. Rejection messages summarize observed list lengths as
+`vulnerability_rows` and `warning_rows` (capped at `999+`, or `unknown` when
+the relevant structure is malformed). These are diagnostic row counts, not a
+security verdict or a replacement for the fingerprint-bound JSON audit artifact.
+Do not echo advisory text or arbitrary warning category names into CI logs.
+Invalid JSON still fails parsing. No warning exceptions, scanner bypass or live
+dependency adoption are authorized by this diagnostic change (#235).
