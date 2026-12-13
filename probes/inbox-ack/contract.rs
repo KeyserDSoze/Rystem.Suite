@@ -388,6 +388,7 @@ async fn real_admitted_producer_and_uncertain_publication_reconciliation() {
     sqlx::query("UPDATE identity.recovery_checkpoint SET consumer_created='2026-01-01T00:00:00Z'").execute(&owner).await.unwrap();
     assert_eq!(recovery.reconcile_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::TerminalConflict));
     let values: Vec<String> = serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_A").unwrap()).unwrap();
+    assert_eq!(unrelated.load_pending_admission(&owner, [&values[0], &values[1], &values[2]]).await.unwrap_err(), InboxError::TerminalConflict);
     sqlx::query("UPDATE identity.recovery_checkpoint SET consumer_created=$1").bind(&values[2]).execute(&owner).await.unwrap();
     assert_eq!(recovery.publish_admitted(&repo, &other, &mut producer, &first).await.unwrap_err(),
         RecoveryError::Inbox(InboxError::ScopeMismatch));
