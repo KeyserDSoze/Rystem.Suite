@@ -95,3 +95,45 @@ class CombinedNatsTests(unittest.TestCase):
                 path.write_bytes(original)
             with self.assertRaises(ValueError):
                 read_serde_seed(bundle, baseline, "other")
+
+    def test_candidate_compile_preserves_failure_and_bounded_diagnostics(self):
+        import io
+        import subprocess
+        from contextlib import redirect_stderr
+        from unittest.mock import patch
+        from test_nats_producer_candidate import compile_candidate
+
+        command = ["cargo", "test", "--locked", "--test", "inbox_ack_candidate"]
+        workspace = Path("disposable")
+        error_record = {"reason": "compiler-message", "message": {
+            "level": "error", "message": "missing adapter\n::warning::injected",
+            "rendered": "raw source must not be echoed"}}
+        lines = ["not json", json.dumps([]), json.dumps({"reason": "compiler-artifact"}),
+                 json.dumps({"reason": "compiler-message", "message": {"level": "warning", "message": "ignore warning"}}),
+                 json.dumps(error_record),
+                 json.dumps({"reason": "compiler-message", "message": {"level": "error", "message": "x" * 1000}})]
+        lines += [json.dumps({"reason": "compiler-message", "message": {"level": "error", "message": "extra error"}})] * 20
+        failed = subprocess.CalledProcessError(101, command, output="\n".join(lines))
+        stream = io.StringIO()
+        with patch("test_nats_producer_candidate.subprocess.check_output", side_effect=failed), redirect_stderr(stream):
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                compile_candidate(command, workspace)
+        self.assertIs(caught.exception, failed)
+        output = stream.getvalue()
+        self.assertIn("missing adapter", output)
+        self.assertNotIn("\n::warning::", output)
+        self.assertNotIn("raw source", output)
+        self.assertNotIn("ignore warning", output)
+        self.assertLessEqual(len(output.splitlines()), 9)
+        self.assertLess(len(output), 4000)
+
+    def test_candidate_compile_success_keeps_json_artifact_stream(self):
+        from unittest.mock import patch
+        from test_nats_producer_candidate import compile_candidate
+        command = ["cargo", "test", "--locked"]
+        workspace = Path("disposable")
+        output = '{"reason":"compiler-artifact","executable":"test"}\n'
+        with patch("test_nats_producer_candidate.subprocess.check_output", return_value=output) as call:
+            self.assertEqual(compile_candidate(command, workspace), output)
+        call.assert_called_once_with([*command, "--no-run", "--message-format=json"],
+                                     cwd=workspace, text=True)
