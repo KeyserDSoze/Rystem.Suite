@@ -363,6 +363,77 @@ impl InboxRepository {
         Ok(outcome)
     }
 
+    /// Trusted, checked broker observation. Commit before publishing.
+    pub async fn reserve_admission(
+        &self, pool: &PgPool, envelope: &EventEnvelope, cursor: i64,
+        source_high: i64, source_count: i64, source_slots: i64, budget: i64,
+        pin: [&str; 3],
+    ) -> Result<u64, InboxError> {
+        let frame = envelope.encode();
+        let event = self.validate_frame(&envelope.subject(), &frame)?;
+        let mut tx = pool.begin().await.map_err(|_| InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let sequence: i64 = sqlx::query_scalar(
+            "SELECT identity.reserve_recovery_admission($1::uuid,$2,$3,$4,$5,$6,$7,$8::uuid,$9,$10,$11,$12)",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(cursor)
+            .bind(source_high).bind(source_count).bind(source_slots).bind(budget)
+            .bind(uuid(event.id().as_bytes())).bind(&frame).bind(pin[0]).bind(pin[1]).bind(pin[2])
+            .fetch_one(&mut *tx).await.map_err(registration_error)?;
+        let sequence = u64::try_from(sequence).ok().filter(|n| *n>0)
+            .ok_or(InboxError::Storage)?;
+        tx.commit().await.map_err(|_| InboxError::Storage)?;
+        Ok(sequence)
+    }
+
+    /// Read the exact pending reservation. Absence or a different envelope
+    /// does not authorize a retry or replacement.
+    pub async fn pending_admission(
+        &self, pool: &PgPool, envelope: &EventEnvelope, pin: [&str; 3],
+    ) -> Result<u64, InboxError> {
+        let frame = envelope.encode();
+        let event = self.validate_frame(&envelope.subject(), &frame)?;
+        let mut tx = pool.begin().await.map_err(|_| InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let row: Option<(i64, String, Vec<u8>)> = sqlx::query_as(
+            "SELECT admission_sequence,admission_event::text,admission_frame
+             FROM identity.recovery_checkpoint WHERE organization_id=$1::uuid AND consumer=$2
+               AND NOT sealed AND admission_event IS NOT NULL AND events_created=$3
+               AND exhaustion_created=$4 AND consumer_created=$5",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(pin[0]).bind(pin[1]).bind(pin[2])
+            .fetch_optional(&mut *tx).await.map_err(|_| InboxError::Storage)?;
+        let (sequence, id, stored) = row.ok_or(InboxError::TerminalConflict)?;
+        if id != uuid(event.id().as_bytes()) || stored != frame {
+            return Err(InboxError::Collision);
+        }
+        let sequence = u64::try_from(sequence).ok().filter(|n| *n>0)
+            .ok_or(InboxError::Storage)?;
+        tx.commit().await.map_err(|_| InboxError::Storage)?;
+        Ok(sequence)
+    }
+
+    /// The trusted transport must verify exact retained evidence first.
+    pub async fn confirm_admission(
+        &self, pool: &PgPool, envelope: &EventEnvelope, sequence: u64,
+        pin: [&str; 3],
+    ) -> Result<(), InboxError> {
+        let frame = envelope.encode();
+        let event = self.validate_frame(&envelope.subject(), &frame)?;
+        let sequence = i64::try_from(sequence).ok().filter(|n| *n>0)
+            .ok_or(InboxError::InvalidTerminalDecision)?;
+        let mut tx = pool.begin().await.map_err(|_| InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let result: String = sqlx::query_scalar(
+            "SELECT identity.confirm_recovery_admission($1::uuid,$2,$3::uuid,$4,$5,$6,$7,$8)",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(uuid(event.id().as_bytes()))
+            .bind(&frame).bind(sequence).bind(pin[0]).bind(pin[1]).bind(pin[2])
+            .fetch_one(&mut *tx).await.map_err(registration_error)?;
+        if result != "confirmed" {
+            return Err(InboxError::Storage);
+        }
+        tx.commit().await.map_err(|_| InboxError::Storage)?;
+        Ok(())
+    }
+
     fn validate_frame(&self, subject: &str, frame: &[u8]) -> Result<EventEnvelope, InboxError> {
         let event = EventEnvelope::decode_for_subject(subject, frame)
             .map_err(|_| InboxError::InvalidEnvelope)?;
