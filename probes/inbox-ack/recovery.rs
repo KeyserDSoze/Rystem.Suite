@@ -25,6 +25,15 @@ pub enum PendingReconciliation {
     Confirmed { sequence: u64 },
 }
 
+/// A read-only observation, never authority to confirm, cancel or resend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingAdmissionObservation {
+    Idle,
+    MissingRetainedEvidence { sequence: u64 },
+    ExactRetainedPublication { sequence: u64 },
+    DistinctRetainedOccupant { sequence: u64 },
+}
+
 /// Exact server creation identities recorded by a trusted administrator.
 /// Never derive the expected pin from untrusted discovery responses.
 #[derive(Clone, PartialEq, Eq)]
@@ -256,6 +265,55 @@ impl ScopedRecovery {
         Ok(PendingReconciliation::Confirmed { sequence })
     }
 
+    /// Inspect the durable reservation and exact retained source evidence.
+    /// Missing evidence does not establish that publication never occurred.
+    /// The result is a snapshot, not an atomic cross-system fence.
+    pub async fn inspect_pending(&self, repo: &InboxRepository, pool: &PgPool)
+        -> Result<PendingAdmissionObservation, RecoveryError>
+    {
+        if repo.consumer() != "identity" {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        if repo.scope() != self.scope {
+            return Err(RecoveryError::Inbox(InboxError::ScopeMismatch));
+        }
+        self.verify_incarnation().await?;
+        let pending = repo.load_pending_admission(pool, self.pin.values())
+            .await.map_err(RecoveryError::Inbox)?;
+        let observation = match &pending {
+            None => PendingAdmissionObservation::Idle,
+            Some((expected, sequence)) => match self.retained_optional("EVENTS", *sequence, 65636).await? {
+                None => PendingAdmissionObservation::MissingRetainedEvidence { sequence: *sequence },
+                Some((subject, frame)) => {
+                    let actual = EventEnvelope::decode_for_subject(&subject, &frame)
+                        .map_err(|_| RecoveryError::InvalidEvidence)?;
+                    if actual.scope() != self.scope || actual.encode() != frame {
+                        return Err(RecoveryError::InvalidEvidence);
+                    }
+                    if actual.id() != expected.id() {
+                        PendingAdmissionObservation::DistinctRetainedOccupant { sequence: *sequence }
+                    } else if frame == expected.encode() && subject == expected.subject() {
+                        PendingAdmissionObservation::ExactRetainedPublication { sequence: *sequence }
+                    } else {
+                        return Err(RecoveryError::InvalidEvidence);
+                    }
+                }
+            },
+        };
+        self.verify_incarnation().await?;
+        let current = repo.load_pending_admission(pool, self.pin.values())
+            .await.map_err(RecoveryError::Inbox)?;
+        let same = match (&pending, &current) {
+            (None, None) => true,
+            (Some((before, a)), Some((after, b))) => a == b && before.encode() == after.encode(),
+            _ => false,
+        };
+        if !same {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        Ok(observation)
+    }
+
     // Confirm only the observed reservation, never a later one found by a
     // second scan. The SQL routine rechecks exact frame and sequence under lock.
     async fn confirm_retained_publication(&self, repo: &InboxRepository, pool: &PgPool,
@@ -334,12 +392,28 @@ impl ScopedRecovery {
     async fn retained(&self, stream: &'static str, sequence: u64, limit: usize)
         -> Result<(String, Vec<u8>), RecoveryError>
     {
+        self.retained_optional(stream, sequence, limit).await?
+            .ok_or(RecoveryError::Unavailable)
+    }
+
+    async fn retained_optional(&self, stream: &'static str, sequence: u64, limit: usize)
+        -> Result<Option<(String, Vec<u8>)>, RecoveryError>
+    {
         if sequence == 0 || sequence > i64::MAX as u64 {
             return Err(RecoveryError::InvalidEvidence);
         }
         let body = serde_json::to_vec(&json!({"seq": sequence}))
             .map_err(|_| RecoveryError::InvalidEvidence)?;
-        let value = self.request(&format!("$JS.API.STREAM.MSG.GET.{stream}"), body).await?;
+        let value = self.request_raw(&format!("$JS.API.STREAM.MSG.GET.{stream}"), body).await?;
+        if let Some(error) = value.get("error") {
+            if value.get("message").is_none()
+                && error["code"].as_u64() == Some(404)
+                && error["err_code"].as_u64() == Some(10037)
+            {
+                return Ok(None);
+            }
+            return Err(RecoveryError::Unavailable);
+        }
         let message = value.get("message").ok_or(RecoveryError::InvalidEvidence)?;
         if message["seq"].as_u64() != Some(sequence) {
             return Err(RecoveryError::InvalidEvidence);
@@ -353,10 +427,18 @@ impl ScopedRecovery {
         if bytes.len() > limit {
             return Err(RecoveryError::InvalidEvidence);
         }
-        Ok((subject.to_owned(), bytes))
+        Ok(Some((subject.to_owned(), bytes)))
     }
 
     async fn request(&self, subject: &str, body: Vec<u8>) -> Result<Value, RecoveryError> {
+        let value = self.request_raw(subject, body).await?;
+        if value.get("error").is_some() {
+            return Err(RecoveryError::Unavailable);
+        }
+        Ok(value)
+    }
+
+    async fn request_raw(&self, subject: &str, body: Vec<u8>) -> Result<Value, RecoveryError> {
         let inbox = self.client.new_inbox();
         let response = tokio::time::timeout(Duration::from_secs(3),
             self.client.send_request(subject.to_owned(),
@@ -370,8 +452,8 @@ impl ScopedRecovery {
         }
         let value: Value = serde_json::from_slice(&response.payload)
             .map_err(|_| RecoveryError::InvalidEvidence)?;
-        if value.get("error").is_some() {
-            return Err(RecoveryError::Unavailable);
+        if !value.is_object() {
+            return Err(RecoveryError::InvalidEvidence);
         }
         Ok(value)
     }
