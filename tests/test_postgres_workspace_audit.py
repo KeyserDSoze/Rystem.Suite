@@ -23,5 +23,39 @@ class StrictAuditContract(unittest.TestCase):
                 require_clean_report(status, value)
 
 
+    def test_count_requires_an_actual_integer(self):
+        for count in (False, 0.0, "0"):
+            report = {"database": {}, "vulnerabilities": {
+                "found": False, "count": count, "list": []}, "warnings": {}}
+            with self.subTest(count=count), self.assertRaises(ValueError):
+                require_clean_report(0, report)
+
+    def test_failure_diagnostics_are_bounded_and_do_not_echo_report_text(self):
+        report = {"database": {}, "vulnerabilities": {
+            "found": True, "count": 2, "list": [{"title": "UNTRUSTED\n::error::text"}, {}]},
+            "warnings": {"untrusted-key": [{}], "yanked": [{}, {}]}}
+        for status in (0, 1):
+            with self.subTest(status=status), self.assertRaises(ValueError) as error:
+                require_clean_report(status, report)
+            message = str(error.exception)
+            self.assertIn("vulnerability_rows=2", message)
+            self.assertIn("warning_rows=3", message)
+            self.assertNotIn("UNTRUSTED", message)
+            self.assertNotIn("untrusted-key", message)
+            self.assertNotIn("\n", message)
+        report["warnings"] = {"untrusted-key": [{}] * 1000}
+        with self.assertRaisesRegex(ValueError, r"warning_rows=999\+"):
+            require_clean_report(1, report)
+
+    def test_malformed_report_diagnostics_do_not_mask_scanner_failure(self):
+        for report in (None, [], {"vulnerabilities": {"list": "bad"},
+                                    "warnings": {"unknown": "bad"}}):
+            with self.subTest(report=report), self.assertRaises(ValueError) as error:
+                require_clean_report(2, report)
+            self.assertIn("scanner failed (2)", str(error.exception))
+            self.assertIn("vulnerability_rows=unknown", str(error.exception))
+            self.assertIn("warning_rows=unknown", str(error.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
