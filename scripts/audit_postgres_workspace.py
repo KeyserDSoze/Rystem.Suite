@@ -10,18 +10,38 @@ import tempfile
 from probe_postgres_workspace import ROOT, committed_lock, workspace_report
 
 
+def _bounded_count(count):
+    return "999+" if count > 999 else str(count)
+
+
+def _report_diagnostics(result):
+    # Only summarize list lengths; never echo untrusted report strings/keys.
+    vulnerabilities = result.get("vulnerabilities") if isinstance(result, dict) else None
+    warnings = result.get("warnings") if isinstance(result, dict) else None
+    rows = vulnerabilities.get("list") if isinstance(vulnerabilities, dict) else None
+    vulnerability_count = _bounded_count(len(rows)) if isinstance(rows, list) else "unknown"
+    warning_count = "unknown"
+    if isinstance(warnings, dict) and all(isinstance(value, list) for value in warnings.values()):
+        warning_count = _bounded_count(sum(len(value) for value in warnings.values()))
+    return f"vulnerability_rows={vulnerability_count} warning_rows={warning_count}"
+
+
 def require_clean_report(status, result):
+    def reject(message):
+        raise ValueError(f"{message}; {_report_diagnostics(result)}")
+
     if status != 0:
-        raise ValueError(f"strict RustSec scanner failed ({status})")
+        reject(f"strict RustSec scanner failed ({status})")
     if not isinstance(result, dict) or not isinstance(result.get("database"), dict):
-        raise ValueError("invalid scanner report")
+        reject("invalid scanner report")
     vulnerabilities = result.get("vulnerabilities")
     if (not isinstance(vulnerabilities, dict) or vulnerabilities.get("found") is not False
+            or type(vulnerabilities.get("count")) is not int
             or vulnerabilities.get("count") != 0 or vulnerabilities.get("list") != []):
-        raise ValueError("scanner did not establish zero vulnerabilities")
+        reject("scanner did not establish zero vulnerabilities")
     warnings = result.get("warnings")
     if not isinstance(warnings, dict) or any(value != [] for value in warnings.values()):
-        raise ValueError("scanner did not establish zero warnings")
+        reject("scanner did not establish zero warnings")
 
 
 def main():
