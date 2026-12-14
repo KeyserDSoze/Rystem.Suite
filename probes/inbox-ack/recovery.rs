@@ -2396,6 +2396,37 @@ impl ScopedRecovery {
         Ok(sequence)
     }
 
+    /// Cancel only the named held reservation against the independently
+    /// reviewed exact occupant. The external producer/topology barrier
+    /// must remain in force through the checkpoint commit.
+    pub async fn cancel_held_pending(&self,repo:&InboxRepository,pool:&PgPool,
+        pending:&EventEnvelope,command:PendingReplayCommand,occupied:&EventEnvelope)->Result<u64,RecoveryError>
+    {
+        if occupied.scope()!=self.scope || occupied.id()==pending.id() {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        if self.inspect_held_pending_plan(repo,pool,pending,command).await?
+            !=HeldPendingAction::DistinctOccupantReviewRequired {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        let (subject,frame)=self.retained("EVENTS",command.sequence,65636).await?;
+        if subject!=occupied.subject() || frame!=occupied.encode() {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        if self.inspect_held_pending_plan(repo,pool,pending,command).await?
+            !=HeldPendingAction::DistinctOccupantReviewRequired {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        let (subject,frame)=self.retained("EVENTS",command.sequence,65636).await?;
+        if subject!=occupied.subject() || frame!=occupied.encode() {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        self.verify_incarnation().await?;
+        repo.cancel_held_admission(pool,pending,command.hold,command.sequence,occupied,self.pin.values())
+            .await.map_err(RecoveryError::Inbox)?;
+        Ok(command.sequence)
+    }
+
     /// Explicit trusted administrative action, not an automatic recovery
     /// fallback. A missing message or the same event ID is never a fence.
     pub async fn cancel_fenced_pending(&self, repo: &InboxRepository, pool: &PgPool)

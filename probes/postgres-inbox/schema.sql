@@ -1582,6 +1582,44 @@ END;
 $body$;
 REVOKE ALL ON FUNCTION identity.cancel_fenced_admission(uuid,text,uuid,bytea,bigint,uuid,bytea,text,text,text) FROM PUBLIC;
 
+-- An explicit held cancellation is authorized for the exact checkpoint
+-- reference, not whichever reservation a later inspection finds.
+CREATE FUNCTION identity.cancel_held_recovery_admission(
+    p_org uuid,p_consumer text,p_hold uuid,p_generation bigint,p_event uuid,p_frame bytea,p_sequence bigint,
+    p_occupied uuid,p_occupied_frame bytea,p_events text,p_exhaustion text,p_durable text
+) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    c identity.recovery_checkpoint%ROWTYPE;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'held cancellation requires read committed' USING ERRCODE='25000';
+    END IF;
+    IF p_hold IS NULL OR p_hold='00000000-0000-0000-0000-000000000000'
+       OR p_generation IS NULL OR p_generation<1 OR p_sequence IS NULL OR p_sequence<1 THEN
+        RAISE EXCEPTION 'invalid held cancellation reference' USING ERRCODE='23514';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity
+                   WHERE singleton AND organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign recovery scope' USING ERRCODE='23503';
+    END IF;
+    SELECT q.* INTO c FROM identity.recovery_checkpoint q
+        WHERE q.organization_id=p_org AND q.consumer=p_consumer FOR UPDATE;
+    IF NOT FOUND OR c.sealed OR c.admission_event IS NULL
+       OR c.generation IS DISTINCT FROM p_generation OR c.maintenance_hold_id IS DISTINCT FROM p_hold
+       OR c.events_created IS DISTINCT FROM p_events OR c.exhaustion_created IS DISTINCT FROM p_exhaustion
+       OR c.consumer_created IS DISTINCT FROM p_durable
+       OR NOT identity.maintenance_openings_consistent(p_org,p_consumer,c.maintenance_hold_id)
+       OR NOT identity.replay_intents_consistent(p_org,p_consumer,c.generation) THEN
+        RAISE EXCEPTION 'held cancellation checkpoint mismatch' USING ERRCODE='55000';
+    END IF;
+    RETURN identity.cancel_fenced_admission(p_org,p_consumer,p_event,p_frame,p_sequence,
+        p_occupied,p_occupied_frame,p_events,p_exhaustion,p_durable);
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.cancel_held_recovery_admission(uuid,text,uuid,bigint,uuid,bytea,bigint,uuid,bytea,text,text,text) FROM PUBLIC;
+
+
 
 -- One explicit replay intent per reserved generation/position. A commit
 -- does not imply a broker send occurred, succeeded or may be repeated.

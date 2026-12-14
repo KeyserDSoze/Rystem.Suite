@@ -2497,3 +2497,14 @@ The opening, release, original admission floor, exact frame and pins must
 match their durable boundaries; inconsistent evidence fails closed. No
 broker request, historical mutation or current admission authorization is
 introduced. Ordinary confirmations remain unattributed.
+
+## Explicit held cancellation boundary (#337)
+
+The new trusted-owner operation checks the active exact hold and generation
+under the checkpoint lock before delegating to the existing fenced
+cancellation. The scoped action requires the reviewed occupied envelope,
+a distinct-occupant recommendation, and two matching retained subject/frame
+observations. Missing evidence, same event ID, wrong hold or stale reference
+cannot authorize cancellation. The ordinary cancellation path remains separate;
+external producer/topology serialization is still required. No automatic
+retry, hold release or production enrollment is introduced.
