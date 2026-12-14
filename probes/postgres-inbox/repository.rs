@@ -1022,7 +1022,8 @@ impl InboxRepository {
              JOIN r_suite.organization_identity m ON m.singleton AND m.organization_id=c.organization_id
              WHERE c.organization_id=$1::uuid AND c.consumer=$2
                 AND c.events_created=$3 AND c.exhaustion_created=$4 AND c.consumer_created=$5
-                AND identity.maintenance_openings_consistent(c.organization_id,c.consumer,c.maintenance_hold_id)",
+                AND identity.maintenance_openings_consistent(c.organization_id,c.consumer,c.maintenance_hold_id)
+                AND identity.replay_intents_consistent(c.organization_id,c.consumer,c.generation)",
         ).bind(&self.organization).bind(self.consumer.as_str()).bind(pin[0]).bind(pin[1]).bind(pin[2])
             .fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
         let (generation,cursor,sealed,incident_latched,activation_pending,maintenance_held,pending_reservation)=
@@ -1790,9 +1791,10 @@ impl InboxRepository {
         self.verify_marker(&mut tx).await?;
         let row: Option<(Option<i64>, Option<String>, Option<Vec<u8>>, i64)> = sqlx::query_as(
             "SELECT admission_sequence,admission_event::text,admission_frame,admission_floor
-             FROM identity.recovery_checkpoint WHERE organization_id=$1::uuid AND consumer=$2
+             FROM identity.recovery_checkpoint c WHERE organization_id=$1::uuid AND consumer=$2
                AND NOT sealed AND events_created=$3
-               AND exhaustion_created=$4 AND consumer_created=$5",
+               AND exhaustion_created=$4 AND consumer_created=$5
+               AND identity.replay_intents_consistent(c.organization_id,c.consumer,c.generation)",
         ).bind(&self.organization).bind(self.consumer.as_str()).bind(pin[0]).bind(pin[1]).bind(pin[2])
             .fetch_optional(&mut *tx).await.map_err(|_| InboxError::Storage)?;
         let pending = match row.ok_or(InboxError::TerminalConflict)? {

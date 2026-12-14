@@ -700,6 +700,9 @@ BEGIN
        OR c.consumer_created IS DISTINCT FROM p_durable THEN
         RAISE EXCEPTION 'seal identity or watermark mismatch' USING ERRCODE='55000';
     END IF;
+    IF NOT identity.replay_intents_consistent(p_org,p_consumer,c.generation) THEN
+        RAISE EXCEPTION 'inconsistent current replay intent lifecycle' USING ERRCODE='55000';
+    END IF;
     IF identity.recovery_activation_pending(p_org,p_consumer,c.generation) THEN
         RAISE EXCEPTION 'rotated generation activation pending' USING ERRCODE='55000';
     END IF;
@@ -990,6 +993,9 @@ BEGIN
        OR c.generation=9223372036854775807 THEN
         RAISE EXCEPTION 'rotation requires exact sealed generation' USING ERRCODE='55000';
     END IF;
+    IF NOT identity.replay_intents_consistent(p_org,p_consumer,c.generation) THEN
+        RAISE EXCEPTION 'inconsistent current replay intent lifecycle' USING ERRCODE='55000';
+    END IF;
     -- Gap retirement has a separate exact audit and must carry the same hold
     -- across rotation. The new generation will require separate activation.
     IF EXISTS (SELECT 1 FROM identity.recovery_gap_resolution x
@@ -1207,6 +1213,9 @@ BEGIN
     IF NOT identity.maintenance_openings_consistent(p_org,p_consumer,c.maintenance_hold_id) THEN
         RAISE EXCEPTION 'inconsistent maintenance opening evidence' USING ERRCODE='55000';
     END IF;
+    IF NOT identity.replay_intents_consistent(p_org,p_consumer,c.generation) THEN
+        RAISE EXCEPTION 'inconsistent current replay intent lifecycle' USING ERRCODE='55000';
+    END IF;
     SELECT q.* INTO h FROM identity.maintenance_hold q
         WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.hold_id=p_hold;
     IF NOT FOUND THEN
@@ -1296,6 +1305,9 @@ BEGIN
     -- unreleased opening invariant only after acquiring the checkpoint lock.
     IF NOT identity.maintenance_openings_consistent(p_org,p_consumer,c.maintenance_hold_id) THEN
         RAISE EXCEPTION 'inconsistent maintenance opening evidence' USING ERRCODE='55000';
+    END IF;
+    IF NOT identity.replay_intents_consistent(p_org,p_consumer,c.generation) THEN
+        RAISE EXCEPTION 'inconsistent current replay intent lifecycle' USING ERRCODE='55000';
     END IF;
     IF identity.recovery_activation_pending(p_org,p_consumer,c.generation) THEN
         RAISE EXCEPTION 'rotated generation activation pending' USING ERRCODE='55000';
@@ -1545,6 +1557,9 @@ BEGIN
        OR EXISTS (SELECT 1 FROM identity.recovery_incident i WHERE i.organization_id=p_org
                     AND i.consumer=p_consumer AND i.generation=c.generation) THEN
         RAISE EXCEPTION 'replay checkpoint mismatch' USING ERRCODE='55000';
+    END IF;
+    IF NOT identity.replay_intents_consistent(p_org,p_consumer,c.generation) THEN
+        RAISE EXCEPTION 'inconsistent current replay intent lifecycle' USING ERRCODE='55000';
     END IF;
     IF EXISTS (SELECT 1 FROM identity.pending_replay_intent i WHERE i.organization_id=p_org
         AND i.consumer=p_consumer AND i.generation=p_generation AND i.source_sequence=p_sequence)
@@ -1877,6 +1892,64 @@ $body$;
 REVOKE ALL ON FUNCTION identity.activate_gap_generation(uuid,text,uuid,uuid,uuid,bigint,bigint,text,text,text) FROM PUBLIC;
 
 
+-- Every intent in the current generation must have exactly one lifecycle
+-- state. The pending pointer may not disappear or move past an unresolved
+-- intent. Ordinary reservations without an intent remain permitted.
+CREATE FUNCTION identity.replay_intents_consistent(p_org uuid,p_consumer text,p_generation bigint)
+RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+    SELECT EXISTS (
+        SELECT 1 FROM identity.recovery_checkpoint c
+        JOIN r_suite.organization_identity m ON m.singleton AND m.organization_id=c.organization_id
+        WHERE c.organization_id=p_org AND c.consumer=p_consumer AND c.generation=p_generation
+          AND NOT EXISTS (
+            SELECT 1 FROM identity.pending_replay_intent i
+            JOIN identity.maintenance_hold h ON h.organization_id=i.organization_id
+                AND h.consumer=i.consumer AND h.hold_id=i.hold_id
+            LEFT JOIN identity.admission_confirmation a ON a.organization_id=i.organization_id
+                AND a.consumer=i.consumer AND a.generation=i.generation AND a.source_sequence=i.source_sequence
+            LEFT JOIN identity.admission_cancellation k ON k.organization_id=i.organization_id
+                AND k.consumer=i.consumer AND k.generation=i.generation AND k.source_sequence=i.source_sequence
+            WHERE i.organization_id=c.organization_id AND i.consumer=c.consumer AND i.generation=c.generation
+              AND NOT coalesce(
+                i.events_created=c.events_created AND i.exhaustion_created=c.exhaustion_created
+                AND i.consumer_created=c.consumer_created AND i.cursor<=c.last_advisory
+                AND h.generation>0 AND h.generation<=c.generation
+                AND ((h.generation=c.generation AND h.events_created=c.events_created
+                    AND h.exhaustion_created=c.exhaustion_created AND h.consumer_created=c.consumer_created)
+                    OR EXISTS (SELECT 1 FROM identity.recovery_retired t
+                        WHERE t.organization_id=c.organization_id AND t.consumer=c.consumer
+                          AND t.generation=h.generation AND t.generation<c.generation
+                          AND t.events_created=h.events_created AND t.exhaustion_created=h.exhaustion_created
+                          AND t.consumer_created=h.consumer_created AND t.pruned_through=t.last_advisory))
+                AND (
+                    (a.source_sequence IS NULL AND k.source_sequence IS NULL AND NOT c.sealed
+                     AND i.source_sequence>c.admission_floor AND c.admission_sequence=i.source_sequence
+                     AND c.admission_event=i.event_id AND c.admission_frame=i.frame
+                     AND c.maintenance_hold_id=i.hold_id
+                     AND identity.maintenance_openings_consistent(c.organization_id,c.consumer,c.maintenance_hold_id))
+                    OR
+                    (i.source_sequence<=c.admission_floor
+                     AND (c.admission_sequence IS NULL OR c.admission_sequence>i.source_sequence)
+                     AND (
+                        (a.source_sequence IS NOT NULL AND k.source_sequence IS NULL
+                         AND a.event_id=i.event_id AND a.frame=i.frame
+                         AND a.events_created=c.events_created AND a.exhaustion_created=c.exhaustion_created
+                         AND a.consumer_created=c.consumer_created)
+                        OR (k.source_sequence IS NOT NULL AND a.source_sequence IS NULL
+                         AND k.pending_event=i.event_id AND k.pending_frame=i.frame
+                         AND k.events_created=c.events_created AND k.exhaustion_created=c.exhaustion_created
+                         AND k.consumer_created=c.consumer_created
+                         AND k.occupied_event<>i.event_id
+                         AND k.occupied_event<>'00000000-0000-0000-0000-000000000000'
+                         AND substring(k.occupied_frame FROM 1 FOR 4)=decode('52534501','hex')
+                         AND substring(k.occupied_frame FROM 5 FOR 16)=uuid_send(k.occupied_event)
+                         AND substring(k.occupied_frame FROM 21 FOR 16)=uuid_send(c.organization_id)
+                         AND substring(k.occupied_frame FROM 37 FOR 1)=decode('01','hex'))
+                     ))
+                ),false)))
+$body$;
+REVOKE ALL ON FUNCTION identity.replay_intents_consistent(uuid,text,bigint) FROM PUBLIC;
+
 -- Existing replay intent binds both finalization paths to the original
 -- held reservation. No intent preserves the ordinary admission contract.
 CREATE FUNCTION identity.pending_replay_matches(p_org uuid,p_consumer text,p_generation bigint,p_sequence bigint)
@@ -1885,6 +1958,7 @@ RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog 
         SELECT 1 FROM identity.recovery_checkpoint c
         WHERE c.organization_id=p_org AND c.consumer=p_consumer AND c.generation=p_generation
           AND c.admission_sequence=p_sequence AND NOT c.sealed
+          AND identity.replay_intents_consistent(p_org,p_consumer,p_generation)
           AND NOT EXISTS (
             SELECT 1 FROM identity.pending_replay_intent i
             WHERE i.organization_id=c.organization_id AND i.consumer=c.consumer

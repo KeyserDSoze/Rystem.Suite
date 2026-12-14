@@ -259,6 +259,7 @@ def admission_blockers(fixture, org, pin):
         JOIN r_suite.organization_identity m ON m.singleton AND m.organization_id=c.organization_id
         WHERE c.consumer='identity' AND NOT c.sealed AND c.organization_id=:'org'::uuid
           AND identity.maintenance_openings_consistent(c.organization_id,c.consumer,c.maintenance_hold_id)
+          AND identity.replay_intents_consistent(c.organization_id,c.consumer,c.generation)
           AND c.events_created=:'events' AND c.exhaustion_created=:'exhaustion'
           AND c.consumer_created=:'durable';""",
         variables={"org": org, **dict(zip(("events", "exhaustion", "durable"), pin))})

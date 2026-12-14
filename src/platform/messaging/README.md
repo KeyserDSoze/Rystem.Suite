@@ -2113,3 +2113,20 @@ The disposable fixture records an intent before simulated process loss
 and exercises both unallocated and allocated-missing observations.
 SQLx and rollback-only SQL contracts cover lifecycle states, scope,
 historical receipts, contradictory evidence and original hold/frame drift.
+
+
+## Current replay lifecycle invariant (#294–295)
+
+Every committed intent in the current generation must still have one
+consistent lifecycle: the exact pending held reservation, or one exact
+confirmation or occupied-sequence cancellation within the source floor.
+The shared predicate rejects missing or shifted pending pointers, duplicate
+finalizations, inconsistent pins and malformed occupied frame identity.
+It is checked under the checkpoint lock before new admission, replay
+authorization, finalization, maintenance release, seal and rotation.
+Rust and Python blocker queries and the Rust pending lookup use it in
+their pinned statement. Corruption is denied, never repaired implicitly.
+
+The invariant is scoped to the current generation, not a full historical
+audit scan. Historical per-intent reads retain exact boundary validation.
+These are disposable candidate contracts, not production migrations.
