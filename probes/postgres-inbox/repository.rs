@@ -165,6 +165,12 @@ impl CommittedRotationReceipt {
     pub fn pin(&self) -> [&str;3] { [&self.pin[0], &self.pin[1], &self.pin[2]] }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivationDisposition {
+    Activated,
+    Duplicate,
+}
+
 pub type EffectFuture<'a> = Pin<Box<dyn Future<Output = Result<(), InboxError>> + Send + 'a>>;
 
 /// A trusted caller supplies a DB-local handler and authenticated pool.
@@ -589,6 +595,44 @@ impl InboxRepository {
             generation: command.generation + 1,
             pin: [fresh[0].to_owned(), fresh[1].to_owned(), fresh[2].to_owned()],
         })
+    }
+
+    /// Trusted operator independently verifies a fresh empty broker while
+    /// retaining the external fence. Only the DB admission hold is lifted.
+    pub async fn activate_rotated_generation(&self, pool: &PgPool,
+        command: SaturationResolutionCommand, fresh: [&str;3])
+        -> Result<ActivationDisposition, InboxError>
+    {
+        if command.review_id == [0;16] || command.fence_id == [0;16]
+            || command.generation == 0 || command.generation >= i64::MAX as u64
+        {
+            return Err(InboxError::InvalidTerminalDecision);
+        }
+        let cursor = i64::try_from(command.cursor).map_err(|_| InboxError::InvalidTerminalDecision)?;
+        let mut tx = pool.begin().await.map_err(|_| InboxError::Storage)?;
+        let result = async {
+            self.verify_marker(&mut tx).await?;
+            let status: String = sqlx::query_scalar(
+                "SELECT identity.activate_rotated_generation($1::uuid,$2,$3::uuid,$4::uuid,$5,$6,$7,$8,$9)",
+            ).bind(&self.organization).bind(self.consumer.as_str()).bind(uuid(&command.review_id))
+                .bind(uuid(&command.fence_id)).bind(command.generation as i64).bind(cursor)
+                .bind(fresh[0]).bind(fresh[1]).bind(fresh[2])
+                .fetch_one(&mut *tx).await.map_err(registration_error)?;
+            match status.as_str() {
+                "activated" => Ok(ActivationDisposition::Activated),
+                "duplicate" => Ok(ActivationDisposition::Duplicate),
+                _ => Err(InboxError::Storage),
+            }
+        }.await;
+        let disposition = match result {
+            Ok(value) => value,
+            Err(error) => {
+                tx.rollback().await.map_err(|_| InboxError::Storage)?;
+                return Err(error);
+            }
+        };
+        tx.commit().await.map_err(|_| InboxError::Storage)?;
+        Ok(disposition)
     }
 
     /// Observe the exact current pinned generation even after sealing.

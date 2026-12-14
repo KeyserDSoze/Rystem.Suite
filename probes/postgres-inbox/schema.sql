@@ -572,6 +572,9 @@ BEGIN
        OR c.consumer_created IS DISTINCT FROM p_durable THEN
         RAISE EXCEPTION 'seal identity or watermark mismatch' USING ERRCODE='55000';
     END IF;
+    IF identity.recovery_activation_pending(p_org,p_consumer,c.generation) THEN
+        RAISE EXCEPTION 'rotated generation activation pending' USING ERRCODE='55000';
+    END IF;
     IF EXISTS (SELECT 1 FROM identity.recovery_incident i
                WHERE i.organization_id=p_org AND i.consumer=p_consumer
                  AND i.generation=c.generation) THEN
@@ -616,6 +619,124 @@ REVOKE ALL ON identity.recovery_resolution FROM PUBLIC;
 CREATE TRIGGER recovery_resolution_append_only
     BEFORE UPDATE OR DELETE OR TRUNCATE ON identity.recovery_resolution
     FOR EACH STATEMENT EXECUTE FUNCTION identity.reject_recovery_review_mutation();
+
+-- An audited rotation leaves the next generation held until explicit
+-- activation. The prior resolution is immutable; absence of an exact
+-- matching activation is a durable fail-closed admission barrier.
+CREATE TABLE identity.recovery_activation (
+    organization_id uuid NOT NULL,
+    consumer text COLLATE "C" NOT NULL,
+    generation bigint NOT NULL CHECK (generation > 1),
+    previous_generation bigint NOT NULL CHECK (previous_generation=generation-1),
+    review_id uuid NOT NULL,
+    fence_id uuid NOT NULL,
+    events_created text NOT NULL,
+    exhaustion_created text NOT NULL,
+    consumer_created text NOT NULL,
+    activated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (organization_id,consumer,generation),
+    FOREIGN KEY (organization_id,consumer,previous_generation)
+        REFERENCES identity.recovery_resolution(organization_id,consumer,generation)
+);
+REVOKE ALL ON identity.recovery_activation FROM PUBLIC;
+CREATE TRIGGER recovery_activation_append_only
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON identity.recovery_activation
+    FOR EACH STATEMENT EXECUTE FUNCTION identity.reject_recovery_review_mutation();
+
+CREATE FUNCTION identity.recovery_activation_pending(p_org uuid,p_consumer text,p_generation bigint)
+RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+    SELECT EXISTS (
+        SELECT 1 FROM identity.recovery_resolution x
+        WHERE x.organization_id=p_org AND x.consumer=p_consumer
+          AND x.generation=CASE WHEN p_generation>1 THEN p_generation-1 ELSE 0 END
+          AND NOT EXISTS (
+            SELECT 1 FROM identity.recovery_activation a
+            JOIN identity.recovery_checkpoint c ON c.organization_id=a.organization_id
+              AND c.consumer=a.consumer AND c.generation=a.generation
+            WHERE a.organization_id=x.organization_id AND a.consumer=x.consumer
+              AND a.generation=p_generation AND a.previous_generation=x.generation
+              AND a.review_id=x.review_id AND a.fence_id=x.fence_id
+              AND a.events_created=c.events_created AND a.exhaustion_created=c.exhaustion_created
+              AND a.consumer_created=c.consumer_created))
+$body$;
+REVOKE ALL ON FUNCTION identity.recovery_activation_pending(uuid,text,bigint) FROM PUBLIC;
+
+-- Trusted operator maintains the independent broker fence and checks the
+-- exact fresh empty topology. This commit opens DB admission only, not ACLs.
+CREATE FUNCTION identity.activate_rotated_generation(
+    p_org uuid,p_consumer text,p_review uuid,p_fence uuid,p_previous bigint,p_final bigint,
+    p_events text,p_exhaustion text,p_durable text
+) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    c identity.recovery_checkpoint%ROWTYPE;
+    x identity.recovery_resolution%ROWTYPE;
+    a identity.recovery_activation%ROWTYPE;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'activation requires read committed' USING ERRCODE='25000';
+    END IF;
+    IF p_review IS NULL OR p_review='00000000-0000-0000-0000-000000000000'
+       OR p_fence IS NULL OR p_fence='00000000-0000-0000-0000-000000000000'
+       OR p_previous IS NULL OR p_previous<1 OR p_previous>=9223372036854775807
+       OR p_final IS NULL OR p_final<0 THEN
+        RAISE EXCEPTION 'invalid activation reference' USING ERRCODE='23514';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity
+                   WHERE singleton AND organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign recovery scope' USING ERRCODE='23503';
+    END IF;
+    SELECT q.* INTO c FROM identity.recovery_checkpoint q
+      WHERE q.organization_id=p_org AND q.consumer=p_consumer FOR UPDATE;
+    IF NOT FOUND OR c.generation IS DISTINCT FROM p_previous+1 OR c.sealed
+       OR c.events_created IS DISTINCT FROM p_events
+       OR c.exhaustion_created IS DISTINCT FROM p_exhaustion
+       OR c.consumer_created IS DISTINCT FROM p_durable THEN
+        RAISE EXCEPTION 'activation checkpoint mismatch' USING ERRCODE='55000';
+    END IF;
+    SELECT q.* INTO x FROM identity.recovery_resolution q
+      JOIN identity.recovery_retired t ON t.organization_id=q.organization_id
+        AND t.consumer=q.consumer AND t.generation=q.generation
+      JOIN identity.recovery_review r ON r.organization_id=q.organization_id
+        AND r.consumer=q.consumer AND r.review_id=q.review_id
+      WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.generation=p_previous
+        AND t.last_advisory=q.final_cursor AND t.pruned_through=t.last_advisory
+        AND r.generation=t.generation AND r.review_cursor=t.last_advisory
+        AND r.events_created=t.events_created AND r.exhaustion_created=t.exhaustion_created
+        AND r.consumer_created=t.consumer_created
+        AND t.events_created<>c.events_created AND t.exhaustion_created<>c.exhaustion_created
+        AND t.consumer_created<>c.consumer_created;
+    IF NOT FOUND OR x.final_cursor IS DISTINCT FROM p_final THEN
+        RAISE EXCEPTION 'activation resolution mismatch' USING ERRCODE='55000';
+    END IF;
+    IF x.review_id IS DISTINCT FROM p_review OR x.fence_id IS DISTINCT FROM p_fence THEN
+        RAISE EXCEPTION 'activation identity collision' USING ERRCODE='23505';
+    END IF;
+    SELECT q.* INTO a FROM identity.recovery_activation q
+      WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.generation=c.generation;
+    IF FOUND THEN
+        IF a.previous_generation IS DISTINCT FROM p_previous OR a.review_id IS DISTINCT FROM p_review
+           OR a.fence_id IS DISTINCT FROM p_fence OR a.events_created IS DISTINCT FROM p_events
+           OR a.exhaustion_created IS DISTINCT FROM p_exhaustion
+           OR a.consumer_created IS DISTINCT FROM p_durable THEN
+            RAISE EXCEPTION 'activation audit mismatch' USING ERRCODE='55000';
+        END IF;
+        RETURN 'duplicate';
+    END IF;
+    IF c.last_advisory<>0 OR c.pruned_through<>0 OR c.admission_floor<>0 OR c.admission_event IS NOT NULL
+       OR EXISTS (SELECT 1 FROM identity.recovery_incident i WHERE i.organization_id=p_org
+                   AND i.consumer=p_consumer AND i.generation=c.generation)
+       OR EXISTS (SELECT 1 FROM identity.recovery_journal j WHERE j.organization_id=p_org
+                   AND j.consumer=p_consumer AND j.generation=c.generation) THEN
+        RAISE EXCEPTION 'fresh generation not empty' USING ERRCODE='55000';
+    END IF;
+    INSERT INTO identity.recovery_activation(organization_id,consumer,generation,previous_generation,
+        review_id,fence_id,events_created,exhaustion_created,consumer_created)
+    VALUES(p_org,p_consumer,c.generation,p_previous,p_review,p_fence,p_events,p_exhaustion,p_durable);
+    RETURN 'activated';
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.activate_rotated_generation(uuid,text,uuid,uuid,bigint,bigint,text,text,text) FROM PUBLIC;
 
 CREATE FUNCTION identity.resolve_saturation_and_seal(
     p_org uuid,p_consumer text,p_review uuid,p_fence uuid,p_generation bigint,p_cursor bigint,
@@ -737,6 +858,9 @@ BEGIN
        OR c.generation=9223372036854775807 THEN
         RAISE EXCEPTION 'rotation requires exact sealed generation' USING ERRCODE='55000';
     END IF;
+    IF identity.recovery_activation_pending(p_org,p_consumer,c.generation) THEN
+        RAISE EXCEPTION 'rotated generation activation pending' USING ERRCODE='55000';
+    END IF;
     IF EXISTS (SELECT 1 FROM identity.recovery_incident i
                WHERE i.organization_id=p_org AND i.consumer=p_consumer
                  AND i.generation=c.generation) THEN
@@ -815,6 +939,9 @@ BEGIN
        OR c.consumer_created IS DISTINCT FROM p_durable
        OR c.admission_event IS NOT NULL OR p_source_high<c.admission_floor THEN
         RAISE EXCEPTION 'admission unavailable or stale observation' USING ERRCODE='55000';
+    END IF;
+    IF identity.recovery_activation_pending(p_org,p_consumer,c.generation) THEN
+        RAISE EXCEPTION 'rotated generation activation pending' USING ERRCODE='55000';
     END IF;
     IF EXISTS (SELECT 1 FROM identity.recovery_incident i
                WHERE i.organization_id=p_org AND i.consumer=p_consumer

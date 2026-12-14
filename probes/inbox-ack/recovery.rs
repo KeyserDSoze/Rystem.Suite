@@ -1,6 +1,6 @@
 //! Isolated read-only broker recovery; fixed reviewed stream incarnation.
 use crate::producer::ScopedProducer;
-use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason, ReviewDisposition, SaturationResolutionCommand, CommittedSealReceipt, CommittedRotationReceipt, ResolutionStatus};
+use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason, ReviewDisposition, SaturationResolutionCommand, CommittedSealReceipt, CommittedRotationReceipt, ResolutionStatus, ActivationDisposition};
 use async_nats::{Client, Request};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use r_suite_messaging::{Application, EventEnvelope, EventScope};
@@ -549,6 +549,37 @@ impl ScopedRecovery {
             return Err(RecoveryError::InvalidEvidence);
         }
         repo.rotate_resolved_generation(pool, command, self.pin.values(), fresh.pin.values())
+            .await.map_err(RecoveryError::Inbox)
+    }
+
+    /// Explicit second step after audited rotation. An operator must hold
+    /// the independent fence until activation commits and release it
+    /// separately. No broker ACL or publication is changed here.
+    pub async fn activate_rotated_generation(&self, repo: &InboxRepository,
+        pool: &PgPool, command: SaturationResolutionCommand)
+        -> Result<ActivationDisposition, RecoveryError>
+    {
+        if repo.consumer() != "identity" { return Err(RecoveryError::InvalidEvidence); }
+        if repo.scope() != self.scope { return Err(RecoveryError::Inbox(InboxError::ScopeMismatch)); }
+        if command.review_id == [0;16] || command.fence_id == [0;16]
+            || command.generation == 0 || command.generation >= i64::MAX as u64
+            || command.cursor > i64::MAX as u64
+        {
+            return Err(RecoveryError::Inbox(InboxError::InvalidTerminalDecision));
+        }
+        if repo.inspect_resolution(pool, self.pin.values()).await.map_err(RecoveryError::Inbox)?
+            != (ResolutionStatus::Unsealed { generation: command.generation+1, cursor: 0 })
+        {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        let observed = self.inspect_drain().await?;
+        if !observed.is_drained() || observed.source_high != 0 || observed.advisory_high != 0
+            || self.advisory_capacity().await?.saturated()
+            || self.inspect_drain().await? != observed
+        {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        repo.activate_rotated_generation(pool, command, self.pin.values())
             .await.map_err(RecoveryError::Inbox)
     }
 
