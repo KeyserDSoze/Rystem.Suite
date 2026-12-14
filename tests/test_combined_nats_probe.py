@@ -168,3 +168,33 @@ class CombinedNatsTests(unittest.TestCase):
                 fixture_fence_config(malformed, "fenced")
         with self.assertRaises(ValueError):
             fixture_fence_config(original, "arbitrary")
+
+
+    def test_fixture_fence_evidence_is_bounded_and_exact(self):
+        from test_nats_producer_candidate import fixture_fence_config, fixture_fence_evidence
+        original = (Path(__file__).resolve().parents[1] / "tests/fixtures/nats-events.conf").read_text()
+        pins = (("2026-01-01T00:00:00Z", "2026-01-01T00:00:01.123456789Z"),
+                ("2026-01-01T00:00:02Z", "2026-01-01T00:00:03Z"))
+        report = fixture_fence_evidence(original, pins, pins, pins, "a"*64, "b"*64)
+        self.assertEqual(report["format_version"], 1)
+        self.assertTrue(report["fixture_only"])
+        self.assertFalse(report["production_fence_attested"])
+        self.assertEqual(report["candidate_lock_sha256"], "a"*64)
+        self.assertEqual(report["fixture_lock_sha256"], "b"*64)
+        self.assertEqual(report["config_sha256"], {
+            "original": sha256(original.encode()),
+            "fenced": sha256(fixture_fence_config(original, "fenced").encode()),
+            "fresh": sha256(fixture_fence_config(original, "fresh").encode()),
+        })
+        self.assertEqual(report["pins"]["tenant_a"], {"events": pins[0][0], "consumer": pins[0][1]})
+        self.assertEqual(report["pins"]["tenant_b"], {"events": pins[1][0], "consumer": pins[1][1]})
+        serialized = json.dumps(report)
+        self.assertLess(len(serialized), 4096)
+        for secret in ("fixture-producer-a", "fixture-consumer-a", "password:", "permissions:"):
+            self.assertNotIn(secret, serialized)
+        for bad in ((), ((pins[0][0],), pins[1]), ((pins[0][0], "bad"), pins[1]),
+                    (("2026-01-02T00:00:00Z", pins[0][1]), pins[1])):
+            with self.assertRaises(ValueError):
+                fixture_fence_evidence(original, pins, bad, pins, "a"*64, "b"*64)
+        with self.assertRaises(ValueError):
+            fixture_fence_evidence(original, pins, pins, pins, "not-a-digest", "b"*64)
