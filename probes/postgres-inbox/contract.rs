@@ -465,4 +465,28 @@ async fn real_retired_admission_finalization_receipts() {
     let floor:i64=sqlx::query_scalar("SELECT admission_floor FROM identity.recovery_retired WHERE consumer='retired-admission-projection'")
         .fetch_one(&owner).await.unwrap();
     assert_eq!(floor,2);
+
+    // Deliberate trusted-owner corruption in this disposable consumer.
+    // The historical projection must not choose one of two receipts.
+    sqlx::query("INSERT INTO identity.admission_cancellation(organization_id,consumer,generation,source_sequence,
+        pending_event,pending_frame,occupied_event,occupied_frame,events_created,exhaustion_created,consumer_created)
+        SELECT organization_id,'retired-admission-projection',1,1,
+            'f3f3f3f3-f3f3-f3f3-f3f3-f3f3f3f3f3f3',$1,'f5f5f5f5-f5f5-f5f5-f5f5-f5f5f5f5f5f5',$2,$3,$4,$5
+        FROM r_suite.organization_identity")
+        .bind(first.encode()).bind(occupant.encode()).bind(old[0]).bind(old[1]).bind(old[2])
+        .execute(&owner).await.unwrap();
+    assert_eq!(repo.inspect_retired_admission(&owner,&first,1,1,old).await.unwrap_err(),InboxError::TerminalConflict);
+
+    let new_event=event(a,246,b"new-confirmed");
+    assert_eq!(repo.reserve_admission(&owner,&new_event,0,0,0,2,8,fresh).await.unwrap(),1);
+    repo.confirm_admission(&owner,&new_event,1,fresh).await.unwrap();
+    sqlx::query("INSERT INTO identity.admission_cancellation(organization_id,consumer,generation,source_sequence,
+        pending_event,pending_frame,occupied_event,occupied_frame,events_created,exhaustion_created,consumer_created)
+        SELECT organization_id,'retired-admission-projection',2,1,
+            'f6f6f6f6-f6f6-f6f6-f6f6-f6f6f6f6f6f6',$1,'f5f5f5f5-f5f5-f5f5-f5f5-f5f5f5f5f5f5',$2,$3,$4,$5
+        FROM r_suite.organization_identity")
+        .bind(new_event.encode()).bind(occupant.encode()).bind(fresh[0]).bind(fresh[1]).bind(fresh[2])
+        .execute(&owner).await.unwrap();
+    assert_eq!(repo.inspect_admission_confirmation(&owner,&new_event,2,1,fresh).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.inspect_admission_cancellation(&owner,&new_event,2,1,fresh).await.unwrap_err(),InboxError::TerminalConflict);
 }
