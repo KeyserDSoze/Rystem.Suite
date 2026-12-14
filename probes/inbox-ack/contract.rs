@@ -690,6 +690,8 @@ async fn real_admitted_producer_and_uncertain_publication_reconciliation() {
     assert_eq!(recovery.reconcile_publication(&repo, &owner, &second).await.unwrap_err(), RecoveryError::Unavailable);
     assert_eq!(producer.publish_expected(&second, 2).await.unwrap().sequence(), 2);
     assert_eq!(recovery.inspect_pending(&repo, &owner).await.unwrap(), PendingAdmissionObservation::ExactRetainedPublication { sequence: 2 });
+    assert_eq!(recovery.inspect_pending_sequence(&repo, &owner).await.unwrap(),
+        recovery::PendingSequenceStatus::ExactRetainedPublication { sequence: 2, source_high: 2 });
     let changed = EventEnvelope::new(second.id(), a, EventKind::new("organization-updated").unwrap(),
         EventVersion::new(1).unwrap(), 101, b"different bytes").unwrap();
     sqlx::query("UPDATE identity.recovery_checkpoint SET admission_frame=$1")
@@ -826,7 +828,10 @@ async fn real_maintenance_lifecycle() {
     let repo = InboxRepository::new(a, "identity").unwrap();
     let recovery = ScopedRecovery::new(connect(nats, "recovery-a").await, a, recovery_pin("a")).unwrap();
     use recovery::MaintenanceSeal;
-    use repository::{SaturationResolutionCommand, SealDisposition, ReviewDisposition, ResolutionStatus};
+    use repository::{SaturationResolutionCommand, SealDisposition, ReviewDisposition, ResolutionStatus, ActivationStatus};
+    let enrolled: Vec<String> = serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_A").unwrap()).unwrap();
+    assert_eq!(repo.inspect_activation(&owner, [&enrolled[0], &enrolled[1], &enrolled[2]]).await.unwrap(),
+        ActivationStatus::Ordinary { generation: 1 });
     let command = SaturationResolutionCommand { review_id: [231;16],
         fence_id: [232;16], generation: 1, cursor: 0 };
     assert_eq!(recovery.resolve_reviewed_saturation(&repo, &owner, command).await.unwrap_err(),
