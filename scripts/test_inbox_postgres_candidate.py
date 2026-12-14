@@ -1055,7 +1055,52 @@ def maintenance_hold_contract(f):
     f.sql(a,release(),fail="23505")
     assert held()==event_id(249)
     assert f.sql(a,release(id=event_id(249)))=="released"
-    print("Cross-generation maintenance hold and explicit audited release verified.")
+    # An independent contender cannot observe an uncommitted hold transition.
+    concurrent_id=event_id(252)
+
+    def contend(transition, expected, before, commit, denied):
+        first = subprocess.Popen(f.command(a), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True, bufsize=1)
+        try:
+            first.stdin.write("BEGIN; "+transition+"\n")
+            first.stdin.flush()
+            assert select.select([first.stdout], [], [], 10)[0]
+            assert first.stdout.readline().strip()==expected
+            assert held()==before
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                second=pool.submit(f.sql,a,"SET application_name='maintenance-admission-contender'; "
+                                   "SET statement_timeout='10s'; BEGIN; "+reserve(pin=NEW_PIN)+" ROLLBACK;",
+                                   fail="55000" if denied else None)
+                try:
+                    for _ in range(50):
+                        if f.sql(a,"""SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                          WHERE application_name='maintenance-admission-contender' AND wait_event_type='Lock');""")=="t":
+                            break
+                        assert not second.done()
+                        time.sleep(0.1)
+                    else:
+                        raise AssertionError("maintenance admission contender did not wait")
+                finally:
+                    first.stdin.write(("COMMIT;" if commit else "ROLLBACK;")+"\n\\q\n")
+                    first.stdin.flush()
+                    assert first.wait(timeout=10)==0,first.stderr.read()
+                result=second.result(timeout=15)
+                if not denied:
+                    assert result=="1"
+        finally:
+            if first.poll() is None:
+                first.kill()
+                first.wait(timeout=10)
+
+    contend(opening(id=concurrent_id,generation=2,pin=NEW_PIN),"held","none",True,True)
+    assert held()==concurrent_id
+    contend(release(id=concurrent_id),"released",concurrent_id,False,True)
+    assert held()==concurrent_id
+    assert f.sql(a,f"SELECT count(*) FROM identity.maintenance_release WHERE hold_id='{concurrent_id}';")=="0"
+    contend(release(id=concurrent_id),"released",concurrent_id,True,False)
+    assert held()=="none"
+    assert f.sql(a,f"SELECT count(*) FROM identity.maintenance_release WHERE hold_id='{concurrent_id}';")=="1"
+    print("Cross-generation maintenance hold, audited release and actual concurrent admission wait verified.")
 
 
 def rust_contract(f):
