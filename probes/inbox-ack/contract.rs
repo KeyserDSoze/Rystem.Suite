@@ -715,11 +715,19 @@ async fn real_admitted_producer_and_uncertain_publication_reconciliation() {
     let receipt_pin = [&values[0][..],&values[1][..],&values[2][..]];
     assert!(repo.inspect_admission_confirmation(&owner,&first,1,1,receipt_pin).await.unwrap());
     assert!(!repo.inspect_admission_confirmation(&owner,&second,1,2,receipt_pin).await.unwrap());
+    assert!(matches!(repo.inspect_admission_finalization(&owner,&second,1,2,receipt_pin).await.unwrap(),
+        repository::AdmissionFinalization::NoReceipt));
+    assert!(matches!(repo.inspect_admission_finalization(&owner,&first,1,1,receipt_pin).await.unwrap(),
+        repository::AdmissionFinalization::Confirmed));
     assert_eq!(repo.inspect_admission_confirmation(&other,&second,1,2,receipt_pin).await.unwrap_err(),InboxError::ScopeMismatch);
     // The restarted worker requires no producer credentials or caller event.
     assert_eq!(restarted.reconcile_pending(&repo, &owner).await.unwrap(),
         PendingReconciliation::Confirmed { sequence: 2 });
     assert!(repo.inspect_admission_confirmation(&owner,&second,1,2,receipt_pin).await.unwrap());
+    assert!(matches!(repo.inspect_admission_finalization(&owner,&second,1,2,receipt_pin).await.unwrap(),
+        repository::AdmissionFinalization::Confirmed));
+    assert_eq!(repo.inspect_admission_finalization(&other,&second,1,2,receipt_pin).await.unwrap_err(),InboxError::ScopeMismatch);
+    assert_eq!(repo.inspect_admission_finalization(&owner,&first,1,2,receipt_pin).await.unwrap_err(),InboxError::Collision);
     assert_eq!(repo.inspect_admission_confirmation(&owner,&first,1,2,receipt_pin).await.unwrap_err(),InboxError::Collision);
     assert_eq!(repo.inspect_admission_confirmation(&owner,&changed,1,2,receipt_pin).await.unwrap_err(),InboxError::Collision);
     assert_eq!(repo.inspect_admission_confirmation(&owner,&second,2,2,receipt_pin).await.unwrap_err(),InboxError::TerminalConflict);
@@ -832,6 +840,10 @@ async fn real_admission_cancellation_fences_late_publish() {
     assert_eq!(repo.inspect_admission_cancellation(&owner,&pending,1,1,[pin[0],pin[1],"2026-01-01T00:00:00Z"]).await.unwrap_err(),InboxError::TerminalConflict);
     assert_eq!(repo.inspect_admission_cancellation(&owner,&pending,1,0,pin).await.unwrap_err(),InboxError::InvalidTerminalDecision);
     assert!(!repo.inspect_admission_confirmation(&owner,&pending,1,1,pin).await.unwrap());
+    match repo.inspect_admission_finalization(&owner,&pending,1,1,pin).await.unwrap() {
+        repository::AdmissionFinalization::Cancelled(receipt)=>assert_eq!(receipt.occupant().encode(),occupied.encode()),
+        _=>panic!("expected exact cancellation"),
+    }
     assert_eq!(recovery.cancel_fenced_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::TerminalConflict));
     assert_eq!(recovery.publish_admitted(&repo, &owner, &mut producer, &next).await.unwrap(), 2);
     assert!(producer.publish_expected(&pending, 1).await.is_err());
