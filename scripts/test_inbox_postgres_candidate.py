@@ -525,6 +525,63 @@ def incident_contract(f):
 
 
 
+def saturation_review_contract(f):
+    """Independent SQL receipt contract, including rollback and privileges."""
+    a, b = "outbox_a", "outbox_b"
+    consumer = "review-projection"
+    key = f"'{ORG_A}','{consumer}'"
+    args = ",".join(f"'{v}'" for v in PIN)
+    f.sql(a, f"INSERT INTO identity.recovery_checkpoint(organization_id,consumer,"
+             f"events_created,exhaustion_created,consumer_created) VALUES ({key},{args});")
+    assert f.sql(a, "SELECT " + checkpoint(ORG_A, 191, 1, consumer=consumer, sequence=1) + ";") == "stored"
+    assert f.sql(a, "SELECT " + register(ORG_A, 192, consumer=consumer) + ";") == "new"
+    assert f.sql(a, f"SELECT identity.record_recovery_incident({key},1,1,'saturated',{args});") == "recorded"
+
+    def review(numbers=(191, 192), review_id=193, cursor=1, generation=1, observed=1,
+               pin=PIN, org=ORG_A, frame_override=None):
+        pins = ",".join(f"'{v}'" for v in pin)
+        ids = "ARRAY[" + ",".join(f"'{event_id(n)}'" for n in numbers) + "]::text[]"
+        values = [envelope(org, n).hex() for n in numbers]
+        if frame_override is not None:
+            values[-1] = frame_override
+        frames = "ARRAY[" + ",".join(f"'{v}'" for v in values) + "]::text[]"
+        return (f"SELECT identity.record_saturation_review('{org}','{consumer}',"
+                f"'{event_id(review_id)}',{generation},{cursor},{observed},1,{pins},{ids},{frames});")
+
+    def snapshot():
+        return f.sql(a, f"SELECT generation,last_advisory,(SELECT count(*) FROM identity.recovery_incident "
+                        f"WHERE consumer='{consumer}'),(SELECT count(*) FROM identity.recovery_journal "
+                        f"WHERE consumer='{consumer}'),(SELECT count(*) FROM identity.recovery_review "
+                        f"WHERE consumer='{consumer}') FROM identity.recovery_checkpoint WHERE consumer='{consumer}';")
+
+    assert snapshot() == "1|1|1|1|0"
+    assert f.sql(a, "BEGIN; " + review() + " ROLLBACK;") == "recorded"
+    assert snapshot() == "1|1|1|1|0"
+    for invalid in (review(numbers=()), review(review_id=0), review(frame_override="zz")):
+        f.sql(a, invalid, fail="23514")
+    for invalid in (review(generation=2), review(cursor=2), review(observed=0),
+                    review(pin=NEW_PIN), review(numbers=(191, 194))):
+        f.sql(a, invalid, fail="55000")
+    f.sql(a, review(org=ORG_B), fail="23503")
+    f.sql(a, "BEGIN ISOLATION LEVEL REPEATABLE READ; " + review(), fail="25000")
+    for role in ("outbox_a_writer", "outbox_a_relay"):
+        f.sql(a, review(), role=role, fail="42501")
+        f.sql(a, "SELECT * FROM identity.recovery_review;", role=role, fail="42501")
+    assert f.sql(a, review()) == "recorded"
+    assert f.sql(a, review()) == "duplicate"
+    f.sql(a, review(numbers=(191,)), fail="23505")
+    assert f.sql(a, f"SELECT source_high,array_to_string(outcomes,',') FROM identity.recovery_review "
+                    f"WHERE consumer='{consumer}';") == "2|quarantined,applied"
+    for operation in ("UPDATE identity.recovery_review SET review_cursor=review_cursor",
+                      "DELETE FROM identity.recovery_review", "TRUNCATE identity.recovery_review"):
+        f.sql(a, operation + ";", fail="55000")
+    assert f.sql(a, f"SELECT identity.record_recovery_incident({key},1,2,'gap',{args});") == "recorded"
+    f.sql(a, review(review_id=194), fail="55000")
+    assert snapshot() == "1|1|2|1|1"
+    assert f.sql(b, "SELECT count(*) FROM identity.recovery_review;") == "0"
+    print("Saturation review rollback, exact terminal evidence, collision, append-only and scope verified.")
+
+
 def admission_contract(f):
     a, b = "outbox_a", "outbox_b"
     consumer = "admission-projection"
@@ -738,6 +795,7 @@ def main():
         rotation_contract(f)
         retention_contract(f)
         incident_contract(f)
+        saturation_review_contract(f)
         admission_contract(f)
         cancellation_contract(f)
         rust_contract(f)
