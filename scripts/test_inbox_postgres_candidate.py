@@ -655,7 +655,80 @@ def gap_review_contract(f):
     f.sql(a, f"SELECT identity.seal_recovery_checkpoint({key},1,{args});", fail="55000")
     assert snapshot() == "1|1|f|1|1|1"
     assert f.sql(b, "SELECT count(*) FROM identity.recovery_gap_review;") == "0"
-    print("Gap evidence review exact range, rollback, scope, collision and retained latch verified.")
+    # Retire a single missing allocated advisory without inventing its identity.
+    hold, fence = event_id(204), event_id(205)
+    new = ",".join(f"'{v}'" for v in NEW_PIN)
+    def seal(review_id=203, fence_id=fence, hold_id=hold, generation=1, cursor=1, pin=PIN, org=ORG_A):
+        pins=",".join(f"'{v}'" for v in pin)
+        return (f"SELECT identity.resolve_gap_and_seal('{org}','{consumer}','{event_id(review_id)}',"
+                f"'{fence_id}','{hold_id}',{generation},{cursor},{pins});")
+    def activate(review_id=203, fence_id=fence, hold_id=hold, pin=NEW_PIN):
+        pins=",".join(f"'{v}'" for v in pin)
+        return (f"SELECT identity.activate_gap_generation({key},'{event_id(review_id)}',"
+                f"'{fence_id}','{hold_id}',1,1,{pins});")
+    def reserve_new():
+        return (f"SELECT identity.reserve_recovery_admission({key},0,0,0,2,8,'{event_id(206)}',"
+                f"decode('{envelope(ORG_A,206).hex()}','hex'),{new});")
+    def release_new():
+        return f"SELECT identity.release_maintenance_hold({key},'{hold}',2,{new});"
+    def audit_count():
+        return f.sql(a,f"SELECT count(*) FROM identity.recovery_gap_resolution WHERE consumer='{consumer}';")
+
+    f.sql(a,seal(),fail="55000")
+    assert f.sql(a,f"SELECT identity.open_maintenance_hold({key},'{hold}',1,{args});")=="held"
+    for invalid in (seal(review_id=207),seal(hold_id=event_id(207)),seal(generation=2),seal(cursor=0),seal(pin=NEW_PIN)):
+        f.sql(a,invalid,fail="55000")
+    f.sql(a,seal(fence_id=event_id(0)),fail="23514")
+    f.sql(a,seal(org=ORG_B),fail="23503")
+    f.sql(a,"BEGIN ISOLATION LEVEL REPEATABLE READ; "+seal(),fail="25000")
+    for role in ("outbox_a_writer","outbox_a_relay"):
+        f.sql(a,seal(),role=role,fail="42501")
+        f.sql(a,"SELECT * FROM identity.recovery_gap_resolution;",role=role,fail="42501")
+    f.sql(a,"BEGIN; "+f"SELECT identity.record_recovery_incident({key},1,1,'saturated',{args}); "+seal(),fail="55000")
+    f.sql(a,"BEGIN; "+f"UPDATE identity.recovery_checkpoint SET admission_event='{event_id(206)}',"
+          f"admission_frame=decode('{envelope(ORG_A,206).hex()}','hex'),admission_sequence=3 "
+          f"WHERE consumer='{consumer}'; "+seal(),fail="55000")
+    f.sql(a,"BEGIN; "+f"DELETE FROM identity.recovery_journal WHERE consumer='{consumer}'; "+seal(),fail="55000")
+    assert f.sql(a,"BEGIN; "+seal()+" ROLLBACK;")=="sealed"
+    assert snapshot()=="1|1|f|1|1|1" and audit_count()=="0"
+    assert f.sql(a,seal())=="sealed"
+    assert f.sql(a,seal())=="duplicate"
+    f.sql(a,seal(fence_id=event_id(207)),fail="23505")
+    assert snapshot()=="1|1|t|0|1|1" and audit_count()=="1"
+    assert f.sql(a,f"SELECT final_cursor,missing_advisory,source_high FROM identity.recovery_gap_resolution "
+                    f"WHERE consumer='{consumer}';")=="1|2|2"
+    for operation in ("UPDATE identity.recovery_gap_resolution SET final_cursor=final_cursor",
+                      "DELETE FROM identity.recovery_gap_resolution","TRUNCATE identity.recovery_gap_resolution CASCADE"):
+        f.sql(a,operation+";",fail="55000")
+    rotation=f"SELECT identity.rotate_recovery_checkpoint({key},1,{args},{new});"
+    f.sql(a,"BEGIN; "+f"UPDATE identity.recovery_checkpoint SET maintenance_hold_id=NULL WHERE consumer='{consumer}'; "+rotation,fail="55000")
+    assert f.sql(a,rotation)=="rotated"
+    assert f.sql(a,f"SELECT generation,last_advisory,pruned_through FROM identity.recovery_retired WHERE consumer='{consumer}';")=="1|1|1"
+    assert f.sql(a,f"SELECT generation,last_advisory,maintenance_hold_id FROM identity.recovery_checkpoint WHERE consumer='{consumer}';")=="2|0|"+hold
+    assert f.sql(a,f"SELECT identity.recovery_activation_pending({key},2);")=="t"
+    f.sql(a,reserve_new(),fail="55000")
+    f.sql(a,release_new(),fail="55000")
+    f.sql(a,f"SELECT identity.activate_rotated_generation({key},'{event_id(203)}','{fence}',1,1,{new});",fail="55000")
+    f.sql(a,activate(fence_id=event_id(207)),fail="23505")
+    f.sql(a,activate(hold_id=event_id(207)),fail="23505")
+    f.sql(a,activate(pin=PIN),fail="55000")
+    for role in ("outbox_a_writer","outbox_a_relay"):
+        f.sql(a,activate(),role=role,fail="42501")
+        f.sql(a,"SELECT * FROM identity.recovery_gap_activation;",role=role,fail="42501")
+    assert f.sql(a,"BEGIN; "+activate()+" ROLLBACK;")=="activated"
+    assert f.sql(a,f"SELECT identity.recovery_activation_pending({key},2);")=="t"
+    assert f.sql(a,activate())=="activated"
+    assert f.sql(a,activate())=="duplicate"
+    assert f.sql(a,f"SELECT identity.recovery_activation_pending({key},2);")=="f"
+    f.sql(a,reserve_new(),fail="55000")
+    assert f.sql(a,release_new())=="released"
+    assert f.sql(a,activate())=="duplicate"
+    assert f.sql(a,"BEGIN; "+reserve_new()+" ROLLBACK;")=="1"
+    assert audit_count()=="1"
+    for operation in ("UPDATE identity.recovery_gap_activation SET generation=generation",
+                      "DELETE FROM identity.recovery_gap_activation","TRUNCATE identity.recovery_gap_activation"):
+        f.sql(a,operation+";",fail="55000")
+    print("Gap seal, unchanged cursor, rotation and explicit activation barrier verified.")
 
 
 def saturation_resolution_contract(f):
