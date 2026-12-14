@@ -1572,3 +1572,21 @@ boundary, not administrator schema changes. The independent SQL contract
 covers rollback, drift, privilege, gap/pending denial, replay, producer
 fence and explicit rotation. No production migration, ACL or dependency
 changes.
+
+## Current-generation resolution receipt inspection (#248)
+
+InboxRepository::inspect_resolution is a database-only diagnostic for
+the exact enrolled pin, including a sealed generation. A single scoped
+statement joins the checkpoint, generation resolution and original
+review. It distinguishes Unsealed, SealedWithoutResolution and
+Resolved with the reviewed source high, review UUID and external fence
+reference. An inconsistent sealed state, missing enrollment, mismatched
+review or stale pin fails closed. It does not silently substitute an
+older resolution after rotation; the historical audit remains stored.
+
+This projection is useful after an uncertain commit or restart. It
+does not check live broker state, establish an operational fence,
+authorize rotation or permit publication. The real SQLx fixture tests
+ordinary seal, recorded resolution, repeated observation, wrong pool,
+stale pin, deliberate inconsistent state and fresh rotation. No
+production migration, ACL or dependency changes.
