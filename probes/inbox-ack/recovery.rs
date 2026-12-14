@@ -159,6 +159,80 @@ impl RelaySchedule {
     }
 }
 
+/// A bounded explicit session. Configuration has no production defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayRunConfig {
+    lease_seconds:i32,
+    initial_ms:u64,
+    maximum_ms:u64,
+    max_ticks:u32,
+}
+
+impl RelayRunConfig {
+    pub fn new(lease_seconds:i32,initial_ms:u64,maximum_ms:u64,max_ticks:u32)
+        ->Result<Self,InvalidRelaySchedule> {
+        RelaySchedule::new(initial_ms,maximum_ms)?;
+        if !(1..=300).contains(&lease_seconds) || !(1..=10_000).contains(&max_ticks) {
+            return Err(InvalidRelaySchedule);
+        }
+        Ok(Self{lease_seconds,initial_ms,maximum_ms,max_ticks})
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayRunExit { Shutdown, TickBudget, Policy(RelayStopReason) }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayRunReport {
+    pub exit:RelayRunExit,
+    pub metrics:RelayMetrics,
+}
+
+fn shutdown_requested(stop:&tokio::sync::watch::Receiver<bool>)->bool {
+    *stop.borrow() || stop.has_changed().is_err()
+}
+
+/// Interrupt inter-tick waits only. A true signal or closed channel stops
+/// the session; a repeated false notification does not shorten the delay.
+async fn wait_relay_delay(stop:&mut tokio::sync::watch::Receiver<bool>,milliseconds:u64)->bool {
+    let delay=tokio::time::sleep(Duration::from_millis(milliseconds));
+    tokio::pin!(delay);
+    loop {
+        if shutdown_requested(stop) {return true;}
+        tokio::select! {
+            biased;
+            changed=stop.changed()=>{
+                if changed.is_err() || shutdown_requested(stop) {return true;}
+            }
+            _=&mut delay=>return shutdown_requested(stop),
+        }
+    }
+}
+
+/// A caller-owned future, not a spawned task. The signal is cooperative:
+/// never cancel an in-flight tick or convert a lost response into a retry.
+pub(crate) async fn drive_relay_session<F>(
+    config:RelayRunConfig,mut stop:tokio::sync::watch::Receiver<bool>,mut tick:F,
+)->RelayRunReport
+where F:std::ops::AsyncFnMut()->Result<RelayTick,RelayTickError> {
+    let mut schedule=RelaySchedule::new(config.initial_ms,config.maximum_ms)
+        .expect("validated session configuration");
+    let mut metrics=RelayMetrics::default();
+    let exit=loop {
+        if shutdown_requested(&stop) {break RelayRunExit::Shutdown;}
+        let result=tick().await;
+        metrics.record(&result);
+        let milliseconds=match schedule.observe(&result) {
+            RelayDecision::Stop(reason)=>break RelayRunExit::Policy(reason),
+            RelayDecision::AgainAfter{milliseconds}=>milliseconds,
+        };
+        if shutdown_requested(&stop) {break RelayRunExit::Shutdown;}
+        if metrics.ticks>=u64::from(config.max_ticks) {break RelayRunExit::TickBudget;}
+        if wait_relay_delay(&mut stop,milliseconds).await {break RelayRunExit::Shutdown;}
+    };
+    RelayRunReport{exit,metrics}
+}
+
 /// A new committed rotation or observation of the exact prior commit.
 #[derive(Debug)]
 pub enum RotationRecovery {
@@ -2243,6 +2317,17 @@ impl ScopedRecovery {
                 else {Ok(RelayTick::Blocked(blockers))}
             }
         }
+    }
+
+    /// Run one explicitly bounded session for this scoped candidate.
+    /// Dropping the outer future is not a graceful shutdown; use the signal.
+    pub async fn run_relay_session(&self,
+        outbox:&crate::outbox_repository::OutboxRepository,repo:&InboxRepository,pool:&PgPool,
+        producer:&mut ScopedProducer,config:RelayRunConfig,stop:tokio::sync::watch::Receiver<bool>,
+    )->RelayRunReport {
+        drive_relay_session(config,stop,async || {
+            self.relay_tick(outbox,repo,pool,producer,config.lease_seconds).await
+        }).await
     }
 
     /// Shared conservative capacity check for new reservations and explicit

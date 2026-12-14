@@ -2842,3 +2842,15 @@ error text. Counters are process-local observations, not durable delivery
 or global backlog totals. The pure scheduling and metrics contracts are
 explicitly selected by the combined candidate harness. No exporter, runtime
 registration, migration or privilege change is introduced.
+
+## Bounded relay session and cooperative shutdown (#368)
+
+The caller-owned async session drives the existing scoped relay tick, records
+payload-free metrics and follows the deterministic scheduling policy. Explicit
+configuration validates lease duration (1–300 s), delay bounds and tick budget
+(1–10000). A shutdown signal or closed watch channel stops before the next tick
+and interrupts inter-tick delays; the in-flight tick is awaited to completion.
+Policy stop reasons take precedence over a simultaneous shutdown. The report
+contains an exit reason and process-local counters. Dropping the outer future
+is not graceful shutdown; callers must retain and await it. No spawned task,
+production service enrollment, lease release or automatic resend.
