@@ -1083,6 +1083,31 @@ END;
 $body$;
 REVOKE ALL ON FUNCTION identity.reserve_recovery_admission(uuid,text,bigint,bigint,bigint,bigint,bigint,uuid,bytea,text,text,text) FROM PUBLIC;
 
+-- Exact committed confirmation is independent of terminal handler receipts.
+CREATE TABLE identity.admission_confirmation (
+    organization_id uuid NOT NULL,
+    consumer text COLLATE "C" NOT NULL,
+    generation bigint NOT NULL CHECK (generation>0),
+    source_sequence bigint NOT NULL CHECK (source_sequence>0),
+    event_id uuid NOT NULL CHECK (event_id<>'00000000-0000-0000-0000-000000000000'),
+    frame bytea NOT NULL CHECK (octet_length(frame) BETWEEN 53 AND 65636
+        AND substring(frame FROM 1 FOR 4)=decode('52534501','hex')
+        AND substring(frame FROM 5 FOR 16)=uuid_send(event_id)
+        AND substring(frame FROM 21 FOR 16)=uuid_send(organization_id)
+        AND substring(frame FROM 37 FOR 1)=decode('01','hex')),
+    events_created text NOT NULL,
+    exhaustion_created text NOT NULL,
+    consumer_created text NOT NULL,
+    confirmed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (organization_id,consumer,generation,source_sequence),
+    FOREIGN KEY (organization_id,consumer)
+        REFERENCES identity.recovery_checkpoint(organization_id,consumer)
+);
+REVOKE ALL ON identity.admission_confirmation FROM PUBLIC;
+CREATE TRIGGER admission_confirmation_append_only
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON identity.admission_confirmation
+    FOR EACH STATEMENT EXECUTE FUNCTION identity.reject_recovery_review_mutation();
+
 -- Only trusted confirmed retained publication evidence permits completion.
 -- Transport uncertainty deliberately leaves the reservation intact.
 CREATE FUNCTION identity.confirm_recovery_admission(
@@ -1113,6 +1138,9 @@ BEGIN
        OR c.admission_sequence IS DISTINCT FROM p_sequence THEN
         RAISE EXCEPTION 'admission confirmation collision' USING ERRCODE='23505';
     END IF;
+    INSERT INTO identity.admission_confirmation(organization_id,consumer,generation,source_sequence,
+        event_id,frame,events_created,exhaustion_created,consumer_created)
+    VALUES(p_org,p_consumer,c.generation,p_sequence,p_event,p_frame,p_events,p_exhaustion,p_durable);
     UPDATE identity.recovery_checkpoint SET admission_floor=p_sequence,
         admission_event=NULL,admission_frame=NULL,admission_sequence=NULL
         WHERE organization_id=p_org AND consumer=p_consumer;

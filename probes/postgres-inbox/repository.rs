@@ -1163,6 +1163,43 @@ impl InboxRepository {
         Ok(sequence)
     }
 
+    /// Recover exact current-generation confirmation after an uncertain
+    /// database response. Absence is not proof of nonpublication.
+    pub async fn inspect_admission_confirmation(&self,pool:&PgPool,envelope:&EventEnvelope,
+        generation:u64,sequence:u64,pin:[&str;3]) -> Result<bool,InboxError>
+    {
+        let generation=i64::try_from(generation).ok().filter(|n|*n>0).ok_or(InboxError::InvalidTerminalDecision)?;
+        let sequence=i64::try_from(sequence).ok().filter(|n|*n>0).ok_or(InboxError::InvalidTerminalDecision)?;
+        let frame=envelope.encode();
+        self.validate_frame(&envelope.subject(),&frame)?;
+        let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let row:Option<(Option<String>,Option<Vec<u8>>,bool)>=sqlx::query_as(
+            "SELECT a.event_id::text,a.frame,CASE WHEN a.event_id IS NULL THEN true ELSE
+                a.events_created=c.events_created AND a.exhaustion_created=c.exhaustion_created
+                AND a.consumer_created=c.consumer_created AND a.source_sequence<=c.admission_floor
+                AND (c.admission_sequence IS NULL OR c.admission_sequence>a.source_sequence) END
+             FROM identity.recovery_checkpoint c
+             LEFT JOIN identity.admission_confirmation a ON a.organization_id=c.organization_id
+                AND a.consumer=c.consumer AND a.generation=c.generation AND a.source_sequence=$4
+             WHERE c.organization_id=$1::uuid AND c.consumer=$2 AND c.generation=$3
+                AND c.events_created=$5 AND c.exhaustion_created=$6 AND c.consumer_created=$7",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(generation).bind(sequence)
+            .bind(pin[0]).bind(pin[1]).bind(pin[2]).fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
+        let (id,stored,valid)=row.ok_or(InboxError::TerminalConflict)?;
+        if !valid { return Err(InboxError::TerminalConflict); }
+        let found=match (id,stored) {
+            (None,None)=>false,
+            (Some(id),Some(stored))=>{
+                if id!=uuid(envelope.id().as_bytes()) || stored!=frame { return Err(InboxError::Collision); }
+                true
+            }
+            _=>return Err(InboxError::Storage),
+        };
+        tx.commit().await.map_err(|_|InboxError::Storage)?;
+        Ok(found)
+    }
+
     /// The trusted transport must verify exact retained evidence first.
     pub async fn confirm_admission(
         &self, pool: &PgPool, envelope: &EventEnvelope, sequence: u64,
