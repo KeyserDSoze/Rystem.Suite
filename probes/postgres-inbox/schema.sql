@@ -544,6 +544,128 @@ END;
 $body$;
 REVOKE ALL ON FUNCTION identity.record_saturation_review(uuid,text,uuid,bigint,bigint,bigint,bigint,text,text,text,text[],text[],boolean) FROM PUBLIC;
 
+-- Separate evidence receipt for a lost advisory: no inferred event mapping.
+CREATE TABLE identity.recovery_gap_review (
+    organization_id uuid NOT NULL,
+    consumer text COLLATE "C" NOT NULL,
+    review_id uuid NOT NULL CHECK (review_id<>'00000000-0000-0000-0000-000000000000'),
+    generation bigint NOT NULL CHECK (generation>0),
+    events_created text NOT NULL,
+    exhaustion_created text NOT NULL,
+    consumer_created text NOT NULL,
+    missing_advisory bigint NOT NULL CHECK (missing_advisory>0),
+    advisory_high bigint NOT NULL CHECK (advisory_high>=missing_advisory),
+    source_high bigint NOT NULL CHECK (source_high BETWEEN 1 AND 32),
+    observed_cursor bigint NOT NULL CHECK (observed_cursor=missing_advisory-1),
+    observed_high bigint NOT NULL CHECK (observed_high BETWEEN missing_advisory AND advisory_high),
+    observed_at timestamptz NOT NULL,
+    event_ids text[] NOT NULL,
+    frames_hex text[] NOT NULL,
+    outcomes text[] NOT NULL,
+    reviewed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    CHECK (cardinality(event_ids)=source_high AND cardinality(frames_hex)=source_high
+           AND cardinality(outcomes)=source_high),
+    PRIMARY KEY (organization_id,consumer,review_id),
+    FOREIGN KEY (organization_id,consumer)
+        REFERENCES identity.recovery_checkpoint(organization_id,consumer)
+);
+REVOKE ALL ON identity.recovery_gap_review FROM PUBLIC;
+CREATE TRIGGER recovery_gap_review_append_only
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON identity.recovery_gap_review
+    FOR EACH STATEMENT EXECUTE FUNCTION identity.reject_recovery_review_mutation();
+
+-- Trusted caller observes a pinned allocated hole and retained source range.
+-- SQL attests only durable terminal receipts, never the lost advisory identity.
+CREATE FUNCTION identity.record_gap_review(
+    p_org uuid,p_consumer text,p_review uuid,p_generation bigint,p_cursor bigint,
+    p_observed_cursor bigint,p_observed_high bigint,p_advisory_high bigint,
+    p_events text,p_exhaustion text,p_durable text,p_ids text[],p_frames text[]
+) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    c identity.recovery_checkpoint%ROWTYPE;
+    i identity.recovery_incident%ROWTYPE;
+    prior identity.recovery_gap_review%ROWTYPE;
+    n integer;
+    pos integer;
+    outcome text;
+    results text[] := ARRAY[]::text[];
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'review requires read committed' USING ERRCODE='25000';
+    END IF;
+    n := cardinality(p_ids);
+    IF p_review IS NULL OR p_review='00000000-0000-0000-0000-000000000000'
+       OR p_cursor IS NULL OR p_cursor<0 OR p_advisory_high IS NULL OR p_advisory_high<=p_cursor
+       OR n IS NULL OR n NOT BETWEEN 1 AND 32
+       OR cardinality(p_frames) IS DISTINCT FROM n
+       OR array_ndims(p_ids) IS DISTINCT FROM 1 OR array_ndims(p_frames) IS DISTINCT FROM 1
+       OR array_lower(p_ids,1) IS DISTINCT FROM 1 OR array_lower(p_frames,1) IS DISTINCT FROM 1 THEN
+        RAISE EXCEPTION 'invalid review evidence range' USING ERRCODE='23514';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity
+                   WHERE singleton AND organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign recovery scope' USING ERRCODE='23503';
+    END IF;
+    SELECT r.* INTO c FROM identity.recovery_checkpoint r
+      WHERE r.organization_id=p_org AND r.consumer=p_consumer FOR UPDATE;
+    IF NOT FOUND OR c.sealed OR c.generation IS DISTINCT FROM p_generation
+       OR c.last_advisory IS DISTINCT FROM p_cursor OR c.admission_event IS NOT NULL OR n<c.admission_floor
+       OR c.events_created IS DISTINCT FROM p_events
+       OR c.exhaustion_created IS DISTINCT FROM p_exhaustion
+       OR c.consumer_created IS DISTINCT FROM p_durable THEN
+        RAISE EXCEPTION 'review checkpoint mismatch' USING ERRCODE='55000';
+    END IF;
+    SELECT x.* INTO i FROM identity.recovery_incident x
+      WHERE x.organization_id=p_org AND x.consumer=p_consumer
+        AND x.generation=c.generation AND x.reason='gap';
+    IF NOT FOUND OR i.observed_cursor IS DISTINCT FROM p_observed_cursor
+       OR i.observed_high IS DISTINCT FROM p_observed_high
+       OR i.observed_cursor<>c.last_advisory OR i.observed_high>p_advisory_high THEN
+        RAISE EXCEPTION 'review incident mismatch' USING ERRCODE='55000';
+    END IF;
+    FOR pos IN 1..n LOOP
+        IF p_ids[pos] IS NULL OR p_frames[pos] IS NULL
+           OR octet_length(p_frames[pos]) NOT BETWEEN 106 AND 131272
+           OR p_frames[pos] COLLATE "C" !~ '^[0-9a-f]+$'
+           OR octet_length(p_frames[pos]) % 2 <> 0 THEN
+            RAISE EXCEPTION 'invalid review frame' USING ERRCODE='23514';
+        END IF;
+        outcome := identity.reconcile_inbox(p_org,p_consumer,p_ids[pos]::uuid,
+            decode(p_frames[pos],'hex'),pos::bigint);
+        IF outcome NOT IN ('applied','quarantined') THEN
+            RAISE EXCEPTION 'missing terminal review receipt' USING ERRCODE='55000';
+        END IF;
+        results := array_append(results,outcome);
+    END LOOP;
+    SELECT x.* INTO prior FROM identity.recovery_gap_review x
+      WHERE x.organization_id=p_org AND x.consumer=p_consumer AND x.review_id=p_review;
+    IF FOUND THEN
+        IF prior.generation IS DISTINCT FROM c.generation
+           OR prior.missing_advisory IS DISTINCT FROM c.last_advisory+1
+           OR prior.advisory_high IS DISTINCT FROM p_advisory_high
+           OR prior.events_created IS DISTINCT FROM p_events
+           OR prior.exhaustion_created IS DISTINCT FROM p_exhaustion
+           OR prior.consumer_created IS DISTINCT FROM p_durable
+           OR prior.observed_cursor IS DISTINCT FROM i.observed_cursor
+           OR prior.observed_high IS DISTINCT FROM i.observed_high
+           OR prior.observed_at IS DISTINCT FROM i.observed_at
+           OR prior.event_ids IS DISTINCT FROM p_ids OR prior.frames_hex IS DISTINCT FROM p_frames
+           OR prior.outcomes IS DISTINCT FROM results THEN
+            RAISE EXCEPTION 'review identity collision' USING ERRCODE='23505';
+        END IF;
+        RETURN 'duplicate';
+    END IF;
+    INSERT INTO identity.recovery_gap_review(organization_id,consumer,review_id,generation,
+        events_created,exhaustion_created,consumer_created,missing_advisory,advisory_high,source_high,
+        observed_cursor,observed_high,observed_at,event_ids,frames_hex,outcomes)
+    VALUES(p_org,p_consumer,p_review,c.generation,p_events,p_exhaustion,p_durable,
+        c.last_advisory+1,p_advisory_high,n,i.observed_cursor,i.observed_high,i.observed_at,p_ids,p_frames,results);
+    RETURN 'recorded';
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.record_gap_review(uuid,text,uuid,bigint,bigint,bigint,bigint,bigint,text,text,text,text[],text[]) FROM PUBLIC;
+
 -- Caller must independently fence admissions and attest broker drain.
 -- This routine establishes a database-side fence only.
 CREATE FUNCTION identity.seal_recovery_checkpoint(

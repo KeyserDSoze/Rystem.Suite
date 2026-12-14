@@ -470,6 +470,36 @@ impl ScopedRecovery {
         })
     }
 
+    /// Persist the exact current bounded terminal evidence. A review does
+    /// not identify the missing advisory or authorize clearing its latch.
+    pub async fn record_gap_review(&self, repo: &InboxRepository, pool: &PgPool,
+        review_id: [u8;16]) -> Result<ReviewDisposition, RecoveryError>
+    {
+        let snapshot = self.inspect_incidents(repo, pool).await?;
+        let review = self.review_gap(repo, pool).await?;
+        let GapReview::TerminalEvidenceComplete { generation, missing_advisory, advisory_high, source_high } = review else {
+            return Err(RecoveryError::InvalidEvidence);
+        };
+        if generation!=snapshot.generation || missing_advisory.checked_sub(1)!=Some(snapshot.current_cursor) {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        let mut frames = Vec::with_capacity(source_high as usize);
+        for sequence in 1..=source_high {
+            let (subject, frame) = self.retained("EVENTS", sequence, 65636).await?;
+            let event = EventEnvelope::decode_for_subject(&subject, &frame)
+                .map_err(|_| RecoveryError::InvalidEvidence)?;
+            if event.scope()!=self.scope || event.encode()!=frame {
+                return Err(RecoveryError::InvalidEvidence);
+            }
+            frames.push(frame);
+        }
+        if self.review_gap(repo, pool).await?!=review || self.inspect_incidents(repo,pool).await?!=snapshot {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        repo.record_gap_review(pool,review_id,&snapshot,advisory_high,&frames,self.pin.values())
+            .await.map_err(RecoveryError::Inbox)
+    }
+
     /// Evaluate only saturation incidents with a complete, bounded retained
     /// source range. A gap requires independent reconciliation evidence.
     pub async fn review_saturation(&self, repo: &InboxRepository, pool: &PgPool)
