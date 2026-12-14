@@ -1404,9 +1404,12 @@ async fn real_interrupted_replay_exact_confirmation() {
                 HeldPendingAction::ConfirmRetained);
             let wrong=PendingReplayCommand{hold:MaintenanceHoldCommand{hold_id:[240;16],..hold},..command};
             assert!(recovery.confirm_held_pending(&repo,&owner,&original,wrong).await.is_err());
+            assert!(recovery.reconcile_interrupted_replay(&repo,&owner,&original,wrong).await.is_err());
             let wrong_frame=event(a,237);
             assert!(recovery.confirm_held_pending(&repo,&owner,&wrong_frame,command).await.is_err());
-            assert_eq!(recovery.confirm_held_pending(&repo,&owner,&original,command).await.unwrap(),1);
+            assert!(recovery.reconcile_interrupted_replay(&repo,&owner,&wrong_frame,command).await.is_err());
+            assert_eq!(repo.inspect_replay_status(&owner,&original,hold,1,pin).await.unwrap(),ReplayIntentStatus::Pending);
+            assert_eq!(recovery.reconcile_interrupted_replay(&repo,&owner,&original,command).await.unwrap(),1);
             assert_eq!(recovery.confirm_held_pending(&repo,&owner,&original,command).await.unwrap(),1);
             assert_eq!(recovery.inspect_held_pending_plan(&repo,&owner,&original,command).await.unwrap(),
                 HeldPendingAction::Confirmed);

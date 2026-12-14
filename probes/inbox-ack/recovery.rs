@@ -2109,14 +2109,7 @@ impl ScopedRecovery {
                 // Independent external producer/topology serialization
                 // remains required. Bind the exact hold under the same
                 // checkpoint lock as the durable confirmation.
-                let (subject,frame)=self.retained("EVENTS",command.sequence,65636).await?;
-                if subject!=event.subject() || frame!=event.encode() {
-                    return Err(RecoveryError::InvalidEvidence);
-                }
-                self.verify_incarnation().await?;
-                repo.confirm_held_admission(pool,event,command.hold,command.sequence,self.pin.values())
-                    .await.map_err(RecoveryError::Inbox)?;
-                Ok(command.sequence)
+                self.confirm_retained_held_publication(repo,pool,event,command).await
             }
             _=>Err(RecoveryError::InvalidEvidence),
         }
@@ -2173,7 +2166,7 @@ impl ScopedRecovery {
             ReplayRecoveryStatus::Pending(PendingTerminalObservation::Pending {
                 position:PendingSequenceStatus::ExactRetainedPublication{sequence,..}, ..
             }) if sequence==command.sequence=>{
-                self.confirm_retained_publication(repo,pool,event,sequence).await
+                self.confirm_retained_held_publication(repo,pool,event,command).await
             }
             _=>Err(RecoveryError::InvalidEvidence),
         }
@@ -2193,7 +2186,7 @@ impl ScopedRecovery {
         // replay is not permitted merely because source evidence is absent.
         self.verify_incarnation().await?;
         producer.publish_expected(&event,command.sequence).await.map_err(|_|RecoveryError::Unavailable)?;
-        self.confirm_retained_publication(repo,pool,&event,command.sequence).await
+        self.confirm_retained_held_publication(repo,pool,&event,command).await
     }
 
     /// Reconcile a pending reservation against exact retained source bytes.
@@ -2363,6 +2356,24 @@ impl ScopedRecovery {
         };
         if !same { return Err(RecoveryError::Inbox(InboxError::TerminalConflict)); }
         Ok(result)
+    }
+
+    // All explicit held recovery paths retain the exact hold reference
+    // through the database checkpoint lock, including after a broker send.
+    async fn confirm_retained_held_publication(&self, repo: &InboxRepository, pool: &PgPool,
+        envelope: &EventEnvelope, command: PendingReplayCommand) -> Result<u64, RecoveryError>
+    {
+        if envelope.id().as_bytes() != &command.event_id {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        let (subject, frame) = self.retained("EVENTS", command.sequence, 65636).await?;
+        if subject != envelope.subject() || frame != envelope.encode() {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        self.verify_incarnation().await?;
+        repo.confirm_held_admission(pool, envelope, command.hold, command.sequence, self.pin.values())
+            .await.map_err(RecoveryError::Inbox)?;
+        Ok(command.sequence)
     }
 
     // Confirm only the observed reservation, never a later one found by a

@@ -2455,3 +2455,16 @@ cancel is introduced. The SQL rollback and SQLx fixtures exercise no
 hold, wrong hold/generation/scope/pin/frame, correct rollback and
 committed confirmation without replay intent, and the existing replay
 intent path. External broker serialization is still required.
+
+## Unified held replay confirmation (#334)
+
+The first held replay after a send, interrupted replay reconciliation and
+explicit held confirmation now share a single retained-frame/subject and
+incarnation check followed by the exact held checkpoint-lock operation
+introduced in #333. Ordinary publication reconciliation remains separate.
+The process-separated fixture uses the interrupted replay entrypoint for
+initial confirmation and the explicit held entrypoint for an idempotent
+observation; wrong hold and event references cannot finalize the reservation.
+The source architecture test guards the shared boundary; combined real
+PostgreSQL/NATS CI remains required. External serialization remains required;
+no automatic resend, cancellation, hold release or dependency adoption.
