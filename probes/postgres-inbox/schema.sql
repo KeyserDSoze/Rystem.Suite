@@ -590,6 +590,120 @@ END;
 $body$;
 REVOKE ALL ON FUNCTION identity.seal_recovery_checkpoint(uuid,text,bigint,text,text,text) FROM PUBLIC;
 
+-- Trusted owner records an independently established maintenance fence.
+-- The fence identifier is an attestation reference, not a broker lock.
+-- Resolve and seal atomically; never reopen admission in this generation.
+CREATE TABLE identity.recovery_resolution (
+    organization_id uuid NOT NULL,
+    consumer text COLLATE "C" NOT NULL,
+    generation bigint NOT NULL CHECK (generation > 0),
+    review_id uuid NOT NULL,
+    fence_id uuid NOT NULL CHECK (fence_id <> '00000000-0000-0000-0000-000000000000'),
+    final_cursor bigint NOT NULL CHECK (final_cursor >= 0),
+    resolved_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (organization_id,consumer,generation),
+    UNIQUE (organization_id,consumer,review_id),
+    FOREIGN KEY (organization_id,consumer,review_id)
+        REFERENCES identity.recovery_review(organization_id,consumer,review_id)
+);
+REVOKE ALL ON identity.recovery_resolution FROM PUBLIC;
+CREATE TRIGGER recovery_resolution_append_only
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON identity.recovery_resolution
+    FOR EACH STATEMENT EXECUTE FUNCTION identity.reject_recovery_review_mutation();
+
+CREATE FUNCTION identity.resolve_saturation_and_seal(
+    p_org uuid,p_consumer text,p_review uuid,p_fence uuid,p_generation bigint,p_cursor bigint,
+    p_events text,p_exhaustion text,p_durable text
+) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    c identity.recovery_checkpoint%ROWTYPE;
+    i identity.recovery_incident%ROWTYPE;
+    r identity.recovery_review%ROWTYPE;
+    prior identity.recovery_resolution%ROWTYPE;
+    pos integer;
+    outcome text;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'resolution requires read committed' USING ERRCODE='25000';
+    END IF;
+    IF p_review IS NULL OR p_review='00000000-0000-0000-0000-000000000000'
+       OR p_fence IS NULL OR p_fence='00000000-0000-0000-0000-000000000000' THEN
+        RAISE EXCEPTION 'invalid review or maintenance fence reference' USING ERRCODE='23514';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity
+                   WHERE singleton AND organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign recovery scope' USING ERRCODE='23503';
+    END IF;
+    SELECT x.* INTO c FROM identity.recovery_checkpoint x
+      WHERE x.organization_id=p_org AND x.consumer=p_consumer FOR UPDATE;
+    IF NOT FOUND OR c.generation IS DISTINCT FROM p_generation
+       OR c.last_advisory IS DISTINCT FROM p_cursor OR c.admission_event IS NOT NULL
+       OR c.events_created IS DISTINCT FROM p_events
+       OR c.exhaustion_created IS DISTINCT FROM p_exhaustion
+       OR c.consumer_created IS DISTINCT FROM p_durable THEN
+        RAISE EXCEPTION 'resolution checkpoint mismatch' USING ERRCODE='55000';
+    END IF;
+    SELECT x.* INTO prior FROM identity.recovery_resolution x
+      WHERE x.organization_id=p_org AND x.consumer=p_consumer AND x.generation=c.generation;
+    IF FOUND THEN
+        IF prior.review_id IS DISTINCT FROM p_review OR prior.fence_id IS DISTINCT FROM p_fence
+           OR prior.final_cursor IS DISTINCT FROM p_cursor THEN
+            RAISE EXCEPTION 'resolution identity collision' USING ERRCODE='23505';
+        END IF;
+        IF NOT c.sealed OR EXISTS (SELECT 1 FROM identity.recovery_incident g
+            WHERE g.organization_id=p_org AND g.consumer=p_consumer AND g.generation=c.generation) THEN
+            RAISE EXCEPTION 'resolution state drift' USING ERRCODE='55000';
+        END IF;
+        RETURN 'duplicate';
+    END IF;
+    IF c.sealed OR EXISTS (SELECT 1 FROM identity.recovery_incident g
+        WHERE g.organization_id=p_org AND g.consumer=p_consumer
+          AND g.generation=c.generation AND g.reason='gap') THEN
+        RAISE EXCEPTION 'sealed generation or gap blocks resolution' USING ERRCODE='55000';
+    END IF;
+    SELECT x.* INTO r FROM identity.recovery_review x
+      WHERE x.organization_id=p_org AND x.consumer=p_consumer AND x.review_id=p_review;
+    IF NOT FOUND OR r.generation IS DISTINCT FROM c.generation
+       OR r.review_cursor IS DISTINCT FROM c.last_advisory
+       OR r.events_created IS DISTINCT FROM c.events_created
+       OR r.exhaustion_created IS DISTINCT FROM c.exhaustion_created
+       OR r.consumer_created IS DISTINCT FROM c.consumer_created
+       OR r.source_high<c.admission_floor
+       OR r.source_high NOT BETWEEN 1 AND 32
+       OR cardinality(r.event_ids) IS DISTINCT FROM r.source_high
+       OR cardinality(r.frames_hex) IS DISTINCT FROM r.source_high
+       OR cardinality(r.outcomes) IS DISTINCT FROM r.source_high THEN
+        RAISE EXCEPTION 'resolution review mismatch' USING ERRCODE='55000';
+    END IF;
+    SELECT x.* INTO i FROM identity.recovery_incident x
+      WHERE x.organization_id=p_org AND x.consumer=p_consumer
+        AND x.generation=c.generation AND x.reason='saturated';
+    IF NOT FOUND OR i.observed_cursor IS DISTINCT FROM r.observed_cursor
+       OR i.observed_high IS DISTINCT FROM r.observed_high
+       OR i.observed_at IS DISTINCT FROM r.observed_at
+       OR i.observed_high>c.last_advisory THEN
+        RAISE EXCEPTION 'resolution incident mismatch' USING ERRCODE='55000';
+    END IF;
+    FOR pos IN 1..r.source_high::integer LOOP
+        outcome := identity.reconcile_inbox(p_org,p_consumer,r.event_ids[pos]::uuid,
+            decode(r.frames_hex[pos],'hex'),pos::bigint);
+        IF outcome NOT IN ('applied','quarantined') OR outcome IS DISTINCT FROM r.outcomes[pos] THEN
+            RAISE EXCEPTION 'resolution terminal evidence drift' USING ERRCODE='55000';
+        END IF;
+    END LOOP;
+    INSERT INTO identity.recovery_resolution(organization_id,consumer,generation,review_id,fence_id,final_cursor)
+        VALUES(p_org,p_consumer,c.generation,p_review,p_fence,c.last_advisory);
+    DELETE FROM identity.recovery_incident x
+        WHERE x.organization_id=p_org AND x.consumer=p_consumer
+          AND x.generation=c.generation AND x.reason='saturated';
+    -- The checkpoint lock is still held; a failing seal rolls back both
+    -- the audit insert and latch removal. No admission window exists.
+    RETURN identity.seal_recovery_checkpoint(p_org,p_consumer,p_cursor,p_events,p_exhaustion,p_durable);
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.resolve_saturation_and_seal(uuid,text,uuid,uuid,bigint,bigint,text,text,text) FROM PUBLIC;
+
 -- Requires a committed seal and independently reviewed fresh topology.
 -- No partial repinning: all three creation markers must be fresh.
 CREATE FUNCTION identity.rotate_recovery_checkpoint(
