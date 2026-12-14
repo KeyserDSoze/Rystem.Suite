@@ -282,7 +282,7 @@ pub struct ReviewedMaintenanceCommand {
 }
 
 impl ReviewedMaintenanceCommand {
-    fn validate(self)->Result<(u64,u64),RecoveryError> {
+    pub(crate) fn validate(self)->Result<(u64,u64),RecoveryError> {
         let (generation,cursor)=self.rotation.original_boundary().map_err(RecoveryError::Inbox)?;
         if self.hold.hold_id==[0;16] || self.hold.generation!=generation
             || match self.rotation {
@@ -2082,8 +2082,8 @@ impl ScopedRecovery {
         if repo.inspect_admission_blockers(pool,pin).await.map_err(RecoveryError::Inbox)?!=blockers
             || repo.inspect_maintenance_receipt(pool,command.hold.hold_id,pin).await.map_err(RecoveryError::Inbox)?!=hold
             || repo.inspect_replay_status(pool,event,command.hold,command.sequence,pin).await.map_err(RecoveryError::Inbox)?!=intent
-            || repo.inspect_admission_finalization(pool,event,command.hold.generation,command.sequence,pin)
-                .await.map_err(RecoveryError::Inbox)?!=finalization {
+            || !repo.inspect_admission_finalization(pool,event,command.hold.generation,command.sequence,pin)
+                .await.map_err(RecoveryError::Inbox)?.same_evidence(&finalization) {
             return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
         }
         Ok(action)

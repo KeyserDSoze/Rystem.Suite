@@ -1731,6 +1731,15 @@ async fn real_saturation_activation_after_broker_loss() {
     assert_eq!(fresh.recover_maintenance_release(&repo,&owner,MaintenanceHoldCommand{hold_id:[254;16],..hold}).await.unwrap_err(),
         RecoveryError::Inbox(InboxError::Collision));
     assert_eq!(old.inspect_reviewed_maintenance_plan(Some(&fresh),&repo,&owner,workflow).await.unwrap(),MaintenanceNextAction::Completed);
+    // Completion of the old named workflow must never release the
+    // independent hold opened later for the replay workflow.
+    let before:i64=sqlx::query_scalar("SELECT count(*) FROM identity.maintenance_release").fetch_one(&owner).await.unwrap();
+    assert_eq!(old.execute_reviewed_maintenance_step(Some(&fresh),&repo,&owner,workflow,MaintenanceNextAction::Release).await.unwrap_err(),
+        RecoveryError::InvalidEvidence);
+    let after:i64=sqlx::query_scalar("SELECT count(*) FROM identity.maintenance_release").fetch_one(&owner).await.unwrap();
+    assert_eq!(before,after);
+    assert_eq!(sqlx::query_scalar::<_,String>("SELECT maintenance_hold_id::text FROM identity.recovery_checkpoint")
+        .fetch_one(&owner).await.unwrap(),"fbfbfbfb-fbfb-fbfb-fbfb-fbfbfbfbfbfb");
     assert_eq!(fresh.activate_rotated_generation(&repo,&owner,command).await.unwrap(),ActivationDisposition::Duplicate);
     assert_eq!(fresh.activate_rotated_generation(&repo,&owner,SaturationResolutionCommand{fence_id:[233;16],..command}).await.unwrap_err(),
         RecoveryError::Inbox(InboxError::Collision));
@@ -1768,4 +1777,33 @@ fn held_pending_plan_policy_is_conservative() {
     }
     assert!(classify_held_pending(Intent::Confirmed,Observation::Pending{position:exact,terminal:missing}).is_err());
     assert!(classify_held_pending(Intent::Absent,Observation::Idle).is_err());
+}
+
+
+#[test]
+fn reviewed_maintenance_reference_validation() {
+    use recovery::{ReviewedMaintenanceCommand,RecoveryError};
+    use repository::{ReviewedRotation,GapSealCommand,GapRangeSealCommand,SaturationResolutionCommand,MaintenanceHoldCommand};
+    let hold=MaintenanceHoldCommand{hold_id:[1;16],generation:3};
+    let seal=GapSealCommand{hold,review_id:[2;16],fence_id:[3;16],cursor:8};
+    let saturation=SaturationResolutionCommand{review_id:seal.review_id,fence_id:seal.fence_id,generation:3,cursor:8};
+    for rotation in [ReviewedRotation::Gap(seal),ReviewedRotation::GapRange(GapRangeSealCommand{
+        seal,missing_advisory_high:10}),ReviewedRotation::Saturation(saturation)] {
+        assert_eq!(ReviewedMaintenanceCommand{rotation,hold}.validate().unwrap(),(3,8));
+        for invalid in [MaintenanceHoldCommand{generation:4,..hold},MaintenanceHoldCommand{hold_id:[0;16],..hold}] {
+            assert_eq!(ReviewedMaintenanceCommand{rotation,hold:invalid}.validate().unwrap_err(),
+                RecoveryError::Inbox(InboxError::InvalidTerminalDecision));
+        }
+    }
+    for rotation in [ReviewedRotation::Gap(seal),ReviewedRotation::GapRange(GapRangeSealCommand{
+        seal,missing_advisory_high:10})] {
+        assert_eq!(ReviewedMaintenanceCommand{rotation,hold:MaintenanceHoldCommand{hold_id:[4;16],..hold}}
+            .validate().unwrap_err(),RecoveryError::Inbox(InboxError::InvalidTerminalDecision));
+    }
+    for high in [8,9,41,u64::MAX] {
+        assert!(ReviewedMaintenanceCommand{hold,rotation:ReviewedRotation::GapRange(GapRangeSealCommand{
+            seal,missing_advisory_high:high})}.validate().is_err());
+    }
+    assert!(ReviewedMaintenanceCommand{hold,rotation:ReviewedRotation::Saturation(SaturationResolutionCommand{
+        review_id:[0;16],..saturation})}.validate().is_err());
 }

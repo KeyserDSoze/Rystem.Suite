@@ -371,6 +371,19 @@ pub enum AdmissionFinalization {
     Cancelled(AdmissionCancellationReceipt),
 }
 
+impl AdmissionFinalization {
+    /// Compare exact scoped evidence, including the canonical occupant
+    /// frame for a cancellation. A variant name alone is insufficient.
+    pub fn same_evidence(&self,other:&Self)->bool {
+        match (self,other) {
+            (Self::NoReceipt,Self::NoReceipt) | (Self::Confirmed,Self::Confirmed)=>true,
+            (Self::Cancelled(a),Self::Cancelled(b))=>a.generation()==b.generation()
+                && a.sequence()==b.sequence() && a.occupant().encode()==b.occupant().encode(),
+            _=>false,
+        }
+    }
+}
+
 pub type RetiredAdmission = AdmissionFinalization;
 
 /// One pinned database snapshot of the exact intent and its lifecycle.
