@@ -2619,3 +2619,13 @@ SQLx fixtures exercise duplicate and new opening refusal; both independent
 NATS/PG finalization fixtures check that the existing Python admission
 blocker projection also rejects a corrupted floor and observes restored
 fixture evidence. No repair or privilege expansion is provided.
+
+## Missing-review SQL authority and contradictory finalization (#347)
+
+The review append routine now explicitly rejects a pending position at or
+below the durable floor or with an existing confirmation/cancellation,
+even without a replay intent. The direct SQL fixture covers role denial,
+rollback, identity collisions, invalid boundaries and injected contradictory
+finalization. Direct SQLx review observations cover wrong reference/pin,
+current versus retired boundaries, later hold release and retired floor
+drift. This remains an isolated audit path, not admission authority.

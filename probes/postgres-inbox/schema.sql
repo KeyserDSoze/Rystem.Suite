@@ -1799,6 +1799,15 @@ BEGIN
        OR NOT identity.replay_intents_consistent(p_org,p_consumer,c.generation) THEN
         RAISE EXCEPTION 'missing review checkpoint mismatch' USING ERRCODE='55000';
     END IF;
+    IF p_sequence<=c.admission_floor
+       OR EXISTS (SELECT 1 FROM identity.admission_confirmation a
+           WHERE a.organization_id=p_org AND a.consumer=p_consumer AND a.generation=p_generation
+             AND a.source_sequence=p_sequence)
+       OR EXISTS (SELECT 1 FROM identity.admission_cancellation k
+           WHERE k.organization_id=p_org AND k.consumer=p_consumer AND k.generation=p_generation
+             AND k.source_sequence=p_sequence) THEN
+        RAISE EXCEPTION 'missing review conflicts with durable finalization' USING ERRCODE='55000';
+    END IF;
     IF p_intent IS DISTINCT FROM (EXISTS (SELECT 1 FROM identity.pending_replay_intent i
         WHERE i.organization_id=p_org AND i.consumer=p_consumer AND i.generation=p_generation
           AND i.source_sequence=p_sequence))
