@@ -995,14 +995,18 @@ async fn real_maintenance_rotation() {
     use repository::{ReviewedRotation,RotationRecoveryStatus};
     use recovery::RotationRecovery;
     let reviewed=ReviewedRotation::Saturation(command);
+    use recovery::{ReviewedMaintenanceCommand,MaintenanceNextAction};
+    let workflow=ReviewedMaintenanceCommand{rotation:reviewed,hold:repository::MaintenanceHoldCommand{hold_id:[250;16],generation:1}};
     assert_eq!(old.inspect_reviewed_rotation(&fresh,&repo,&owner,reviewed).await.unwrap(),RotationRecoveryStatus::Sealed);
     if phase == "nonempty" {
+        assert_eq!(old.inspect_reviewed_maintenance_plan(Some(&fresh),&repo,&owner,workflow).await.unwrap(),MaintenanceNextAction::FreshTopologyNotReady);
         assert_eq!(old.recover_reviewed_rotation(&fresh,&repo,&owner,reviewed).await.unwrap_err(),RecoveryError::InvalidEvidence);
         assert_eq!(old.rotate_resolved_generation(&fresh, &repo, &owner, command).await.unwrap_err(),
             RecoveryError::InvalidEvidence);
         return;
     }
     assert_eq!(phase, "empty");
+    assert_eq!(old.inspect_reviewed_maintenance_plan(Some(&fresh),&repo,&owner,workflow).await.unwrap(),MaintenanceNextAction::Rotate);
     let RotationRecovery::Committed(receipt)=old.recover_reviewed_rotation(&fresh,&repo,&owner,reviewed).await.unwrap()
         else { panic!("expected newly committed rotation"); };
     assert!(matches!(old.recover_reviewed_rotation(&fresh,&repo,&owner,reviewed).await.unwrap(),
@@ -1048,6 +1052,7 @@ async fn real_maintenance_rotation() {
     assert!(matches!(repo.inspect_retired_admission(&owner,&event(a,172),1,3,historical_pin).await.unwrap(),
         repository::RetiredAdmission::NoReceipt));
     assert!(fresh.inspect_activation_hold(&repo, &owner).await.unwrap());
+    assert_eq!(old.inspect_reviewed_maintenance_plan(Some(&fresh),&repo,&owner,workflow).await.unwrap(),MaintenanceNextAction::Activate);
     assert_eq!(fresh.inspect_activation_hold(&repo, &other).await.unwrap_err(),
         RecoveryError::Inbox(InboxError::ScopeMismatch));
     let mut producer = ScopedProducer::new(connect(nats, "producer-a").await, a);
@@ -1090,6 +1095,7 @@ async fn real_maintenance_rotation() {
         RecoveryError::Inbox(InboxError::TerminalConflict));
     assert_eq!(fresh.release_maintenance_hold(&repo,&owner,MaintenanceHoldCommand { hold_id:[251;16],..hold }).await.unwrap_err(),
         RecoveryError::Inbox(InboxError::Collision));
+    assert_eq!(old.inspect_reviewed_maintenance_plan(Some(&fresh),&repo,&owner,workflow).await.unwrap(),MaintenanceNextAction::Release);
     assert_eq!(fresh.release_maintenance_hold(&repo,&owner,hold).await.unwrap(),MaintenanceDisposition::Released);
     assert_eq!(fresh.release_maintenance_hold(&repo,&owner,hold).await.unwrap(),MaintenanceDisposition::Duplicate);
     let clear=repo.inspect_admission_blockers(&owner,receipt.pin()).await.unwrap();
@@ -1100,6 +1106,8 @@ async fn real_maintenance_rotation() {
     assert_eq!(fresh.inspect_maintenance_hold(&repo,&owner).await.unwrap(),MaintenanceHoldStatus::Clear { generation:2 });
     // Fixture operator explicitly releases its external fence only now.
     assert_eq!(fresh.publish_admitted(&repo, &owner, &mut producer, &event(a, 234)).await.unwrap(), 1);
+    assert_eq!(old.inspect_reviewed_maintenance_plan(Some(&fresh),&repo,&owner,workflow).await.unwrap(),MaintenanceNextAction::Completed);
+    assert_eq!(fresh.recover_maintenance_release(&repo,&owner,hold).await.unwrap(),MaintenanceDisposition::Duplicate);
     // A committed activation remains observable even after the broker is nonempty.
     assert_eq!(repo.inspect_activation(&owner, receipt.pin()).await.unwrap(), activated);
     assert_eq!(fresh.activate_rotated_generation(&repo,&owner,command).await.unwrap(),ActivationDisposition::Duplicate);
@@ -1429,6 +1437,9 @@ async fn real_drained_gap_lifecycle() {
     let command=GapSealCommand { hold,review_id:[244;16],fence_id:[245;16],cursor:0 };
     let request=GapRetirementCommand { hold,review_id:command.review_id };
     let reviewed=ReviewedRotation::Gap(command);
+    use recovery::{ReviewedMaintenanceCommand,MaintenanceNextAction,MaintenanceStepOutcome};
+    use repository::ReviewedMaintenanceBoundary;
+    let workflow=ReviewedMaintenanceCommand{rotation:reviewed,hold};
     let original:Vec<String>=serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_A").unwrap()).unwrap();
     let old_pin=[&original[0][..],&original[1][..],&original[2][..]];
     if phase=="terminal" {
@@ -1443,12 +1454,21 @@ async fn real_drained_gap_lifecycle() {
     if phase=="seal" {
         assert!(matches!(old.latch_next_gap(&repo,&owner).await.unwrap(),
             GapLatch::Latched { advisory_sequence:1,high_watermark:1,.. }));
+        assert_eq!(repo.inspect_reviewed_maintenance_boundary(&owner,reviewed,old_pin,None).await.unwrap(),
+            ReviewedMaintenanceBoundary::Original);
+        assert_eq!(old.inspect_reviewed_maintenance_plan(None,&repo,&owner,workflow).await.unwrap(),
+            MaintenanceNextAction::HoldRequired);
         assert_eq!(old.open_maintenance_hold(&repo,&owner,hold).await.unwrap(),MaintenanceDisposition::Held);
         assert!(old.inspect_drain().await.unwrap().is_gap_retirement_drained(0));
         assert_eq!(old.record_gap_review(&repo,&owner,command.review_id).await.unwrap(),ReviewDisposition::Recorded);
         assert_eq!(old.inspect_gap_retirement(&repo,&owner,request).await.unwrap(),
             GapRetirementReadiness::EvidenceReady { generation:1,cursor:0,source_high:2,missing_advisory:1 });
-        assert_eq!(old.resolve_reviewed_gap(&repo,&owner,command).await.unwrap(),SealDisposition::Sealed);
+        assert_eq!(old.inspect_reviewed_maintenance_plan(None,&repo,&owner,workflow).await.unwrap(),MaintenanceNextAction::Seal);
+        assert_eq!(old.execute_reviewed_maintenance_step(None,&repo,&owner,workflow,MaintenanceNextAction::Activate).await.unwrap_err(),
+            RecoveryError::InvalidEvidence);
+        assert!(matches!(old.execute_reviewed_maintenance_step(None,&repo,&owner,workflow,MaintenanceNextAction::Seal).await.unwrap(),
+            MaintenanceStepOutcome::GapSeal(SealDisposition::Sealed)));
+        assert_eq!(old.inspect_reviewed_maintenance_plan(None,&repo,&owner,workflow).await.unwrap(),MaintenanceNextAction::PrepareFreshTopology);
         assert_eq!(old.resolve_reviewed_gap(&repo,&owner,command).await.unwrap(),SealDisposition::Duplicate);
         let cursor:i64=sqlx::query_scalar("SELECT last_advisory FROM identity.recovery_checkpoint").fetch_one(&owner).await.unwrap();
         let journal:i64=sqlx::query_scalar("SELECT count(*) FROM identity.recovery_journal").fetch_one(&owner).await.unwrap();
@@ -1460,7 +1480,13 @@ async fn real_drained_gap_lifecycle() {
     let pin=[&raw[0][..],&raw[1][..],&raw[2][..]];
     if phase=="rotate" {
         assert_eq!(old.inspect_drain().await.unwrap_err(),RecoveryError::IncarnationMismatch);
-        assert!(matches!(old.recover_reviewed_rotation(&fresh,&repo,&owner,reviewed).await.unwrap(),RotationRecovery::Committed(_)));
+        assert_eq!(old.inspect_reviewed_maintenance_plan(Some(&fresh),&repo,&owner,workflow).await.unwrap(),MaintenanceNextAction::Rotate);
+        assert!(matches!(old.execute_reviewed_maintenance_step(Some(&fresh),&repo,&owner,workflow,MaintenanceNextAction::Rotate).await.unwrap(),
+            MaintenanceStepOutcome::Rotation(RotationRecovery::Committed(_))));
+        assert_eq!(repo.inspect_reviewed_maintenance_boundary(&owner,reviewed,old_pin,Some(pin)).await.unwrap(),
+            ReviewedMaintenanceBoundary::Successor);
+        assert_eq!(repo.inspect_reviewed_maintenance_boundary(&owner,reviewed,old_pin,None).await.unwrap_err(),InboxError::TerminalConflict);
+        assert_eq!(old.inspect_reviewed_maintenance_plan(Some(&fresh),&repo,&owner,workflow).await.unwrap(),MaintenanceNextAction::Activate);
         assert!(matches!(old.recover_reviewed_rotation(&fresh,&repo,&owner,reviewed).await.unwrap(),
             RotationRecovery::AlreadyCommitted(RotationRecoveryStatus::RotatedHeld)));
         return;
@@ -1475,9 +1501,20 @@ async fn real_drained_gap_lifecycle() {
     let mut producer=ScopedProducer::new(connect(nats,"producer-a").await,a);
     let new=event(a,246);
     assert!(fresh.publish_admitted(&repo,&owner,&mut producer,&new).await.is_err());
-    assert_eq!(fresh.activate_gap_generation(&repo,&owner,command).await.unwrap(),ActivationDisposition::Activated);
-    assert_eq!(fresh.release_maintenance_hold(&repo,&owner,current_hold).await.unwrap(),MaintenanceDisposition::Released);
+    assert_eq!(old.inspect_reviewed_maintenance_plan(Some(&fresh),&repo,&owner,workflow).await.unwrap(),MaintenanceNextAction::Activate);
+    assert_eq!(old.execute_reviewed_maintenance_step(Some(&fresh),&repo,&owner,workflow,MaintenanceNextAction::Release).await.unwrap_err(),
+        RecoveryError::InvalidEvidence);
+    assert!(matches!(old.execute_reviewed_maintenance_step(Some(&fresh),&repo,&owner,workflow,MaintenanceNextAction::Activate).await.unwrap(),
+        MaintenanceStepOutcome::Activation(ActivationDisposition::Activated)));
+    assert_eq!(old.inspect_reviewed_maintenance_plan(Some(&fresh),&repo,&owner,workflow).await.unwrap(),MaintenanceNextAction::Release);
+    assert!(matches!(old.execute_reviewed_maintenance_step(Some(&fresh),&repo,&owner,workflow,MaintenanceNextAction::Release).await.unwrap(),
+        MaintenanceStepOutcome::Release(MaintenanceDisposition::Released)));
+    assert_eq!(old.inspect_reviewed_maintenance_plan(Some(&fresh),&repo,&owner,workflow).await.unwrap(),MaintenanceNextAction::Completed);
     assert_eq!(fresh.publish_admitted(&repo,&owner,&mut producer,&new).await.unwrap(),1);
+    assert_eq!(fresh.recover_maintenance_release(&repo,&owner,current_hold).await.unwrap(),MaintenanceDisposition::Duplicate);
+    assert_eq!(old.inspect_reviewed_maintenance_plan(Some(&fresh),&repo,&owner,workflow).await.unwrap(),MaintenanceNextAction::Completed);
+    assert_eq!(old.execute_reviewed_maintenance_step(Some(&fresh),&repo,&owner,workflow,MaintenanceNextAction::Release).await.unwrap_err(),
+        RecoveryError::InvalidEvidence);
     assert_eq!(fresh.activate_gap_generation(&repo,&owner,command).await.unwrap(),ActivationDisposition::Duplicate);
     assert_eq!(old.inspect_reviewed_rotation(&fresh,&repo,&owner,reviewed).await.unwrap(),RotationRecoveryStatus::Activated);
     assert_eq!(state(&owner).await,(2,2));
@@ -1507,6 +1544,8 @@ async fn real_gap_suffix_observation() {
     let seal=GapSealCommand{hold,review_id,fence_id:[251;16],cursor:0};
     let command=GapRangeSealCommand{seal,missing_advisory_high:2};
     let reviewed=ReviewedRotation::GapRange(command);
+    use recovery::{ReviewedMaintenanceCommand,MaintenanceNextAction};
+    let workflow=ReviewedMaintenanceCommand{rotation:reviewed,hold};
     use repository::{MixedGapProgressState,MixedGapProgressSlot};
     if phase=="terminal" {
         for (number,payload) in [(247,b"suffix-first".as_slice()),(248,b"suffix-second".as_slice()),(252,b"suffix-drain".as_slice())] {
@@ -1557,6 +1596,8 @@ async fn real_gap_suffix_observation() {
             MixedGapProgressSlot::Retained{source_sequence:2,observed_absent:false}]);
         assert_eq!(recovery.inspect_gap_range_retirement(&repo,&owner,command).await.unwrap(),
             GapRangeRetirementReadiness::CleanupObservationsPending{remaining:1});
+        assert_eq!(recovery.inspect_reviewed_maintenance_plan(None,&repo,&owner,workflow).await.unwrap(),
+            MaintenanceNextAction::CleanupObservationsPending{remaining:1});
         assert_eq!(recovery.resolve_reviewed_gap_range(&repo,&owner,command).await.unwrap_err(),RecoveryError::InvalidEvidence);
         return;
     }
@@ -1605,9 +1646,11 @@ async fn real_gap_suffix_observation() {
         assert_eq!(recovery.inspect_gap_range_retirement(&repo,&owner,command).await.unwrap(),
             GapRangeRetirementReadiness::RetainedAdvisories);
         assert_eq!(recovery.resolve_reviewed_gap_range(&repo,&owner,command).await.unwrap_err(),RecoveryError::InvalidEvidence);
+        assert_eq!(recovery.inspect_reviewed_maintenance_plan(None,&repo,&owner,workflow).await.unwrap(),MaintenanceNextAction::RecordMixedManifest);
         assert_eq!(recovery.record_mixed_gap_manifest(&repo,&other,command).await.unwrap_err(),RecoveryError::Inbox(InboxError::ScopeMismatch));
         assert_eq!(recovery.record_mixed_gap_manifest(&repo,&owner,command).await.unwrap(),ReviewDisposition::Recorded);
         assert_eq!(recovery.record_mixed_gap_manifest(&repo,&owner,command).await.unwrap(),ReviewDisposition::Duplicate);
+        assert_eq!(recovery.inspect_reviewed_maintenance_plan(None,&repo,&owner,workflow).await.unwrap(),MaintenanceNextAction::CleanupRequired);
         let progress=repo.inspect_mixed_gap_progress(&owner,command,pin,false).await.unwrap().unwrap();
         assert_eq!(progress.state,MixedGapProgressState::Held);
         assert_eq!(progress.slots,vec![MixedGapProgressSlot::Missing,
@@ -1632,7 +1675,9 @@ async fn real_gap_suffix_observation() {
             vec![MixedGapProgressSlot::Missing,MixedGapProgressSlot::Retained{source_sequence:2,observed_absent:true}]);
         assert_eq!(recovery.inspect_gap_range_retirement(&repo,&owner,command).await.unwrap(),
             GapRangeRetirementReadiness::EvidenceReady{generation:1,cursor:0,source_high:3,missing_advisory_high:2});
+        assert_eq!(recovery.inspect_reviewed_maintenance_plan(None,&repo,&owner,workflow).await.unwrap(),MaintenanceNextAction::Seal);
         assert_eq!(recovery.resolve_reviewed_gap_range(&repo,&owner,command).await.unwrap(),SealDisposition::Sealed);
+        assert_eq!(recovery.inspect_reviewed_maintenance_plan(None,&repo,&owner,workflow).await.unwrap(),MaintenanceNextAction::PrepareFreshTopology);
         assert_eq!(recovery.resolve_reviewed_gap_range(&repo,&owner,command).await.unwrap(),SealDisposition::Duplicate);
         assert_eq!(repo.inspect_mixed_gap_progress(&owner,command,pin,false).await.unwrap().unwrap().state,
             MixedGapProgressState::Sealed);
@@ -1658,6 +1703,16 @@ async fn real_saturation_activation_after_broker_loss() {
     let fresh=ScopedRecovery::new(connect(nats,"recovery-a").await,a,Incarnation::new(&raw[0],&raw[1],&raw[2]).unwrap()).unwrap();
     let command=SaturationResolutionCommand{review_id:[231;16],fence_id:[232;16],generation:1,cursor:0};
     assert_eq!(fresh.inspect_drain().await.unwrap_err(),RecoveryError::IncarnationMismatch);
+    use recovery::{ReviewedMaintenanceCommand,MaintenanceNextAction};
+    use repository::{MaintenanceHoldCommand,MaintenanceDisposition};
+    let hold=MaintenanceHoldCommand{hold_id:[250;16],generation:2};
+    let workflow=ReviewedMaintenanceCommand{rotation:ReviewedRotation::Saturation(command),hold:MaintenanceHoldCommand{generation:1,..hold}};
+    assert_eq!(fresh.recover_maintenance_release(&repo,&owner,hold).await.unwrap(),MaintenanceDisposition::Duplicate);
+    assert_eq!(fresh.recover_maintenance_release(&repo,&owner,MaintenanceHoldCommand{generation:1,..hold}).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::TerminalConflict));
+    assert_eq!(fresh.recover_maintenance_release(&repo,&owner,MaintenanceHoldCommand{hold_id:[254;16],..hold}).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::Collision));
+    assert_eq!(old.inspect_reviewed_maintenance_plan(Some(&fresh),&repo,&owner,workflow).await.unwrap(),MaintenanceNextAction::Completed);
     assert_eq!(fresh.activate_rotated_generation(&repo,&owner,command).await.unwrap(),ActivationDisposition::Duplicate);
     assert_eq!(fresh.activate_rotated_generation(&repo,&owner,SaturationResolutionCommand{fence_id:[233;16],..command}).await.unwrap_err(),
         RecoveryError::Inbox(InboxError::Collision));
