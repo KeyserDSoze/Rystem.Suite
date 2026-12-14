@@ -18,6 +18,15 @@ pub enum RecoveryError {
     Inbox(InboxError),
 }
 
+/// The first-send boundary distinguishes failure before reservation,
+/// uncertainty after reservation, and failure after durable confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxRelayError {
+    Reservation(RecoveryError),
+    UncertainPublication { sequence:u64, error:RecoveryError },
+    Completion { sequence:u64, error:crate::outbox_completion::AdmissionCompletionError },
+}
+
 /// A new committed rotation or observation of the exact prior commit.
 #[derive(Debug)]
 pub enum RotationRecovery {
@@ -2021,6 +2030,36 @@ impl ScopedRecovery {
                 AdmissionCompletionError::Storage=>RecoveryError::Inbox(InboxError::Storage),
                 _=>RecoveryError::Inbox(InboxError::TerminalConflict),
             })
+    }
+
+    /// Perform one explicitly requested first publication for a live claim.
+    /// No repeat of this command can reuse the committed reservation.
+    pub async fn publish_outbox_once(&self,repo:&InboxRepository,pool:&PgPool,
+        producer:&mut ScopedProducer,claim:&crate::outbox_repository::ClaimedEvent)
+        ->Result<u64,OutboxRelayError>
+    {
+        use crate::outbox_completion::{inspect_admission_evidence,complete_discovered_admission,
+            AdmissionEvidence,AdmissionCompletionError};
+        let event=claim.envelope();
+        let sequence=self.reserve_outbox_publication(repo,pool,claim).await
+            .map_err(OutboxRelayError::Reservation)?;
+        let uncertain=|error|OutboxRelayError::UncertainPublication{sequence,error};
+        self.verify_incarnation().await.map_err(uncertain)?;
+        producer.publish_expected(event,sequence).await
+            .map_err(|_|uncertain(RecoveryError::Unavailable))?;
+        let confirmed=self.reconcile_publication(repo,pool,event).await.map_err(uncertain)?;
+        if confirmed!=sequence {
+            return Err(uncertain(RecoveryError::InvalidEvidence));
+        }
+        let completion=|error|OutboxRelayError::Completion{sequence,error};
+        let evidence=inspect_admission_evidence(pool,event).await.map_err(completion)?;
+        match &evidence {
+            AdmissionEvidence::Current(reference) | AdmissionEvidence::Retired(reference)
+                if reference.sequence()==sequence && reference.pin()==self.pin.values()=>{},
+            _=>return Err(completion(AdmissionCompletionError::EvidenceConflict)),
+        }
+        complete_discovered_admission(pool,claim,&evidence).await.map_err(completion)?;
+        Ok(sequence)
     }
 
     /// Shared conservative capacity check for new reservations and explicit

@@ -2719,3 +2719,15 @@ event. The scoped recovery adapter obtains capacity from the pinned broker;
 there is no send in this operation and a committed reservation is not a
 reusable send authorization. Rollback and expired/wrong lease contracts are
 included; no production migration or privilege change.
+
+## Explicit one-shot outbox relay publication (#357)
+
+The scoped combined candidate performs a single explicit first-publication
+command for a live outbox claim: reserve under the checkpoint/lease fence,
+verify incarnation, publish at the reserved sequence, reconcile exact retained
+bytes, discover the durable confirmation and complete the attributed lease.
+Failures distinguish reservation, uncertain publication and completion. A failed
+transport or lost response after reservation leaves the admission intact;
+a repeat cannot resend it. A failure after confirmation is recovered using
+the separate non-sending completion path. This is not a running worker,
+a production grant, a retry policy, or an exactly-once delivery guarantee.
