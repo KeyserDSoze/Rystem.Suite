@@ -94,6 +94,21 @@ pub enum SaturationReview {
     EvidenceComplete { generation: u64, cursor: u64, source_high: u64 },
 }
 
+/// A missing advisory has no recoverable identity in this projection.
+/// Complete terminal source evidence is not a gap repair or release proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GapReview {
+    NoGapIncident,
+    GapNotCurrent,
+    PendingAdmission,
+    SourceRangeUnsupported,
+    SourceMissing { sequence: u64 },
+    SourceNotTerminal { sequence: u64 },
+    TerminalEvidenceComplete {
+        generation: u64, missing_advisory: u64, advisory_high: u64, source_high: u64,
+    },
+}
+
 /// A new committed seal or a read-only observation of the exact prior commit.
 /// Neither variant is an operational rotation or publication authorization.
 #[derive(Debug)]
@@ -394,6 +409,65 @@ impl ScopedRecovery {
         let disposition = repo.record_saturation_incident(pool, cursor, capacity.high,
             self.pin.values()).await.map_err(RecoveryError::Inbox)?;
         Ok(SaturationLatch::Latched { high_watermark: capacity.high, disposition })
+    }
+
+    /// Evaluate the exact durable first gap against the current allocated
+    /// missing advisory and all bounded retained source terminal receipts.
+    /// No source is assigned to the missing advisory by inference.
+    pub async fn review_gap(&self, repo: &InboxRepository, pool: &PgPool)
+        -> Result<GapReview, RecoveryError>
+    {
+        let incident = self.inspect_incidents(repo, pool).await?;
+        let Some(gap) = incident.incidents.iter().find(|entry| entry.reason == IncidentReason::Gap) else {
+            return Ok(GapReview::NoGapIncident);
+        };
+        let observed = self.inspect_next_advisory(repo, pool).await?;
+        let AdvisoryObservation::Gap { advisory_sequence, high_watermark } = observed else {
+            return Ok(GapReview::GapNotCurrent);
+        };
+        if gap.observed_cursor != incident.current_cursor
+            || advisory_sequence.checked_sub(1) != Some(gap.observed_cursor)
+        {
+            return Ok(GapReview::GapNotCurrent);
+        }
+        if high_watermark < gap.observed_high {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        if self.inspect_pending(repo, pool).await? != PendingAdmissionObservation::Idle {
+            return Ok(GapReview::PendingAdmission);
+        }
+        let scan = self.start_source_scan(repo, pool).await?;
+        if scan.advisory_next != advisory_sequence {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        if scan.high == 0 || scan.high > MAX_SOURCE_PAGE as u64 {
+            return Ok(GapReview::SourceRangeUnsupported);
+        }
+        let page = self.inspect_source_page(repo, pool, &scan, MAX_SOURCE_PAGE).await?;
+        if page.continuation().is_some() || page.observations().len() as u64 != scan.high
+            || self.source_high_watermark().await? != scan.high
+            || self.inspect_next_advisory(repo, pool).await? != observed
+        {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        if self.inspect_pending(repo, pool).await? != PendingAdmissionObservation::Idle
+            || self.inspect_incidents(repo, pool).await? != incident
+        {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        for item in page.observations() {
+            match *item {
+                SourceObservation::MissingRetainedEvidence { sequence } =>
+                    return Ok(GapReview::SourceMissing { sequence }),
+                SourceObservation::NoTerminalReceipt { sequence } =>
+                    return Ok(GapReview::SourceNotTerminal { sequence }),
+                SourceObservation::Applied { .. } | SourceObservation::Quarantined { .. } => (),
+            }
+        }
+        Ok(GapReview::TerminalEvidenceComplete {
+            generation: incident.generation, missing_advisory: advisory_sequence,
+            advisory_high: high_watermark, source_high: scan.high,
+        })
     }
 
     /// Evaluate only saturation incidents with a complete, bounded retained
