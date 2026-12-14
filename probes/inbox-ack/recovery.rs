@@ -35,6 +35,21 @@ pub enum FirstPublicationTickError {
     Publication(OutboxRelayError),
 }
 
+/// At most one durable operation per explicit relay tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayTick {
+    Recovered(crate::outbox_completion::OutboxAdmissionReceipt),
+    Published { sequence:u64 },
+    Idle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayTickError {
+    ScopeMismatch,
+    Recovery(crate::outbox_completion::RecoveryTickError),
+    Publication(FirstPublicationTickError),
+}
+
 /// A new committed rotation or observation of the exact prior commit.
 #[derive(Debug)]
 pub enum RotationRecovery {
@@ -2084,6 +2099,27 @@ impl ScopedRecovery {
             .map_err(FirstPublicationTickError::Claim)? else {return Ok(None)};
         self.publish_outbox_once(repo,pool,producer,&claim).await
             .map(Some).map_err(FirstPublicationTickError::Publication)
+    }
+
+    /// Prefer durable, non-sending recovery. No fallback to publication
+    /// after a recovery failure; a successful tick performs one action.
+    pub async fn relay_tick(&self,
+        outbox:&crate::outbox_repository::OutboxRepository,repo:&InboxRepository,pool:&PgPool,
+        producer:&mut ScopedProducer,seconds:i32,
+    )->Result<RelayTick,RelayTickError> {
+        use crate::outbox_completion::recover_next_confirmed;
+        if outbox.scope()!=self.scope || repo.scope()!=self.scope || repo.consumer()!="identity" {
+            return Err(RelayTickError::ScopeMismatch);
+        }
+        if let Some(receipt)=recover_next_confirmed(outbox,pool,seconds).await
+            .map_err(RelayTickError::Recovery)? {
+            return Ok(RelayTick::Recovered(receipt));
+        }
+        match self.publish_next_outbox_once(outbox,repo,pool,producer,seconds).await
+            .map_err(RelayTickError::Publication)? {
+            Some(sequence)=>Ok(RelayTick::Published{sequence}),
+            None=>Ok(RelayTick::Idle),
+        }
     }
 
     /// Shared conservative capacity check for new reservations and explicit

@@ -2789,3 +2789,13 @@ reservation takes the existing terminal key lock after the checkpoint lock
 and before rechecking evidence and acquiring the outbox row. The tests
 include explicitly labelled owner fixture injection without a broker claim;
 no production migration or privilege change is introduced.
+
+## Recovery-first relay orchestration (#363)
+
+An explicit relay tick validates all repository scopes, tries one durable
+recovery before first publication, and returns Recovered, Published or Idle.
+Recovery failure does not fall through to a send. A recovered event ends the
+tick even if further work exists. Idle means no eligible action was selected,
+not global queue emptiness. This prioritization is per call, not a global
+ordering guarantee across workers. No loop, implicit release or production
+runtime enrollment is introduced.
