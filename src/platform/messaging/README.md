@@ -2441,3 +2441,17 @@ requirement remains in force. The real process-separated replay fixture
 exercises the ambiguous intent, later exact publication, explicit
 confirmation and receipt recovery after broker replacement; a pure
 bounded classification contract runs before starting the broker.
+
+
+## Exact held confirmation lock boundary (#333)
+
+Held confirmation now uses a separate owner-only SQL operation that
+locks the checkpoint, checks the exact active named hold, generation,
+pin, pending reservation and consistency predicates, then invokes the
+existing confirmation within the same transaction. The scoped recovery
+checks exact retained subject and frame before this commit. No ordinary
+producer confirmation signature changes; no implicit retry, release or
+cancel is introduced. The SQL rollback and SQLx fixtures exercise no
+hold, wrong hold/generation/scope/pin/frame, correct rollback and
+committed confirmation without replay intent, and the existing replay
+intent path. External broker serialization is still required.

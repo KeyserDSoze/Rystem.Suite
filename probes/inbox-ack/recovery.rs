@@ -2079,6 +2079,10 @@ impl ScopedRecovery {
             }
             _=>return Err(RecoveryError::Inbox(InboxError::TerminalConflict)),
         };
+        if matches!(&finalization,AdmissionFinalization::NoReceipt)
+            && repo.pending_admission(pool,event,pin).await.map_err(RecoveryError::Inbox)?!=command.sequence {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
         if repo.inspect_admission_blockers(pool,pin).await.map_err(RecoveryError::Inbox)?!=blockers
             || repo.inspect_maintenance_receipt(pool,command.hold.hold_id,pin).await.map_err(RecoveryError::Inbox)?!=hold
             || repo.inspect_replay_status(pool,event,command.hold,command.sequence,pin).await.map_err(RecoveryError::Inbox)?!=intent
@@ -2103,20 +2107,16 @@ impl ScopedRecovery {
                     return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
                 }
                 // Independent external producer/topology serialization
-                // remains required through the existing exact SQL commit.
-                let intent=repo.inspect_replay_status(pool,event,command.hold,command.sequence,self.pin.values())
-                    .await.map_err(RecoveryError::Inbox)?;
-                match intent {
-                    ReplayIntentStatus::Pending=>self.reconcile_interrupted_replay(repo,pool,event,command).await,
-                    ReplayIntentStatus::Absent=>{
-                        if repo.pending_admission(pool,event,self.pin.values()).await.map_err(RecoveryError::Inbox)?
-                            !=command.sequence {
-                            return Err(RecoveryError::Inbox(InboxError::Collision));
-                        }
-                        self.confirm_retained_publication(repo,pool,event,command.sequence).await
-                    }
-                    _=>Err(RecoveryError::Inbox(InboxError::TerminalConflict)),
+                // remains required. Bind the exact hold under the same
+                // checkpoint lock as the durable confirmation.
+                let (subject,frame)=self.retained("EVENTS",command.sequence,65636).await?;
+                if subject!=event.subject() || frame!=event.encode() {
+                    return Err(RecoveryError::InvalidEvidence);
                 }
+                self.verify_incarnation().await?;
+                repo.confirm_held_admission(pool,event,command.hold,command.sequence,self.pin.values())
+                    .await.map_err(RecoveryError::Inbox)?;
+                Ok(command.sequence)
             }
             _=>Err(RecoveryError::InvalidEvidence),
         }

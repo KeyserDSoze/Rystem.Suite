@@ -2365,6 +2365,30 @@ impl InboxRepository {
         Ok(())
     }
 
+    /// Separate held confirmation. The checkpoint lock binds the
+    /// exact active maintenance reference as well as frame and sequence.
+    pub async fn confirm_held_admission(&self,pool:&PgPool,envelope:&EventEnvelope,
+        hold:MaintenanceHoldCommand,sequence:u64,pin:[&str;3])->Result<(),InboxError>
+    {
+        if hold.hold_id==[0;16] { return Err(InboxError::InvalidTerminalDecision); }
+        let generation=i64::try_from(hold.generation).ok().filter(|n|*n>0)
+            .ok_or(InboxError::InvalidTerminalDecision)?;
+        let sequence=i64::try_from(sequence).ok().filter(|n|*n>0)
+            .ok_or(InboxError::InvalidTerminalDecision)?;
+        let frame=envelope.encode();
+        let event=self.validate_frame(&envelope.subject(),&frame)?;
+        let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let result:String=sqlx::query_scalar(
+            "SELECT identity.confirm_held_recovery_admission($1::uuid,$2,$3::uuid,$4,$5::uuid,$6,$7,$8,$9,$10)",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(uuid(&hold.hold_id))
+            .bind(generation).bind(uuid(event.id().as_bytes())).bind(&frame).bind(sequence)
+            .bind(pin[0]).bind(pin[1]).bind(pin[2]).fetch_one(&mut *tx).await.map_err(registration_error)?;
+        if result!="confirmed" { return Err(InboxError::Storage); }
+        tx.commit().await.map_err(|_|InboxError::Storage)?;
+        Ok(())
+    }
+
     /// Recover exact current-generation occupied-sequence cancellation.
     /// No broker request, mutation or implicit release is performed.
     pub async fn inspect_admission_cancellation(&self,pool:&PgPool,pending:&EventEnvelope,
