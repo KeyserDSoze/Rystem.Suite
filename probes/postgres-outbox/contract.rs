@@ -103,6 +103,61 @@ async fn real_transaction_and_fenced_repository() {
         .fetch_one(&owner).await.unwrap();
     assert_eq!(count, 1);
 
+    // Exercise both fenced operations through the restricted relay role,
+    // with an unchanged tuple held by an independent owner transaction.
+    for (id,complete) in [(10,false),(11,true)] {
+        let candidate=event(a,id);
+        let mut tx=writer.begin().await.unwrap();
+        repo.enqueue(&mut tx,&candidate).await.unwrap();
+        tx.commit().await.unwrap();
+        let claim=repo.claim(&relay,30).await.unwrap().unwrap();
+        assert_eq!(claim.envelope().encode(),candidate.encode());
+        let mut worker=relay.acquire().await.unwrap();
+        let pid:i32=sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *worker).await.unwrap();
+        sqlx::query("UPDATE identity.event_outbox SET lease_until=clock_timestamp()+interval '5 seconds'
+            WHERE frame=$1").bind(candidate.encode()).execute(&owner).await.unwrap();
+        let mut holder=owner.begin().await.unwrap();
+        sqlx::query("SELECT event_id FROM identity.event_outbox WHERE frame=$1 FOR UPDATE")
+            .bind(candidate.encode()).execute(&mut *holder).await.unwrap();
+        let operation=async {
+            let statement=if complete {
+                "SELECT identity.complete_outbox($1::uuid,$2::uuid,$3,43)"
+            } else {
+                "SELECT identity.release_outbox($1::uuid,$2::uuid,$3,0)"
+            };
+            let part=format!("{id:02x}").repeat(16);
+            let event_id=format!("{}-{}-{}-{}-{}",&part[..8],&part[8..12],&part[12..16],&part[16..20],&part[20..]);
+            sqlx::query_scalar::<_,bool>(statement)
+                .bind("02020202-0202-0202-0202-020202020202").bind(event_id).bind(claim.generation())
+                .fetch_one(&mut *worker).await.unwrap()
+        };
+        let unlock=async {
+            tokio::time::timeout(Duration::from_secs(3),async {
+                loop {
+                    let waiting:bool=sqlx::query_scalar("SELECT pg_backend_pid()=ANY(pg_blocking_pids($1))")
+                        .bind(pid).fetch_one(&mut *holder).await.unwrap();
+                    if waiting {break;}
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("relay must wait on unchanged tuple");
+            let live:bool=sqlx::query_scalar("SELECT lease_until>clock_timestamp() FROM identity.event_outbox WHERE frame=$1")
+                .bind(candidate.encode()).fetch_one(&mut *holder).await.unwrap();
+            assert!(live);
+            sqlx::query("SELECT pg_sleep(5.1)").execute(&mut *holder).await.unwrap();
+            holder.commit().await.unwrap();
+        };
+        let (changed,())=tokio::join!(operation,unlock);
+        assert!(!changed);
+        drop(worker);
+        let state:(String,i64)=sqlx::query_as("SELECT state,generation FROM identity.event_outbox WHERE frame=$1")
+            .bind(candidate.encode()).fetch_one(&owner).await.unwrap();
+        assert_eq!(state,("leased".to_owned(),1));
+        assert!(repo.inspect_publication(&relay,&candidate).await.unwrap().is_none());
+        let successor=repo.claim(&relay,30).await.unwrap().unwrap();
+        assert_eq!(successor.generation(),2);
+        repo.complete(&relay,&successor,&receipt(a,id,43)).await.unwrap();
+    }
+
     // Database header checks do not replace canonical decoding.
     let mut malformed = event(a, 8).encode();
     malformed[38] = 0;

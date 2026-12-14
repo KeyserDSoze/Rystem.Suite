@@ -154,3 +154,15 @@ class OutboxAdmissionBoundary(unittest.TestCase):
         locked = body.index("FOR UPDATE", row_lock)
         self.assertLess(locked, body.index("stored.lease_until<=clock_timestamp()", locked))
         self.assertLess(locked, body.index("UPDATE identity.event_outbox", locked))
+
+    def test_standalone_release_and_completion_clock_after_lock(self):
+        source = (ROOT / "probes/postgres-outbox/schema.sql").read_text(encoding="utf-8")
+        for name in ("release_outbox","complete_outbox"):
+            body = source.split("CREATE FUNCTION identity." + name + "(",1)[1]
+            body = body.split("REVOKE ALL ON FUNCTION",1)[0]
+            locked = body.index("FOR UPDATE")
+            self.assertLess(locked,body.index("stored.lease_until<=clock_timestamp()",locked))
+            self.assertLess(locked,body.index("UPDATE identity.event_outbox",locked))
+        claim = source.split("CREATE FUNCTION identity.claim_outbox(",1)[1]
+        claim = claim.split("REVOKE ALL ON FUNCTION",1)[0]
+        self.assertIn("lease_until=clock_timestamp()+make_interval",claim)
