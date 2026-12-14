@@ -1348,6 +1348,30 @@ async fn real_gap_review_complete_and_missing_source() {
 }
 
 
+#[test]
+fn retired_held_finalization_policy_is_observation_only() {
+    use recovery::{classify_retired_held,RetiredAdmissionKind as Kind,RetiredHeldOutcome as Outcome,RecoveryError};
+    use repository::ReplayIntentStatus as Intent;
+    assert_eq!(classify_retired_held(Kind::NoReceipt,Intent::Absent,false).unwrap(),Outcome::NoReceipt);
+    assert_eq!(classify_retired_held(Kind::Confirmed,Intent::Absent,false).unwrap(),Outcome::UnattributedConfirmation);
+    assert_eq!(classify_retired_held(Kind::Cancelled,Intent::Absent,false).unwrap(),Outcome::UnattributedCancellation);
+    assert_eq!(classify_retired_held(Kind::Confirmed,Intent::Absent,true).unwrap(),Outcome::Confirmed);
+    assert_eq!(classify_retired_held(Kind::Cancelled,Intent::Absent,true).unwrap(),Outcome::Cancelled);
+    assert_eq!(classify_retired_held(Kind::Confirmed,Intent::Confirmed,false).unwrap(),Outcome::Confirmed);
+    assert_eq!(classify_retired_held(Kind::Cancelled,Intent::Cancelled,false).unwrap(),Outcome::Cancelled);
+    for kind in [Kind::NoReceipt,Kind::Confirmed,Kind::Cancelled] {
+        assert_eq!(classify_retired_held(kind,Intent::Pending,false).unwrap_err(),RecoveryError::Inbox(InboxError::TerminalConflict));
+    }
+    for (kind,intent,attributed) in [
+        (Kind::NoReceipt,Intent::Absent,true),
+        (Kind::NoReceipt,Intent::Confirmed,false),
+        (Kind::Confirmed,Intent::Cancelled,true),
+        (Kind::Cancelled,Intent::Confirmed,true),
+    ] {
+        assert_eq!(classify_retired_held(kind,intent,attributed).unwrap_err(),RecoveryError::Inbox(InboxError::TerminalConflict));
+    }
+}
+
 #[tokio::test]
 async fn real_held_cancellation_without_intent() {
     use recovery::{ScopedRecovery,RecoveryError,PendingReplayCommand,HeldPendingAction,ReplayRecoveryStatus};
