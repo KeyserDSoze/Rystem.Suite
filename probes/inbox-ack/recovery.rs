@@ -238,6 +238,33 @@ pub enum RelayInterruption {
     TickOutcomeUnknown,
 }
 
+/// Local termination observation, not a durable recovery receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayPostSessionOutcome {
+    Finished(RelayRunReport),
+    Abandoned { interruption:RelayInterruption, metrics:RelayMetrics },
+}
+
+/// Bounded database observation. Not a complete or atomic backlog snapshot
+/// and never permission to restart, reconcile or publish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayPostSessionReview {
+    pub outcome:RelayPostSessionOutcome,
+    pub blockers:crate::repository::AdmissionBlockers,
+    pub backlog:crate::outbox_completion::BacklogPage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayPostSessionError {
+    ScopeMismatch,
+    IncarnationMismatch,
+    NotStarted,
+    InvalidLimit,
+    Database(InboxError),
+    Backlog(crate::outbox_completion::AdmissionCompletionError),
+    ObservationChanged,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelaySupervisorError {
     ScopeMismatch,
@@ -2470,6 +2497,41 @@ impl ScopedRecovery {
             return Err(RelayReadinessError::ObservationChanged);
         }
         Ok(RelayReadiness::ReadyToProbe{generation:second.generation,cursor:second.cursor})
+    }
+
+    /// Inspect a stopped or abandoned local session against the pinned
+    /// database, without a producer or broker request. Blocker equality
+    /// brackets the first backlog page; it is not snapshot isolation.
+    pub async fn inspect_relay_post_session(&self,
+        outbox:&crate::outbox_repository::OutboxRepository,repo:&InboxRepository,pool:&PgPool,
+        supervisor:&RelaySupervisor,limit:i32,
+    )->Result<RelayPostSessionReview,RelayPostSessionError> {
+        if supervisor.scope!=self.scope || outbox.scope()!=self.scope
+            || repo.scope()!=self.scope || repo.consumer()!="identity" {
+            return Err(RelayPostSessionError::ScopeMismatch);
+        }
+        if supervisor.pin!=self.pin {
+            return Err(RelayPostSessionError::IncarnationMismatch);
+        }
+        let outcome=match supervisor.state() {
+            RelaySupervisorState::Ready=>return Err(RelayPostSessionError::NotStarted),
+            RelaySupervisorState::Started=>RelayPostSessionOutcome::Abandoned{
+                interruption:supervisor.phase,metrics:supervisor.progress()},
+            RelaySupervisorState::Finished(report)=>RelayPostSessionOutcome::Finished(report),
+        };
+        if !(1..=32).contains(&limit) {
+            return Err(RelayPostSessionError::InvalidLimit);
+        }
+        let first=repo.inspect_admission_blockers(pool,self.pin.values()).await
+            .map_err(RelayPostSessionError::Database)?;
+        let backlog=crate::outbox_completion::inspect_backlog_page(outbox,pool,None,limit).await
+            .map_err(RelayPostSessionError::Backlog)?;
+        let second=repo.inspect_admission_blockers(pool,self.pin.values()).await
+            .map_err(RelayPostSessionError::Database)?;
+        if first!=second {
+            return Err(RelayPostSessionError::ObservationChanged);
+        }
+        Ok(RelayPostSessionReview{outcome,blockers:second,backlog})
     }
 
     /// Run one explicitly bounded session for this scoped candidate.

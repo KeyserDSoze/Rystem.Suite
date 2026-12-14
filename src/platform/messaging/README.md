@@ -2965,3 +2965,21 @@ Both abandoned cases remain single-use. The classification is process-local,
 not proof of non-publication, a distributed fence or restart authority.
 Independent fencing and authoritative reconciliation remain mandatory.
 No runtime enrollment, automatic resend or new privilege is introduced.
+
+## Scoped post-session relay review (#378)
+
+`inspect_relay_post_session` combines the local Finished report or abandoned
+interruption and progress with a pinned database blocker observation and the
+first bounded outbox backlog page (1–32 entries). It rejects mismatched scope,
+consumer, configured incarnation, unstarted supervisors and invalid limits
+before storage access. It does not require broker topology credentials or a
+producer, and never claims, completes, confirms or republishes work. Pinned
+blockers are sampled before and after the page; a detected change fails the
+review. This does not establish snapshot isolation, detect every concurrent
+change, or inspect live broker topology. The page may be incomplete; use its
+continuation with the existing scoped backlog reader for further diagnosis.
+Backlog entries expose scoped event identifiers and lease/evidence categories,
+not payloads. Treat the result as restricted diagnostic data, not a restart
+capability, audit receipt or proof that pending sends cannot occur. Explicit
+fencing and authoritative reconciliation are still required. No runtime
+integration, grants or schema changes.
