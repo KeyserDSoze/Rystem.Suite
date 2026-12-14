@@ -101,7 +101,7 @@ impl OutboxRepository {
     ) -> Result<Option<ClaimedEvent>, RepositoryError> {
         self.claim_using(pool,seconds,
             "SELECT uuid_send(organization_id),uuid_send(event_id),generation,frame
-             FROM identity.claim_outbox($1::uuid,$2)").await
+             FROM identity.claim_outbox($1::uuid,$2)",None).await
     }
 
     /// Combined owner-only candidate. Requires the admission schema and
@@ -111,20 +111,31 @@ impl OutboxRepository {
     ) -> Result<Option<ClaimedEvent>,RepositoryError> {
         self.claim_using(pool,seconds,
             "SELECT uuid_send(organization_id),uuid_send(event_id),generation,frame
-             FROM identity.claim_confirmed_outbox($1::uuid,$2)").await
+             FROM identity.claim_confirmed_outbox($1::uuid,$2)",None).await
+    }
+
+    /// Combined owner-only first-send selection, pinned to the current
+    /// checkpoint. A returned claim is not a reservation or send token.
+    pub async fn claim_for_first_publication(
+        &self,pool:&PgPool,seconds:i32,pin:[&str;3],
+    )->Result<Option<ClaimedEvent>,RepositoryError> {
+        self.claim_using(pool,seconds,
+            "SELECT uuid_send(organization_id),uuid_send(event_id),generation,frame
+             FROM identity.claim_unproven_outbox($1::uuid,$2,$3,$4,$5)",Some(pin)).await
     }
 
     async fn claim_using(
-        &self,pool:&PgPool,seconds:i32,statement:&str,
+        &self,pool:&PgPool,seconds:i32,statement:&str,pin:Option<[&str;3]>,
     )->Result<Option<ClaimedEvent>,RepositoryError> {
         if !(1..=300).contains(&seconds) {
             return Err(RepositoryError::InvalidArgument);
         }
         let mut tx = pool.begin().await.map_err(|_| RepositoryError::Storage)?;
-        let row: Option<(Vec<u8>, Vec<u8>, i64, Vec<u8>)> = sqlx::query_as(statement)
-        .bind(&self.organization)
-        .bind(seconds)
-        .fetch_optional(&mut *tx)
+        let mut query=sqlx::query_as(statement).bind(&self.organization).bind(seconds);
+        if let Some(pin)=pin {
+            query=query.bind(pin[0]).bind(pin[1]).bind(pin[2]);
+        }
+        let row: Option<(Vec<u8>, Vec<u8>, i64, Vec<u8>)> = query.fetch_optional(&mut *tx)
         .await
         .map_err(|_| RepositoryError::Storage)?;
         let claim = match row {

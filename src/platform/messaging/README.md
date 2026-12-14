@@ -2764,3 +2764,16 @@ of that event's own admission and not authority to send it again. Altered
 frames, duplicate or contradictory history and invalid boundaries fail
 closed. Cancellation observations receive the same boundary validation.
 No automatic send, cancellation, release or production privilege change.
+
+## Selective first-publication outbox worker tick (#361)
+
+The first-publication tick verifies the scoped broker incarnation and claims
+at most one due or expired row without prior admission history. The owner-only
+SQL selection checks the pinned checkpoint, maintenance, pending admission,
+incident, activation and mixed-manifest blockers before selecting a row; it
+skips confirmed, cancelled and distinct occupied event identities. The exact
+history is revalidated under the checkpoint/row locks and the existing
+one-shot reservation independently validates the claim before any send.
+No automatic retry, implicit release or production privileges. This policy
+requires exclusive admitted producers: absence of durable history alone is
+not evidence of broker nonpublication outside that boundary.

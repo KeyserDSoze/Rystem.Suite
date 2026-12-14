@@ -27,6 +27,14 @@ pub enum OutboxRelayError {
     Completion { sequence:u64, error:crate::outbox_completion::AdmissionCompletionError },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstPublicationTickError {
+    ScopeMismatch,
+    Recovery(RecoveryError),
+    Claim(crate::outbox_repository::RepositoryError),
+    Publication(OutboxRelayError),
+}
+
 /// A new committed rotation or observation of the exact prior commit.
 #[derive(Debug)]
 pub enum RotationRecovery {
@@ -2060,6 +2068,22 @@ impl ScopedRecovery {
         }
         complete_discovered_admission(pool,claim,&evidence).await.map_err(completion)?;
         Ok(sequence)
+    }
+
+    /// Claim and process at most one eligible first-publication event.
+    /// No eligible row is an idle observation, not proof of an empty queue.
+    pub async fn publish_next_outbox_once(&self,
+        outbox:&crate::outbox_repository::OutboxRepository,repo:&InboxRepository,pool:&PgPool,
+        producer:&mut ScopedProducer,seconds:i32,
+    )->Result<Option<u64>,FirstPublicationTickError> {
+        if outbox.scope()!=self.scope || repo.scope()!=self.scope || repo.consumer()!="identity" {
+            return Err(FirstPublicationTickError::ScopeMismatch);
+        }
+        self.verify_incarnation().await.map_err(FirstPublicationTickError::Recovery)?;
+        let Some(claim)=outbox.claim_for_first_publication(pool,seconds,self.pin.values()).await
+            .map_err(FirstPublicationTickError::Claim)? else {return Ok(None)};
+        self.publish_outbox_once(repo,pool,producer,&claim).await
+            .map(Some).map_err(FirstPublicationTickError::Publication)
     }
 
     /// Shared conservative capacity check for new reservations and explicit
