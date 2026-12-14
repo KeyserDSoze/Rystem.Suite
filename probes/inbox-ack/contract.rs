@@ -1221,7 +1221,9 @@ async fn real_gap_review_complete_and_missing_source() {
     use recovery::{GapRetirementCommand,GapRetirementReadiness};
     let hold=repository::MaintenanceHoldCommand { hold_id:[240;16],generation:1 };
     let retirement=GapRetirementCommand { hold,review_id };
+    let seal=repository::GapSealCommand { hold,review_id,fence_id:[243;16],cursor:1 };
     if phase=="complete" {
+        assert_eq!(recovery.resolve_reviewed_gap(&repo,&owner,seal).await.unwrap_err(),RecoveryError::InvalidEvidence);
         assert_eq!(recovery.inspect_gap_retirement(&repo,&owner,retirement).await.unwrap(),GapRetirementReadiness::HoldRequired);
     }
     assert_eq!(repo.inspect_gap_review(&owner,[0;16],pin).await.unwrap_err(),InboxError::InvalidTerminalDecision);
@@ -1283,6 +1285,7 @@ async fn real_gap_review_complete_and_missing_source() {
         assert_eq!(recovery.review_gap(&repo, &owner).await.unwrap(),
             GapReview::SourceMissing { sequence: 2 });
         assert_eq!(recovery.inspect_gap_retirement(&repo,&owner,retirement).await.unwrap_err(),RecoveryError::InvalidEvidence);
+        assert_eq!(recovery.resolve_reviewed_gap(&repo,&owner,seal).await.unwrap_err(),RecoveryError::InvalidEvidence);
         assert_eq!(recovery.revalidate_gap_review(&repo, &owner, review_id).await.unwrap_err(),
             RecoveryError::InvalidEvidence);
         assert_eq!(recovery.record_gap_review(&repo, &owner, review_id).await.unwrap_err(),
