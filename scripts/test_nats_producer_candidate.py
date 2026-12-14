@@ -692,6 +692,28 @@ def interrupted_replay_contract(port, fixture, pg_port, workspace, command):
     print("Interrupted replay: intent, exact send, recovery-only confirmation, drain/release and broker-loss observation verified.", flush=True)
 
 
+def held_confirmation_contract(port, fixture, pg_port, workspace, command):
+    pin = setup_admission_fixture(port, fixture, "a", "held_confirmation_a")
+
+    def phase(name):
+        subprocess.run([*command, "real_held_confirmation_without_intent"],
+                       cwd=workspace, check=True, timeout=120,
+                       env={**os.environ, "RSUITE_RECOVERY_PIN_A": json.dumps(pin),
+                            "RSUITE_HELD_CONFIRMATION_PHASE": name,
+                            "RSUITE_NATS_FIXTURE_PORT": str(port),
+                            "RSUITE_INBOX_FIXTURE_PORT": pg_port})
+
+    phase("sent")
+    phase("confirm")
+    with connection(port, "admin-a", "fixture-admin-a") as admin:
+        assert admin.api("STREAM.INFO")["state"]["last_seq"] == 1
+        assert admin.api("STREAM.DELETE")["success"]
+        create_stream(admin, ORG_A)
+        create_consumer(admin, ORG_A)
+        assert admin.api("STREAM.INFO")["created"] != pin[0]
+    phase("finalized")
+
+
 def gap_lifecycle_contract(port, fixture, pg_port, workspace, command):
     # Independent tenant A: one actual exhausted advisory, then a later
     # ACK on the second source message. Never edit the consumer ack floor.
@@ -952,6 +974,7 @@ def run(workspace, bundle, evidence):
     saturation_broker = name + "-saturation"
     admission_broker = name + "-admission"
     replay_broker = name + "-replay"
+    held_broker = name + "-held-confirmation"
     gap_broker = name + "-gap-lifecycle"
     try:
         port = start_broker(name)
@@ -1156,6 +1179,7 @@ def run(workspace, bundle, evidence):
         admitted_producer_contract(admission_port, fixture, pg_port, workspace, inbox_command)
         admitted_producer_contract(admission_port, fixture, pg_port, workspace, inbox_command, suffix="b")
         interrupted_replay_contract(start_broker(replay_broker), fixture, pg_port, workspace, inbox_command)
+        held_confirmation_contract(start_broker(held_broker), fixture, pg_port, workspace, inbox_command)
         gap_port = start_broker(gap_broker)
         gap_lifecycle_contract(gap_port, fixture, pg_port, workspace, inbox_command)
         gap_suffix_contract(gap_port, fixture, pg_port, workspace, inbox_command)
@@ -1174,12 +1198,15 @@ def run(workspace, bundle, evidence):
         subprocess.run(["docker", "logs", saturation_broker], check=False)
         subprocess.run(["docker", "logs", admission_broker], check=False)
         subprocess.run(["docker", "logs", replay_broker], check=False)
+        subprocess.run(["docker", "logs", held_broker], check=False)
         subprocess.run(["docker", "logs", gap_broker], check=False)
         raise
     finally:
         subprocess.run(["docker", "rm", "-f", "-v", gap_broker], check=False,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["docker", "rm", "-f", "-v", replay_broker], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["docker", "rm", "-f", "-v", held_broker], check=False,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["docker", "rm", "-f", "-v", admission_broker], check=False,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

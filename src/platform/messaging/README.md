@@ -2481,3 +2481,9 @@ replay intent, while ordinary unattributed finalization remains distinct.
 This does not introduce historical rotated-generation receipt observation,
 resend, cancellation, release, or production enrollment. SQLx regression
 and combined real fixture verification remain mandatory.
+
+An additional independent process-separated NATS/PostgreSQL fixture covers
+ordinary send, explicit hold, confirmation without replay intent, and
+read-only recognition after source stream replacement. It checks exactly
+one admission and held receipt, zero replay intents and no handler effect
+or implicit hold release.
