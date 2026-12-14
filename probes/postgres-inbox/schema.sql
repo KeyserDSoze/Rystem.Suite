@@ -1369,6 +1369,9 @@ BEGIN
        OR c.admission_sequence IS DISTINCT FROM p_sequence THEN
         RAISE EXCEPTION 'admission confirmation collision' USING ERRCODE='23505';
     END IF;
+    IF NOT identity.pending_replay_matches(p_org,p_consumer,c.generation,p_sequence) THEN
+        RAISE EXCEPTION 'pending replay intent mismatch' USING ERRCODE='55000';
+    END IF;
     IF EXISTS (SELECT 1 FROM identity.admission_cancellation x
         WHERE x.organization_id=p_org AND x.consumer=p_consumer
           AND x.generation=c.generation AND x.source_sequence=p_sequence) THEN
@@ -1454,6 +1457,9 @@ BEGIN
        OR c.admission_frame IS DISTINCT FROM p_frame
        OR c.admission_sequence IS DISTINCT FROM p_sequence THEN
         RAISE EXCEPTION 'admission cancellation collision' USING ERRCODE='23505';
+    END IF;
+    IF NOT identity.pending_replay_matches(p_org,p_consumer,c.generation,p_sequence) THEN
+        RAISE EXCEPTION 'pending replay intent mismatch' USING ERRCODE='55000';
     END IF;
     IF EXISTS (SELECT 1 FROM identity.admission_confirmation x
         WHERE x.organization_id=p_org AND x.consumer=p_consumer
@@ -1869,3 +1875,24 @@ BEGIN
 END;
 $body$;
 REVOKE ALL ON FUNCTION identity.activate_gap_generation(uuid,text,uuid,uuid,uuid,bigint,bigint,text,text,text) FROM PUBLIC;
+
+
+-- Existing replay intent binds both finalization paths to the original
+-- held reservation. No intent preserves the ordinary admission contract.
+CREATE FUNCTION identity.pending_replay_matches(p_org uuid,p_consumer text,p_generation bigint,p_sequence bigint)
+RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+    SELECT EXISTS (
+        SELECT 1 FROM identity.recovery_checkpoint c
+        WHERE c.organization_id=p_org AND c.consumer=p_consumer AND c.generation=p_generation
+          AND c.admission_sequence=p_sequence AND NOT c.sealed
+          AND NOT EXISTS (
+            SELECT 1 FROM identity.pending_replay_intent i
+            WHERE i.organization_id=c.organization_id AND i.consumer=c.consumer
+              AND i.generation=c.generation AND i.source_sequence=p_sequence
+              AND NOT coalesce(i.event_id=c.admission_event AND i.frame=c.admission_frame
+                AND i.events_created=c.events_created AND i.exhaustion_created=c.exhaustion_created
+                AND i.consumer_created=c.consumer_created AND i.cursor<=c.last_advisory
+                AND i.hold_id=c.maintenance_hold_id
+                AND identity.maintenance_openings_consistent(c.organization_id,c.consumer,c.maintenance_hold_id),false)))
+$body$;
+REVOKE ALL ON FUNCTION identity.pending_replay_matches(uuid,text,bigint,bigint) FROM PUBLIC;

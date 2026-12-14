@@ -278,6 +278,11 @@ pub enum AdmissionFinalization {
 
 pub type RetiredAdmission = AdmissionFinalization;
 
+/// One pinned database snapshot of the exact intent and its lifecycle.
+/// Pending is not permission to send; absent is not proof of no send.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum ReplayIntentStatus { Absent, Pending, Confirmed, Cancelled }
+
 /// Durable database blockers observed together for one pinned generation.
 /// Clear means only that these database flags were absent in that snapshot.
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -1648,18 +1653,30 @@ impl InboxRepository {
     pub async fn inspect_replay_intent(&self,pool:&PgPool,envelope:&EventEnvelope,
         hold:MaintenanceHoldCommand,sequence:u64,pin:[&str;3])->Result<bool,InboxError>
     {
-        self.inspect_replay_intent_at(pool,envelope,hold,sequence,pin,false).await
+        Ok(self.inspect_replay_status(pool,envelope,hold,sequence,pin).await?!=ReplayIntentStatus::Absent)
     }
 
     /// Exact historical intent, never a current reservation or send authority.
     pub async fn inspect_retired_replay_intent(&self,pool:&PgPool,envelope:&EventEnvelope,
         hold:MaintenanceHoldCommand,sequence:u64,pin:[&str;3])->Result<bool,InboxError>
     {
+        Ok(self.inspect_retired_replay_status(pool,envelope,hold,sequence,pin).await?!=ReplayIntentStatus::Absent)
+    }
+
+    pub async fn inspect_replay_status(&self,pool:&PgPool,envelope:&EventEnvelope,
+        hold:MaintenanceHoldCommand,sequence:u64,pin:[&str;3])->Result<ReplayIntentStatus,InboxError>
+    {
+        self.inspect_replay_intent_at(pool,envelope,hold,sequence,pin,false).await
+    }
+
+    pub async fn inspect_retired_replay_status(&self,pool:&PgPool,envelope:&EventEnvelope,
+        hold:MaintenanceHoldCommand,sequence:u64,pin:[&str;3])->Result<ReplayIntentStatus,InboxError>
+    {
         self.inspect_replay_intent_at(pool,envelope,hold,sequence,pin,true).await
     }
 
     async fn inspect_replay_intent_at(&self,pool:&PgPool,envelope:&EventEnvelope,
-        hold:MaintenanceHoldCommand,sequence:u64,pin:[&str;3],retired:bool)->Result<bool,InboxError>
+        hold:MaintenanceHoldCommand,sequence:u64,pin:[&str;3],retired:bool)->Result<ReplayIntentStatus,InboxError>
     {
         if hold.hold_id==[0;16] || hold.generation==0 || sequence==0 {
             return Err(InboxError::InvalidTerminalDecision);
@@ -1670,16 +1687,18 @@ impl InboxRepository {
         let event=self.validate_frame(&envelope.subject(),&frame)?;
         let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
         self.verify_marker(&mut tx).await?;
-        let row:Option<(Option<String>,Option<String>,Option<Vec<u8>>,bool)>=sqlx::query_as(
+        let row:Option<(Option<String>,Option<String>,Option<Vec<u8>>,bool,String,Option<String>,Option<Vec<u8>>)>=sqlx::query_as(
             "WITH boundary AS (
                 SELECT c.organization_id,c.consumer,c.generation,c.events_created,c.exhaustion_created,
-                    c.consumer_created,c.last_advisory,c.admission_floor
+                    c.consumer_created,c.last_advisory,c.admission_floor,c.admission_sequence,
+                    c.admission_event,c.admission_frame,c.maintenance_hold_id,c.sealed
                 FROM identity.recovery_checkpoint c
                 WHERE NOT $8::boolean AND c.organization_id=$1::uuid AND c.consumer=$2
                   AND c.generation=$6
                 UNION ALL
                 SELECT t.organization_id,t.consumer,t.generation,t.events_created,t.exhaustion_created,
-                    t.consumer_created,t.last_advisory,t.admission_floor
+                    t.consumer_created,t.last_advisory,t.admission_floor,NULL::bigint,
+                    NULL::uuid,NULL::bytea,NULL::uuid,true
                 FROM identity.recovery_retired t
                 JOIN identity.recovery_checkpoint c ON c.organization_id=t.organization_id AND c.consumer=t.consumer
                 WHERE $8::boolean AND t.organization_id=$1::uuid AND t.consumer=$2
@@ -1697,30 +1716,69 @@ impl InboxRepository {
                           WHERE o.organization_id=b.organization_id AND o.consumer=b.consumer
                             AND o.generation=h.generation AND o.generation<b.generation
                             AND o.events_created=h.events_created AND o.exhaustion_created=h.exhaustion_created
-                            AND o.consumer_created=h.consumer_created AND o.pruned_through=o.last_advisory)),false) END
+                            AND o.consumer_created=h.consumer_created AND o.pruned_through=o.last_advisory)),false) END,
+                CASE
+                    WHEN i.source_sequence IS NULL THEN 'absent'
+                    WHEN a.source_sequence IS NOT NULL AND k.source_sequence IS NOT NULL THEN 'invalid'
+                    WHEN a.source_sequence IS NOT NULL THEN
+                        CASE WHEN i.source_sequence<=b.admission_floor
+                          AND (b.admission_sequence IS NULL OR b.admission_sequence>i.source_sequence)
+                          AND a.event_id=i.event_id AND a.frame=i.frame
+                          AND a.events_created=b.events_created AND a.exhaustion_created=b.exhaustion_created
+                          AND a.consumer_created=b.consumer_created THEN 'confirmed' ELSE 'invalid' END
+                    WHEN k.source_sequence IS NOT NULL THEN
+                        CASE WHEN i.source_sequence<=b.admission_floor
+                          AND (b.admission_sequence IS NULL OR b.admission_sequence>i.source_sequence)
+                          AND k.pending_event=i.event_id AND k.pending_frame=i.frame
+                          AND k.events_created=b.events_created AND k.exhaustion_created=b.exhaustion_created
+                          AND k.consumer_created=b.consumer_created THEN 'cancelled' ELSE 'invalid' END
+                    WHEN NOT $8::boolean AND NOT b.sealed AND i.source_sequence>b.admission_floor
+                        AND b.admission_sequence=i.source_sequence AND b.admission_event=i.event_id
+                        AND b.admission_frame=i.frame AND b.maintenance_hold_id=i.hold_id
+                        AND identity.maintenance_openings_consistent(b.organization_id,b.consumer,b.maintenance_hold_id)
+                        THEN 'pending'
+                    ELSE 'invalid' END,
+                k.occupied_event::text,k.occupied_frame
              FROM boundary b
              JOIN r_suite.organization_identity m ON m.singleton AND m.organization_id=b.organization_id
              LEFT JOIN identity.pending_replay_intent i ON i.organization_id=b.organization_id
                 AND i.consumer=b.consumer AND i.generation=b.generation AND i.source_sequence=$7
              LEFT JOIN identity.maintenance_hold h ON h.organization_id=i.organization_id
                 AND h.consumer=i.consumer AND h.hold_id=i.hold_id
+             LEFT JOIN identity.admission_confirmation a ON a.organization_id=i.organization_id
+                AND a.consumer=i.consumer AND a.generation=i.generation AND a.source_sequence=i.source_sequence
+             LEFT JOIN identity.admission_cancellation k ON k.organization_id=i.organization_id
+                AND k.consumer=i.consumer AND k.generation=i.generation AND k.source_sequence=i.source_sequence
              WHERE b.events_created=$3 AND b.exhaustion_created=$4 AND b.consumer_created=$5",
         ).bind(&self.organization).bind(self.consumer.as_str()).bind(pin[0]).bind(pin[1]).bind(pin[2])
             .bind(generation).bind(sequence).bind(retired).fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
-        let (stored_hold,stored_id,stored_frame,valid)=row.ok_or(InboxError::TerminalConflict)?;
+        let (stored_hold,stored_id,stored_frame,valid,state,occupant_id,occupant_frame)=
+            row.ok_or(InboxError::TerminalConflict)?;
         if !valid { return Err(InboxError::TerminalConflict); }
-        let exists=match (stored_hold,stored_id,stored_frame) {
-            (None,None,None)=>false,
+        let result=match (stored_hold,stored_id,stored_frame) {
+            (None,None,None) if state=="absent"=>ReplayIntentStatus::Absent,
             (Some(h),Some(id),Some(f))=>{
                 if h!=uuid(&hold.hold_id) || id!=uuid(event.id().as_bytes()) || f!=frame {
                     return Err(InboxError::Collision);
                 }
-                true
+                match (state.as_str(),occupant_id,occupant_frame) {
+                    ("pending",None,None)=>ReplayIntentStatus::Pending,
+                    ("confirmed",None,None)=>ReplayIntentStatus::Confirmed,
+                    ("cancelled",Some(id),Some(frame))=>{
+                        let occupant=EventEnvelope::decode(&frame).map_err(|_|InboxError::InvalidEnvelope)?;
+                        self.validate_frame(&occupant.subject(),&frame)?;
+                        if id!=uuid(occupant.id().as_bytes()) || occupant.id()==event.id() {
+                            return Err(InboxError::Collision);
+                        }
+                        ReplayIntentStatus::Cancelled
+                    }
+                    _=>return Err(InboxError::TerminalConflict),
+                }
             }
             _=>return Err(InboxError::TerminalConflict),
         };
         tx.commit().await.map_err(|_|InboxError::Storage)?;
-        Ok(exists)
+        Ok(result)
     }
 
     /// Read one durable reservation from an active enrolled generation.
