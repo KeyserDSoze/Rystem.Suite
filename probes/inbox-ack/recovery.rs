@@ -1,6 +1,6 @@
 //! Isolated read-only broker recovery; fixed reviewed stream incarnation.
 use crate::producer::ScopedProducer;
-use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason, ReviewDisposition, SaturationResolutionCommand, CommittedSealReceipt, CommittedRotationReceipt, ResolutionStatus, ActivationDisposition, MaintenanceHoldCommand, MaintenanceHoldStatus, MaintenanceDisposition, GapSealCommand, GapRangeSealCommand, MixedGapSlot, MixedGapProgressState, MixedGapProgressSlot, SealDisposition, ReplayIntentStatus, ReviewedRotation, ReviewedMaintenanceBoundary, RotationRecoveryStatus, ActivationStatus, MaintenanceReceipt};
+use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason, ReviewDisposition, SaturationResolutionCommand, CommittedSealReceipt, CommittedRotationReceipt, ResolutionStatus, ActivationDisposition, MaintenanceHoldCommand, MaintenanceHoldStatus, MaintenanceDisposition, GapSealCommand, GapRangeSealCommand, MixedGapSlot, MixedGapProgressState, MixedGapProgressSlot, SealDisposition, ReplayIntentStatus, ReviewedRotation, ReviewedMaintenanceBoundary, RotationRecoveryStatus, ActivationStatus, MaintenanceReceipt, AdmissionFinalization};
 use async_nats::{Client, Request};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use r_suite_messaging::{Application, EventEnvelope, EventScope};
@@ -183,6 +183,51 @@ pub struct PendingReplayCommand {
     pub hold:MaintenanceHoldCommand,
     pub sequence:u64,
     pub event_id:[u8;16],
+}
+
+/// Held reservation recommendation only, never automatic send or
+/// cancellation. A finalized intent is linked to the exact original hold;
+/// a finalization without intent is not attributed to that hold.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum HeldPendingAction {
+    FirstReplayReview,
+    InterruptedIntentAmbiguous,
+    AllocatedEvidenceMissing,
+    ConfirmRetained,
+    DistinctOccupantReviewRequired,
+    TerminalConflict,
+    DurableBlocker,
+    Confirmed,
+    Cancelled,
+    FinalizedWithoutIntent,
+}
+
+pub(crate) fn classify_held_pending(intent:ReplayIntentStatus,observation:PendingTerminalObservation)
+    ->Result<HeldPendingAction,RecoveryError>
+{
+    use HeldPendingAction as Action;
+    if !matches!(intent,ReplayIntentStatus::Absent|ReplayIntentStatus::Pending) {
+        return Err(RecoveryError::InvalidEvidence);
+    }
+    let PendingTerminalObservation::Pending{position,terminal}=observation else {
+        return Err(RecoveryError::InvalidEvidence);
+    };
+    let missing=terminal==TerminalOutcome::Missing;
+    match position {
+        PendingSequenceStatus::Unallocated{sequence,source_high}
+            if sequence>0 && source_high.checked_add(1)==Some(sequence)=>
+            Ok(if !missing {Action::TerminalConflict}
+               else if intent==ReplayIntentStatus::Pending {Action::InterruptedIntentAmbiguous}
+               else {Action::FirstReplayReview}),
+        PendingSequenceStatus::AllocatedMissing{sequence,source_high}
+            if sequence>0 && sequence<=source_high=>Ok(Action::AllocatedEvidenceMissing),
+        PendingSequenceStatus::ExactRetainedPublication{sequence,source_high}
+            if sequence>0 && sequence<=source_high=>Ok(Action::ConfirmRetained),
+        PendingSequenceStatus::DistinctRetainedOccupant{sequence,source_high}
+            if sequence>0 && sequence<=source_high=>
+            Ok(if missing {Action::DistinctOccupantReviewRequired} else {Action::TerminalConflict}),
+        _=>Err(RecoveryError::InvalidEvidence),
+    }
 }
 
 /// Diagnostic only. The independently enforced producer/topology barrier
@@ -1970,6 +2015,78 @@ impl ScopedRecovery {
             return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
         }
         Ok((event,blockers.cursor))
+    }
+
+    /// Observe an exact held pending reservation or its committed intent
+    /// finalization. The planner never issues a send, cancel or release.
+    pub async fn inspect_held_pending_plan(&self,repo:&InboxRepository,pool:&PgPool,
+        event:&EventEnvelope,command:PendingReplayCommand)->Result<HeldPendingAction,RecoveryError>
+    {
+        if repo.consumer()!="identity" || event.scope()!=self.scope { return Err(RecoveryError::InvalidEvidence); }
+        if repo.scope()!=self.scope { return Err(RecoveryError::Inbox(InboxError::ScopeMismatch)); }
+        if command.hold.hold_id==[0;16] || command.hold.generation==0 || command.hold.generation>i64::MAX as u64
+            || command.sequence==0 || command.sequence>i64::MAX as u64 || command.event_id==[0;16] {
+            return Err(RecoveryError::Inbox(InboxError::InvalidTerminalDecision));
+        }
+        if event.id().as_bytes()!=&command.event_id { return Err(RecoveryError::Inbox(InboxError::Collision)); }
+        let pin=self.pin.values();
+        let blockers=repo.inspect_admission_blockers(pool,pin).await.map_err(RecoveryError::Inbox)?;
+        if blockers.generation!=command.hold.generation { return Err(RecoveryError::Inbox(InboxError::TerminalConflict)); }
+        let hold=repo.inspect_maintenance_receipt(pool,command.hold.hold_id,pin).await.map_err(RecoveryError::Inbox)?;
+        let intent=repo.inspect_replay_status(pool,event,command.hold,command.sequence,pin).await.map_err(RecoveryError::Inbox)?;
+        let finalization=repo.inspect_admission_finalization(pool,event,command.hold.generation,command.sequence,pin)
+            .await.map_err(RecoveryError::Inbox)?;
+        let active=matches!(&hold,MaintenanceReceipt::Open{current_generation,..} if *current_generation==blockers.generation)
+            && blockers.maintenance_held;
+        let named_hold=active || matches!(&hold,MaintenanceReceipt::Released{released_generation,..}
+            if *released_generation==blockers.generation);
+        if !named_hold { return Err(RecoveryError::Inbox(InboxError::Collision)); }
+        let action=match (&finalization,intent) {
+            (AdmissionFinalization::Confirmed,ReplayIntentStatus::Confirmed)=>HeldPendingAction::Confirmed,
+            (AdmissionFinalization::Cancelled(_),ReplayIntentStatus::Cancelled)=>HeldPendingAction::Cancelled,
+            (AdmissionFinalization::Confirmed|AdmissionFinalization::Cancelled(_),ReplayIntentStatus::Absent) if active=>
+                HeldPendingAction::FinalizedWithoutIntent,
+            (AdmissionFinalization::NoReceipt,ReplayIntentStatus::Absent|ReplayIntentStatus::Pending)
+                if active && !blockers.sealed && blockers.pending_reservation=>{
+                if repo.pending_admission(pool,event,pin).await.map_err(RecoveryError::Inbox)?!=command.sequence {
+                    return Err(RecoveryError::Inbox(InboxError::Collision));
+                }
+                let observation=self.inspect_pending_terminal(repo,pool).await?;
+                let action=classify_held_pending(intent,observation)?;
+                let position=match observation {
+                    PendingTerminalObservation::Pending{position,..}=>position,
+                    _=>return Err(RecoveryError::InvalidEvidence),
+                };
+                let observed_sequence=match position {
+                    PendingSequenceStatus::Unallocated{sequence,..} | PendingSequenceStatus::AllocatedMissing{sequence,..}
+                    | PendingSequenceStatus::ExactRetainedPublication{sequence,..} | PendingSequenceStatus::DistinctRetainedOccupant{sequence,..}=>sequence,
+                    _=>return Err(RecoveryError::InvalidEvidence),
+                };
+                if observed_sequence!=command.sequence { return Err(RecoveryError::Inbox(InboxError::TerminalConflict)); }
+                if action==HeldPendingAction::FirstReplayReview {
+                    if blockers.activation_pending || blockers.incident_latched {
+                        HeldPendingAction::DurableBlocker
+                    } else {
+                        self.preflight_pending_replay(repo,pool,command).await?;
+                        HeldPendingAction::FirstReplayReview
+                    }
+                } else {
+                    if self.inspect_pending_terminal(repo,pool).await?!=observation {
+                        return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+                    }
+                    action
+                }
+            }
+            _=>return Err(RecoveryError::Inbox(InboxError::TerminalConflict)),
+        };
+        if repo.inspect_admission_blockers(pool,pin).await.map_err(RecoveryError::Inbox)?!=blockers
+            || repo.inspect_maintenance_receipt(pool,command.hold.hold_id,pin).await.map_err(RecoveryError::Inbox)?!=hold
+            || repo.inspect_replay_status(pool,event,command.hold,command.sequence,pin).await.map_err(RecoveryError::Inbox)?!=intent
+            || repo.inspect_admission_finalization(pool,event,command.hold.generation,command.sequence,pin)
+                .await.map_err(RecoveryError::Inbox)?!=finalization {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        Ok(action)
     }
 
     /// Inspect the exact original intent, without producer credentials.
