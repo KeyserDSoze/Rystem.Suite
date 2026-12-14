@@ -816,6 +816,12 @@ async fn real_maintenance_lifecycle() {
     let owner = pool(pg, "admission_a").await;
     let repo = InboxRepository::new(a, "identity").unwrap();
     let recovery = ScopedRecovery::new(connect(nats, "recovery-a").await, a, recovery_pin("a")).unwrap();
+    use recovery::MaintenanceSeal;
+    use repository::{SaturationResolutionCommand, SealDisposition, ReviewDisposition, ResolutionStatus};
+    let command = SaturationResolutionCommand { review_id: [231;16],
+        fence_id: [232;16], generation: 1, cursor: 0 };
+    assert_eq!(recovery.resolve_reviewed_saturation(&repo, &owner, command).await.unwrap_err(),
+        RecoveryError::InvalidEvidence);
     let initial = recovery.inspect_drain().await.unwrap();
     assert_eq!((initial.source_high, initial.source_messages, initial.advisory_high), (2, 2, 0));
     assert_eq!(initial.pending, 2);
@@ -836,6 +842,40 @@ async fn real_maintenance_lifecycle() {
     assert!(drained.is_drained());
     assert_eq!((drained.source_high, drained.delivered, drained.ack_floor), (2, 2, 2));
     assert_eq!(recovery.inspect_drain().await.unwrap(), drained);
+    let other = pool(pg, "outbox_b").await;
+    assert_eq!(recovery.resolve_reviewed_saturation(&repo, &other, command).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::ScopeMismatch));
+    assert_eq!(recovery.resolve_reviewed_saturation(&repo, &owner, command).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::TerminalConflict));
+    assert_eq!(recovery.record_saturation_review(&repo, &owner, command.review_id).await.unwrap(),
+        ReviewDisposition::Recorded);
+    assert_eq!(recovery.resolve_reviewed_saturation(&repo, &owner,
+        SaturationResolutionCommand { fence_id: [0;16], ..command }).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::InvalidTerminalDecision));
+    assert_eq!(recovery.resolve_reviewed_saturation(&repo, &owner,
+        SaturationResolutionCommand { generation: 2, ..command }).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::TerminalConflict));
+    match recovery.resolve_reviewed_saturation(&repo, &owner, command).await.unwrap() {
+        MaintenanceSeal::Committed(receipt) => {
+            assert_eq!(receipt.command(), command);
+            assert_eq!(receipt.disposition(), SealDisposition::Sealed);
+        }
+        _ => panic!("expected newly committed seal"),
+    }
+    let raw: Vec<String> = serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_A").unwrap()).unwrap();
+    let pin = [&raw[0][..], &raw[1][..], &raw[2][..]];
+    let status = repo.inspect_resolution(&owner, pin).await.unwrap();
+    assert!(matches!(status, ResolutionStatus::Resolved { generation: 1, cursor: 0, source_high: 2, .. }));
+    assert!(matches!(recovery.resolve_reviewed_saturation(&repo, &owner, command).await.unwrap(),
+        MaintenanceSeal::AlreadyCommitted { source_high: 2 }));
+    assert_eq!(recovery.resolve_reviewed_saturation(&repo, &owner,
+        SaturationResolutionCommand { fence_id: [233;16], ..command }).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::Collision));
+    assert_eq!(recovery.next_advisory(&repo, &owner).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::TerminalConflict));
+    let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.recovery_resolution")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(audits, 1);
     let wrong = ScopedRecovery::new(connect(nats, "recovery-a").await, a,
         recovery::Incarnation::new("2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z", "2026-01-01T00:00:02Z").unwrap()).unwrap();
     assert_eq!(wrong.inspect_drain().await.unwrap_err(), RecoveryError::IncarnationMismatch);
