@@ -500,6 +500,16 @@ async fn real_retired_admission_finalization_receipts() {
     let cancel_hold=repository::MaintenanceHoldCommand { hold_id:[248;16],generation:1 };
     assert_eq!(repo.cancel_held_admission(&owner,&pending,cancel_hold,2,&occupant,old).await.unwrap_err(),InboxError::TerminalConflict);
     repo.open_maintenance_hold(&owner,cancel_hold,old).await.unwrap();
+    // Fault injection: a valid FK and pin do not authorize a different
+    // hold than the original committed replay intent.
+    let mut tx=owner.begin().await.unwrap();
+    sqlx::query("INSERT INTO identity.held_admission_confirmation(organization_id,consumer,generation,source_sequence,hold_id)
+        SELECT organization_id,'retired-admission-projection',1,1,'f8f8f8f8-f8f8-f8f8-f8f8-f8f8f8f8f8f8'
+        FROM r_suite.organization_identity").execute(&mut *tx).await.unwrap();
+    let consistent:bool=sqlx::query_scalar("SELECT identity.replay_intents_consistent(organization_id,'retired-admission-projection',1)
+        FROM r_suite.organization_identity").fetch_one(&mut *tx).await.unwrap();
+    assert!(!consistent);
+    tx.rollback().await.unwrap();
     repo.authorize_pending_replay(&owner,&pending,cancel_hold,0,2,old).await.unwrap();
     for wrong in [repository::MaintenanceHoldCommand{hold_id:[249;16],..cancel_hold},
         repository::MaintenanceHoldCommand{generation:2,..cancel_hold}] {
@@ -776,6 +786,18 @@ async fn real_held_confirmation_requires_exact_current_hold() {
     assert!(!repo.inspect_held_admission_confirmation(&owner,&frame,hold,1,pin).await.unwrap());
     repo.confirm_held_admission(&owner,&frame,hold,1,pin).await.unwrap();
     assert!(repo.inspect_held_admission_confirmation(&owner,&frame,hold,1,pin).await.unwrap());
+    // An attributed confirmation above the durable floor must stop all
+    // current admission and lifecycle operations, even without intent.
+    sqlx::query("UPDATE identity.recovery_checkpoint SET admission_floor=0 WHERE consumer='rust-held-confirmation'")
+        .execute(&owner).await.unwrap();
+    assert_eq!(repo.inspect_admission_blockers(&owner,pin).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.load_pending_admission(&owner,pin).await.unwrap_err(),InboxError::TerminalConflict);
+    assert!(repo.release_maintenance_hold(&owner,hold,pin).await.is_err());
+    assert!(sqlx::query("SELECT identity.seal_recovery_checkpoint(organization_id,'rust-held-confirmation',0,$1,$2,$3)
+        FROM r_suite.organization_identity").bind(pin[0]).bind(pin[1]).bind(pin[2]).execute(&owner).await.is_err());
+    sqlx::query("UPDATE identity.recovery_checkpoint SET admission_floor=1 WHERE consumer='rust-held-confirmation'")
+        .execute(&owner).await.unwrap();
+    assert!(repo.inspect_admission_blockers(&owner,pin).await.unwrap().maintenance_held);
     assert_eq!(repo.inspect_held_admission_confirmation(&other,&frame,hold,1,pin).await.unwrap_err(),InboxError::ScopeMismatch);
     assert_eq!(repo.inspect_held_admission_confirmation(&owner,&frame,MaintenanceHoldCommand{hold_id:[249;16],..hold},1,pin)
         .await.unwrap_err(),InboxError::Collision);
