@@ -1,6 +1,6 @@
 //! Isolated read-only broker recovery; fixed reviewed stream incarnation.
 use crate::producer::ScopedProducer;
-use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason, ReviewDisposition};
+use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason, ReviewDisposition, SaturationResolutionCommand, CommittedSealReceipt, ResolutionStatus};
 use async_nats::{Client, Request};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use r_suite_messaging::{Application, EventEnvelope, EventScope};
@@ -81,6 +81,24 @@ pub enum SaturationReview {
     SourceMissing { sequence: u64 },
     SourceNotTerminal { sequence: u64 },
     EvidenceComplete { generation: u64, cursor: u64, source_high: u64 },
+}
+
+/// A new committed seal or a read-only observation of the exact prior commit.
+/// Neither variant is an operational rotation or publication authorization.
+#[derive(Debug)]
+pub enum MaintenanceSeal {
+    Committed(CommittedSealReceipt),
+    AlreadyCommitted { source_high: u64 },
+}
+
+fn command_uuid(bytes: &[u8;16]) -> String {
+    let mut value = String::with_capacity(36);
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) { value.push('-'); }
+        use std::fmt::Write;
+        write!(&mut value, "{byte:02x}").expect("String write");
+    }
+    value
 }
 
 /// Bounded, stable broker observation, not an external maintenance fence.
@@ -445,6 +463,51 @@ impl ScopedRecovery {
         repo.revalidate_saturation_review(pool, review_id, &snapshot, &frames, self.pin.values())
             .await.map_err(RecoveryError::Inbox)?;
         Ok(review)
+    }
+
+    /// Trusted operator must hold an independent external maintenance fence
+    /// through this call. The reference does not itself establish that fence.
+    /// No broker mutation, implicit review creation or automatic retry.
+    pub async fn resolve_reviewed_saturation(&self, repo: &InboxRepository, pool: &PgPool,
+        command: SaturationResolutionCommand) -> Result<MaintenanceSeal, RecoveryError>
+    {
+        if repo.consumer() != "identity" { return Err(RecoveryError::InvalidEvidence); }
+        if repo.scope() != self.scope { return Err(RecoveryError::Inbox(InboxError::ScopeMismatch)); }
+        if command.review_id == [0;16] || command.fence_id == [0;16]
+            || command.generation == 0 || command.generation > i64::MAX as u64
+            || command.cursor > i64::MAX as u64
+        {
+            return Err(RecoveryError::Inbox(InboxError::InvalidTerminalDecision));
+        }
+        let status = repo.inspect_resolution(pool, self.pin.values()).await.map_err(RecoveryError::Inbox)?;
+        match status {
+            ResolutionStatus::Resolved { generation, cursor, source_high, review_id, fence_id }
+                if generation == command.generation && cursor == command.cursor =>
+            {
+                if review_id != command_uuid(&command.review_id) || fence_id != command_uuid(&command.fence_id) {
+                    return Err(RecoveryError::Inbox(InboxError::Collision));
+                }
+                // Database-only uncertain-commit reconciliation. No broker
+                // access or mutation is needed to observe the prior commit.
+                return Ok(MaintenanceSeal::AlreadyCommitted { source_high });
+            }
+            ResolutionStatus::Unsealed { generation, cursor }
+                if generation == command.generation && cursor == command.cursor => (),
+            _ => return Err(RecoveryError::Inbox(InboxError::TerminalConflict)),
+        }
+        let drained = self.inspect_drain().await?;
+        if !drained.is_drained() || drained.advisory_high != command.cursor {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        let review = self.revalidate_saturation_review(repo, pool, command.review_id).await?;
+        if review != (SaturationReview::EvidenceComplete {
+            generation: command.generation, cursor: command.cursor, source_high: drained.source_high,
+        }) || self.inspect_drain().await? != drained {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        let receipt = repo.resolve_saturation_and_seal(pool, command, self.pin.values())
+            .await.map_err(RecoveryError::Inbox)?;
+        Ok(MaintenanceSeal::Committed(receipt))
     }
 
     async fn collect_saturation_review(&self, repo: &InboxRepository, pool: &PgPool)
