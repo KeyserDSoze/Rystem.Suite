@@ -237,6 +237,15 @@ pub enum MaintenanceHoldStatus {
     Held { generation:u64, opened_generation:u64, hold_id:String },
 }
 
+/// Receipt for a named maintenance request, not authority to release
+/// a different current hold or any external broker barrier.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub enum MaintenanceReceipt {
+    Absent,
+    Open { opened_generation:u64, current_generation:u64 },
+    Released { opened_generation:u64, released_generation:u64 },
+}
+
 pub type EffectFuture<'a> = Pin<Box<dyn Future<Output = Result<(), InboxError>> + Send + 'a>>;
 
 /// A trusted caller supplies a DB-local handler and authenticated pool.
@@ -715,6 +724,60 @@ impl InboxRepository {
         };
         tx.commit().await.map_err(|_| InboxError::Storage)?;
         Ok(status)
+    }
+
+    /// Database-only reconciliation of an explicit hold reference. Both
+    /// opening and release must match their current or retired boundaries.
+    pub async fn inspect_maintenance_receipt(&self,pool:&PgPool,hold_id:[u8;16],pin:[&str;3])
+        ->Result<MaintenanceReceipt,InboxError>
+    {
+        if hold_id==[0;16] { return Err(InboxError::InvalidTerminalDecision); }
+        let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let row:Option<(i64,Option<i64>,Option<i64>,bool,bool,bool)>=sqlx::query_as(
+            "SELECT c.generation,h.generation,r.generation,
+                coalesce(c.maintenance_hold_id=$6::uuid,false),
+                CASE WHEN h.hold_id IS NULL THEN true ELSE coalesce(
+                    h.generation>0 AND h.generation<=c.generation AND (
+                      (h.generation=c.generation AND h.events_created=c.events_created
+                        AND h.exhaustion_created=c.exhaustion_created AND h.consumer_created=c.consumer_created)
+                      OR EXISTS (SELECT 1 FROM identity.recovery_retired t
+                        WHERE t.organization_id=c.organization_id AND t.consumer=c.consumer
+                          AND t.generation=h.generation AND t.generation<c.generation
+                          AND t.events_created=h.events_created AND t.exhaustion_created=h.exhaustion_created
+                          AND t.consumer_created=h.consumer_created AND t.pruned_through=t.last_advisory)
+                    ),false) END,
+                CASE WHEN r.hold_id IS NULL THEN true ELSE coalesce(
+                    r.generation>=h.generation AND r.generation<=c.generation AND (
+                      (r.generation=c.generation AND r.events_created=c.events_created
+                        AND r.exhaustion_created=c.exhaustion_created AND r.consumer_created=c.consumer_created)
+                      OR EXISTS (SELECT 1 FROM identity.recovery_retired t
+                        WHERE t.organization_id=c.organization_id AND t.consumer=c.consumer
+                          AND t.generation=r.generation AND t.generation<c.generation
+                          AND t.events_created=r.events_created AND t.exhaustion_created=r.exhaustion_created
+                          AND t.consumer_created=r.consumer_created AND t.pruned_through=t.last_advisory)
+                    ),false) END
+             FROM identity.recovery_checkpoint c
+             LEFT JOIN identity.maintenance_hold h ON h.organization_id=c.organization_id
+                AND h.consumer=c.consumer AND h.hold_id=$6::uuid
+             LEFT JOIN identity.maintenance_release r ON r.organization_id=c.organization_id
+                AND r.consumer=c.consumer AND r.hold_id=$6::uuid
+             WHERE c.organization_id=$1::uuid AND c.consumer=$2
+                AND c.events_created=$3 AND c.exhaustion_created=$4 AND c.consumer_created=$5",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(pin[0]).bind(pin[1]).bind(pin[2])
+            .bind(uuid(&hold_id)).fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
+        let (generation,opened,released,active,opening_valid,release_valid)=row.ok_or(InboxError::TerminalConflict)?;
+        if generation<=0 || !opening_valid || !release_valid { return Err(InboxError::TerminalConflict); }
+        let result=match (opened,released,active) {
+            (None,None,false)=>MaintenanceReceipt::Absent,
+            (Some(opened),None,true) if opened>0 && opened<=generation =>
+                MaintenanceReceipt::Open{opened_generation:opened as u64,current_generation:generation as u64},
+            (Some(opened),Some(released),false) if opened>0 && released>=opened && released<=generation =>
+                MaintenanceReceipt::Released{opened_generation:opened as u64,released_generation:released as u64},
+            _=>return Err(InboxError::TerminalConflict),
+        };
+        tx.commit().await.map_err(|_|InboxError::Storage)?;
+        Ok(result)
     }
 
     /// Observe the exact current pinned hold, including a sealed generation.
