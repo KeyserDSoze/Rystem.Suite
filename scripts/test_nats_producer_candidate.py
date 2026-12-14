@@ -391,6 +391,12 @@ def admitted_producer_contract(port, fixture, pg_port, workspace, command, suffi
         assert info["state"]["messages"] == 2 and info["state"]["last_seq"] == 2
         assert admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["state"]["messages"] == 0
     print(f"Real admitted Rust publication contract {test} verified.")
+    if suffix == "a":
+        subprocess.run([*command, "real_maintenance_lifecycle"],
+                       cwd=workspace, check=True, timeout=120,
+                       env={**os.environ, "RSUITE_RECOVERY_PIN_A": json.dumps(pin),
+                            "RSUITE_NATS_FIXTURE_PORT": str(port), "RSUITE_INBOX_FIXTURE_PORT": pg_port})
+
 
 
 

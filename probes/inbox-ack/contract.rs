@@ -804,3 +804,40 @@ async fn real_admission_cancellation_fences_late_publish() {
     assert_eq!(durable, (2, true));
     assert_eq!(state(&owner).await, (0, 0));
 }
+
+
+// Separate admitted fixture has two retained events and a latched saturation.
+#[tokio::test]
+async fn real_maintenance_lifecycle() {
+    use recovery::{ScopedRecovery, RecoveryError};
+    let nats = std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
+    let pg = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
+    let a = scope(2);
+    let owner = pool(pg, "admission_a").await;
+    let repo = InboxRepository::new(a, "identity").unwrap();
+    let recovery = ScopedRecovery::new(connect(nats, "recovery-a").await, a, recovery_pin("a")).unwrap();
+    let initial = recovery.inspect_drain().await.unwrap();
+    assert_eq!((initial.source_high, initial.source_messages, initial.advisory_high), (2, 2, 0));
+    assert_eq!(initial.pending, 2);
+    assert!(!initial.is_drained());
+    let mut consumer = ScopedConsumer::new(connect(nats, "consumer-a").await, a);
+    let first = next(&mut consumer).await;
+    assert_eq!(first.stream_sequence(), 1);
+    let in_flight = recovery.inspect_drain().await.unwrap();
+    assert_eq!(in_flight.ack_pending, 1);
+    assert!(!in_flight.is_drained());
+    commit_delivery(&repo, &owner, first, effect).await.unwrap().acknowledge().await.unwrap();
+    let second = next(&mut consumer).await;
+    assert_eq!(second.stream_sequence(), 2);
+    commit_delivery(&repo, &owner, second, effect).await.unwrap().acknowledge().await.unwrap();
+    assert!(consumer.pull().await.unwrap().is_none());
+    drop(consumer);
+    let drained = recovery.inspect_drain().await.unwrap();
+    assert!(drained.is_drained());
+    assert_eq!((drained.source_high, drained.delivered, drained.ack_floor), (2, 2, 2));
+    assert_eq!(recovery.inspect_drain().await.unwrap(), drained);
+    let wrong = ScopedRecovery::new(connect(nats, "recovery-a").await, a,
+        recovery::Incarnation::new("2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z", "2026-01-01T00:00:02Z").unwrap()).unwrap();
+    assert_eq!(wrong.inspect_drain().await.unwrap_err(), RecoveryError::IncarnationMismatch);
+    assert_eq!(state(&owner).await, (2, 2));
+}
