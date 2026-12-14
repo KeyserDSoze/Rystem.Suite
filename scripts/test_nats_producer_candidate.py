@@ -699,15 +699,21 @@ def outbox_admission_contract(port, fixture, pg_port, workspace, command):
     fixture.sql(database, (ROOT / "probes/inbox-ack/outbox_completion.sql").read_text())
     fixture.sql(database, "CREATE TABLE identity.outbox_domain_effect(applied integer NOT NULL); INSERT INTO identity.outbox_domain_effect VALUES(0);")
 
-    def phase(name):
+    def phase(name, observed_pin=pin):
         subprocess.run([*command, "real_outbox_admission_completion_recovery"],
                        cwd=workspace, check=True, timeout=120,
-                       env={**os.environ, "RSUITE_RECOVERY_PIN_A": json.dumps(pin),
+                       env={**os.environ, "RSUITE_RECOVERY_PIN_A": json.dumps(observed_pin),
                             "RSUITE_OUTBOX_ADMISSION_PHASE": name,
                             "RSUITE_NATS_FIXTURE_PORT": str(port),
                             "RSUITE_INBOX_FIXTURE_PORT": pg_port})
 
     phase("send")
+    args = ",".join(f"'{value}'" for value in pin)
+    rollback = ("BEGIN; SELECT identity.complete_outbox_from_confirmed_admission("
+                "o.organization_id,o.event_id,o.frame,o.generation,1,1," + args +
+                ") FROM identity.event_outbox o; ROLLBACK;")
+    assert fixture.sql(database, rollback) == "t"
+    assert fixture.sql(database, "SELECT count(*) FROM identity.outbox_admission_completion;") == "0"
     assert fixture.sql(database, "SELECT state,generation FROM identity.event_outbox;") == "leased|1"
     fixture.sql(database, "UPDATE identity.event_outbox SET lease_until=clock_timestamp()-interval '1 second';")
     phase("complete")
@@ -721,9 +727,16 @@ def outbox_admission_contract(port, fixture, pg_port, workspace, command):
     rotate_drained_held_fixture(fixture, database, pin, fresh)
     fixture.sql(database, "UPDATE identity.event_outbox SET lease_until=clock_timestamp()-interval '1 second' WHERE state='leased';")
     phase("retired-complete")
+    assert fixture.sql(database, "SELECT count(*) FROM identity.outbox_admission_completion;") == "2"
+    for operation in ("UPDATE identity.outbox_admission_completion SET lease_generation=lease_generation",
+                      "DELETE FROM identity.outbox_admission_completion",
+                      "TRUNCATE identity.outbox_admission_completion"):
+        fixture.sql(database, operation + ";", fail="55000")
     with connection(port, "admin-a", "fixture-admin-a") as admin:
         assert admin.api("STREAM.INFO")["state"]["last_seq"] == 0
         assert admin.api("STREAM.INFO")["state"]["messages"] == 0
+    phase("ordinary", fresh)
+    assert fixture.sql(database, "SELECT count(*) FROM identity.outbox_admission_completion;") == "2"
 
 
 def check_held_attribution_diagnostic(fixture, database, pin):
