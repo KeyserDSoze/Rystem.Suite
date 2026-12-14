@@ -2338,7 +2338,7 @@ async fn real_outbox_admission_completion_recovery() {
             assert!(outbox.claim_for_recovery(&owner,30).await.unwrap().is_none());
         }
         "relay"=>{
-            use recovery::{OutboxRelayError,FirstPublicationTickError};
+            use recovery::{OutboxRelayError,FirstPublicationTickError,RelayTick,RelayTickError};
             let fresh_event=event(a,230);
             let uncertain=event(a,229);
             let confirmed=event(a,228);
@@ -2384,6 +2384,7 @@ async fn real_outbox_admission_completion_recovery() {
             let foreign=OutboxRepository::new(scope(3)).unwrap();
             assert_eq!(recovery.publish_next_outbox_once(&foreign,&inbox,&owner,&mut producer,30).await.unwrap_err(),
                 FirstPublicationTickError::ScopeMismatch);
+            assert_eq!(recovery.relay_tick(&foreign,&inbox,&owner,&mut producer,30).await.unwrap_err(),RelayTickError::ScopeMismatch);
             // Maintenance is a no-claim observation, not an expired lease.
             let mut hold=owner.begin().await.unwrap();
             sqlx::query("UPDATE identity.recovery_checkpoint SET sealed=true")
@@ -2393,10 +2394,10 @@ async fn real_outbox_admission_completion_recovery() {
                 .bind(pin[0]).bind(pin[1]).bind(pin[2]).fetch_one(&mut *hold).await.unwrap();
             assert_eq!(count,0);
             hold.rollback().await.unwrap();
-            assert_eq!(recovery.publish_next_outbox_once(&outbox,&inbox,&owner,&mut producer,300).await.unwrap(),Some(3));
+            assert_eq!(recovery.relay_tick(&outbox,&inbox,&owner,&mut producer,300).await.unwrap(),RelayTick::Published{sequence:3});
             let link=inspect_admission_completion(&owner,&fresh_event).await.unwrap().unwrap();
             assert_eq!((link.lease_generation,link.admission_generation,link.source_sequence),(1,2,3));
-            assert!(recovery.publish_next_outbox_once(&outbox,&inbox,&owner,&mut producer,30).await.unwrap().is_none());
+            assert_eq!(recovery.relay_tick(&outbox,&inbox,&owner,&mut producer,30).await.unwrap(),RelayTick::Idle);
             let mut tx=owner.begin().await.unwrap();
             outbox.enqueue(&mut tx,&confirmed).await.unwrap();
             tx.commit().await.unwrap();
@@ -2433,15 +2434,16 @@ async fn real_outbox_admission_completion_recovery() {
             // untouched row are all ineligible for a recovery-only claim.
             sqlx::query("UPDATE identity.event_outbox SET lease_until=clock_timestamp()-interval '1 second'
                 WHERE state='leased'").execute(&owner).await.unwrap();
-            let (left,right)=tokio::join!(recover_next_confirmed(&outbox,&owner,30),
-                recover_next_confirmed(&outbox,&owner,30));
-            let recovered=match (left.unwrap(),right.unwrap()) {
-                (Some(receipt),None)|(None,Some(receipt))=>receipt,
-                _=>panic!("one confirmed event must complete once"),
+            // Even while a new send is blocked, one confirmed event can
+            // complete. No second action may follow that recovery tick.
+            let recovered=match recovery.relay_tick(&outbox,&inbox,&owner,&mut producer,30).await.unwrap() {
+                RelayTick::Recovered(receipt)=>receipt,
+                _=>panic!("recovery must take precedence"),
             };
             assert_eq!((recovered.lease_generation,recovered.admission_generation,recovered.source_sequence),(2,2,4));
             assert_eq!(recover_claimed_admission(&owner,&confirmed_claim).await.unwrap_err(),AdmissionCompletionError::LeaseLost);
             assert!(recover_next_confirmed(&outbox,&owner,30).await.unwrap().is_none());
+            assert_eq!(recovery.relay_tick(&outbox,&inbox,&owner,&mut producer,30).await.unwrap(),RelayTick::Idle);
             assert!(outbox.inspect_publication(&owner,&unproven).await.unwrap().is_none());
             assert!(outbox.inspect_publication(&owner,&uncertain).await.unwrap().is_none());
         }

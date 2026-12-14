@@ -107,3 +107,12 @@ class OutboxAdmissionBoundary(unittest.TestCase):
         claim = source.split("CREATE FUNCTION identity.claim_unproven_outbox(", 1)[1]
         self.assertIn("identity.event_inbox", claim)
         self.assertIn("identity.event_quarantine", claim)
+
+    def test_relay_tick_recovers_before_first_send(self):
+        source = (ROOT / "probes/inbox-ack/recovery.rs").read_text(encoding="utf-8")
+        body = source.split("pub async fn relay_tick(", 1)[1]
+        body = body.split("\n    }", 1)[0]
+        self.assertLess(body.index("outbox.scope()"), body.index("recover_next_confirmed("))
+        self.assertLess(body.index("recover_next_confirmed("), body.index("return Ok(RelayTick::Recovered"))
+        self.assertLess(body.index("return Ok(RelayTick::Recovered"), body.index("self.publish_next_outbox_once("))
+        self.assertNotRegex(body, r"\b(loop|while|release|publish_expected)\b")
