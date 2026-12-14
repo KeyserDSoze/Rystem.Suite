@@ -1138,7 +1138,7 @@ impl ScopedRecovery {
     }
 
     async fn pending_replay_evidence(&self,repo:&InboxRepository,pool:&PgPool,command:PendingReplayCommand)
-        ->Result<EventEnvelope,RecoveryError>
+        ->Result<(EventEnvelope,u64),RecoveryError>
     {
         if repo.consumer()!="identity" { return Err(RecoveryError::InvalidEvidence); }
         if repo.scope()!=self.scope { return Err(RecoveryError::Inbox(InboxError::ScopeMismatch)); }
@@ -1177,7 +1177,11 @@ impl ScopedRecovery {
             || repo.pending_admission(pool,&event,self.pin.values()).await.map_err(RecoveryError::Inbox)?!=sequence {
             return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
         }
-        Ok(event)
+        if repo.inspect_replay_intent(pool,&event,command.hold,sequence,self.pin.values())
+            .await.map_err(RecoveryError::Inbox)? {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        Ok((event,blockers.cursor))
     }
 
     /// Explicit same-frame replay only. The trusted operator must keep
@@ -1186,7 +1190,12 @@ impl ScopedRecovery {
     pub async fn replay_held_pending(&self,repo:&InboxRepository,pool:&PgPool,producer:&mut ScopedProducer,
         command:PendingReplayCommand)->Result<u64,RecoveryError>
     {
-        let event=self.pending_replay_evidence(repo,pool,command).await?;
+        let (event,cursor)=self.pending_replay_evidence(repo,pool,command).await?;
+        self.verify_incarnation().await?;
+        repo.authorize_pending_replay(pool,&event,command.hold,cursor,command.sequence,self.pin.values())
+            .await.map_err(RecoveryError::Inbox)?;
+        // A failure from now on leaves the one-shot intent intact. A new
+        // replay is not permitted merely because source evidence is absent.
         self.verify_incarnation().await?;
         producer.publish_expected(&event,command.sequence).await.map_err(|_|RecoveryError::Unavailable)?;
         self.confirm_retained_publication(repo,pool,&event,command.sequence).await

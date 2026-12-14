@@ -1361,6 +1361,77 @@ impl InboxRepository {
         Ok(sequence)
     }
 
+    /// Commit an exact one-shot replay intent before the external send.
+    /// This is not evidence that the broker received anything.
+    pub async fn authorize_pending_replay(&self,pool:&PgPool,envelope:&EventEnvelope,
+        hold:MaintenanceHoldCommand,cursor:u64,sequence:u64,pin:[&str;3])->Result<(),InboxError>
+    {
+        if hold.hold_id==[0;16] || hold.generation==0 || sequence==0 {
+            return Err(InboxError::InvalidTerminalDecision);
+        }
+        let bounded=|n:u64|i64::try_from(n).map_err(|_|InboxError::InvalidTerminalDecision);
+        let frame=envelope.encode();
+        let event=self.validate_frame(&envelope.subject(),&frame)?;
+        let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let status:String=sqlx::query_scalar(
+            "SELECT identity.authorize_pending_replay($1::uuid,$2,$3::uuid,$4,$5,$6,$7::uuid,$8,$9,$10,$11)",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(uuid(&hold.hold_id))
+            .bind(bounded(hold.generation)?).bind(bounded(cursor)?).bind(bounded(sequence)?)
+            .bind(uuid(event.id().as_bytes())).bind(&frame).bind(pin[0]).bind(pin[1]).bind(pin[2])
+            .fetch_one(&mut *tx).await.map_err(registration_error)?;
+        if status!="authorized" { return Err(InboxError::Storage); }
+        tx.commit().await.map_err(|_|InboxError::Storage)?;
+        Ok(())
+    }
+
+    /// Exact database-only current-generation intent. Remains observable
+    /// after finalization; absence never proves that no send took place.
+    pub async fn inspect_replay_intent(&self,pool:&PgPool,envelope:&EventEnvelope,
+        hold:MaintenanceHoldCommand,sequence:u64,pin:[&str;3])->Result<bool,InboxError>
+    {
+        if hold.hold_id==[0;16] || hold.generation==0 || sequence==0 {
+            return Err(InboxError::InvalidTerminalDecision);
+        }
+        let generation=i64::try_from(hold.generation).map_err(|_|InboxError::InvalidTerminalDecision)?;
+        let sequence=i64::try_from(sequence).map_err(|_|InboxError::InvalidTerminalDecision)?;
+        let frame=envelope.encode();
+        let event=self.validate_frame(&envelope.subject(),&frame)?;
+        let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let row:Option<(Option<String>,Option<String>,Option<Vec<u8>>,bool)>=sqlx::query_as(
+            "SELECT i.hold_id::text,i.event_id::text,i.frame,
+                CASE WHEN i.source_sequence IS NULL THEN true ELSE coalesce(
+                    i.events_created=c.events_created AND i.exhaustion_created=c.exhaustion_created
+                    AND i.consumer_created=c.consumer_created AND i.cursor<=c.last_advisory
+                    AND h.generation<=c.generation,false) END
+             FROM identity.recovery_checkpoint c
+             JOIN r_suite.organization_identity m ON m.singleton AND m.organization_id=c.organization_id
+             LEFT JOIN identity.pending_replay_intent i ON i.organization_id=c.organization_id
+                AND i.consumer=c.consumer AND i.generation=c.generation AND i.source_sequence=$7
+             LEFT JOIN identity.maintenance_hold h ON h.organization_id=i.organization_id
+                AND h.consumer=i.consumer AND h.hold_id=i.hold_id
+             WHERE c.organization_id=$1::uuid AND c.consumer=$2
+                AND c.events_created=$3 AND c.exhaustion_created=$4 AND c.consumer_created=$5
+                AND c.generation=$6",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(pin[0]).bind(pin[1]).bind(pin[2])
+            .bind(generation).bind(sequence).fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
+        let (stored_hold,stored_id,stored_frame,valid)=row.ok_or(InboxError::TerminalConflict)?;
+        if !valid { return Err(InboxError::TerminalConflict); }
+        let exists=match (stored_hold,stored_id,stored_frame) {
+            (None,None,None)=>false,
+            (Some(h),Some(id),Some(f))=>{
+                if h!=uuid(&hold.hold_id) || id!=uuid(event.id().as_bytes()) || f!=frame {
+                    return Err(InboxError::Collision);
+                }
+                true
+            }
+            _=>return Err(InboxError::TerminalConflict),
+        };
+        tx.commit().await.map_err(|_|InboxError::Storage)?;
+        Ok(exists)
+    }
+
     /// Read one durable reservation from an active enrolled generation.
     /// None means an enrolled empty slot, never a missing checkpoint.
     pub async fn load_pending_admission(

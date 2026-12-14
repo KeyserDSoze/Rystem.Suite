@@ -2012,3 +2012,19 @@ advisory beyond the cursor with no retained advisory suffix is eligible.
 Readiness does not clear a latch, advance the cursor, create an advisory,
 seal or authorize rotation. No production dependencies, migrations or
 ACLs are changed.
+
+
+## One-shot durable replay intent (#283–284)
+
+Before any explicit replay send, the owner-only candidate transaction locks
+the exact checkpoint, checks the hold, cursor, original pending tuple, pins,
+absence of other blockers and the exact missing terminal receipt under the
+event key lock. It commits one immutable replay intent per generation and
+source position, bound to the hold and original frame. Any prior intent or
+finalization denies a second authorization. The intent is not proof of send:
+a failed or uncertain intent/transport response preserves pending state,
+and subsequent absence does not authorize another replay.
+
+The exact current-generation intent can be inspected without broker access,
+including after finalization, with foreign pools, stale pins and collisions
+refused. No repair, repeat authorization or production enrollment is added.

@@ -1455,3 +1455,89 @@ BEGIN
 END;
 $body$;
 REVOKE ALL ON FUNCTION identity.cancel_fenced_admission(uuid,text,uuid,bytea,bigint,uuid,bytea,text,text,text) FROM PUBLIC;
+
+
+-- One explicit replay intent per reserved generation/position. A commit
+-- does not imply a broker send occurred, succeeded or may be repeated.
+CREATE TABLE identity.pending_replay_intent (
+    organization_id uuid NOT NULL,
+    consumer text COLLATE "C" NOT NULL,
+    generation bigint NOT NULL CHECK (generation>0),
+    source_sequence bigint NOT NULL CHECK (source_sequence>0),
+    cursor bigint NOT NULL CHECK (cursor>=0),
+    hold_id uuid NOT NULL,
+    event_id uuid NOT NULL CHECK (event_id<>'00000000-0000-0000-0000-000000000000'),
+    frame bytea NOT NULL CHECK (octet_length(frame) BETWEEN 53 AND 65636
+        AND substring(frame FROM 1 FOR 4)=decode('52534501','hex')
+        AND substring(frame FROM 5 FOR 16)=uuid_send(event_id)
+        AND substring(frame FROM 21 FOR 16)=uuid_send(organization_id)
+        AND substring(frame FROM 37 FOR 1)=decode('01','hex')),
+    events_created text NOT NULL,
+    exhaustion_created text NOT NULL,
+    consumer_created text NOT NULL,
+    authorized_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (organization_id,consumer,generation,source_sequence),
+    FOREIGN KEY (organization_id,consumer,hold_id)
+        REFERENCES identity.maintenance_hold(organization_id,consumer,hold_id)
+);
+REVOKE ALL ON identity.pending_replay_intent FROM PUBLIC;
+CREATE TRIGGER pending_replay_intent_append_only
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON identity.pending_replay_intent
+    FOR EACH STATEMENT EXECUTE FUNCTION identity.reject_recovery_review_mutation();
+
+-- Caller independently fences other producers/topology and checks stable
+-- broker capacity/unallocated position. SQL rechecks only durable state.
+CREATE FUNCTION identity.authorize_pending_replay(
+    p_org uuid,p_consumer text,p_hold uuid,p_generation bigint,p_cursor bigint,
+    p_sequence bigint,p_event uuid,p_frame bytea,p_events text,p_exhaustion text,p_durable text
+) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    c identity.recovery_checkpoint%ROWTYPE;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'replay intent requires read committed' USING ERRCODE='25000';
+    END IF;
+    IF p_hold IS NULL OR p_hold='00000000-0000-0000-0000-000000000000'
+       OR p_generation IS NULL OR p_generation<1 OR p_cursor IS NULL OR p_cursor<0
+       OR p_sequence IS NULL OR p_sequence<1 OR p_event IS NULL OR p_frame IS NULL THEN
+        RAISE EXCEPTION 'invalid replay reference' USING ERRCODE='23514';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity
+                   WHERE singleton AND organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign recovery scope' USING ERRCODE='23503';
+    END IF;
+    SELECT q.* INTO c FROM identity.recovery_checkpoint q
+        WHERE q.organization_id=p_org AND q.consumer=p_consumer FOR UPDATE;
+    IF NOT FOUND OR c.sealed OR c.generation IS DISTINCT FROM p_generation
+       OR c.last_advisory IS DISTINCT FROM p_cursor
+       OR c.maintenance_hold_id IS DISTINCT FROM p_hold
+       OR c.admission_sequence IS DISTINCT FROM p_sequence
+       OR c.admission_event IS DISTINCT FROM p_event OR c.admission_frame IS DISTINCT FROM p_frame
+       OR c.events_created IS DISTINCT FROM p_events
+       OR c.exhaustion_created IS DISTINCT FROM p_exhaustion
+       OR c.consumer_created IS DISTINCT FROM p_durable
+       OR NOT identity.maintenance_openings_consistent(p_org,p_consumer,c.maintenance_hold_id)
+       OR identity.recovery_activation_pending(p_org,p_consumer,c.generation)
+       OR EXISTS (SELECT 1 FROM identity.recovery_incident i WHERE i.organization_id=p_org
+                    AND i.consumer=p_consumer AND i.generation=c.generation) THEN
+        RAISE EXCEPTION 'replay checkpoint mismatch' USING ERRCODE='55000';
+    END IF;
+    IF EXISTS (SELECT 1 FROM identity.pending_replay_intent i WHERE i.organization_id=p_org
+        AND i.consumer=p_consumer AND i.generation=p_generation AND i.source_sequence=p_sequence)
+       OR EXISTS (SELECT 1 FROM identity.admission_confirmation i WHERE i.organization_id=p_org
+        AND i.consumer=p_consumer AND i.generation=p_generation AND i.source_sequence=p_sequence)
+       OR EXISTS (SELECT 1 FROM identity.admission_cancellation i WHERE i.organization_id=p_org
+        AND i.consumer=p_consumer AND i.generation=p_generation AND i.source_sequence=p_sequence) THEN
+        RAISE EXCEPTION 'replay already authorized or finalized' USING ERRCODE='55000';
+    END IF;
+    IF identity.reconcile_inbox(p_org,p_consumer,p_event,p_frame,p_sequence) IS DISTINCT FROM 'missing' THEN
+        RAISE EXCEPTION 'terminal receipt blocks replay' USING ERRCODE='55000';
+    END IF;
+    INSERT INTO identity.pending_replay_intent(organization_id,consumer,generation,source_sequence,cursor,
+        hold_id,event_id,frame,events_created,exhaustion_created,consumer_created)
+    VALUES(p_org,p_consumer,p_generation,p_sequence,p_cursor,p_hold,p_event,p_frame,p_events,p_exhaustion,p_durable);
+    RETURN 'authorized';
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.authorize_pending_replay(uuid,text,uuid,bigint,bigint,bigint,uuid,bytea,text,text,text) FROM PUBLIC;
