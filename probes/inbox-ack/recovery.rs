@@ -1,6 +1,6 @@
 //! Isolated read-only broker recovery; fixed reviewed stream incarnation.
 use crate::producer::ScopedProducer;
-use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason, ReviewDisposition, SaturationResolutionCommand, CommittedSealReceipt, CommittedRotationReceipt, ResolutionStatus, ActivationDisposition, MaintenanceHoldCommand, MaintenanceHoldStatus, MaintenanceDisposition, GapSealCommand, GapRangeSealCommand, MixedGapSlot, SealDisposition, ReplayIntentStatus, ReviewedRotation, RotationRecoveryStatus, ActivationStatus};
+use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason, ReviewDisposition, SaturationResolutionCommand, CommittedSealReceipt, CommittedRotationReceipt, ResolutionStatus, ActivationDisposition, MaintenanceHoldCommand, MaintenanceHoldStatus, MaintenanceDisposition, GapSealCommand, GapRangeSealCommand, MixedGapSlot, MixedGapProgressState, MixedGapProgressSlot, SealDisposition, ReplayIntentStatus, ReviewedRotation, RotationRecoveryStatus, ActivationStatus};
 use async_nats::{Client, Request};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use r_suite_messaging::{Application, EventEnvelope, EventScope};
@@ -212,6 +212,7 @@ pub enum GapRangeRetirementReadiness {
     HoldRequired,
     DurableBlocker,
     RetainedAdvisories,
+    CleanupObservationsPending { remaining:usize },
     BrokerNotDrained,
     EvidenceReady { generation:u64,cursor:u64,source_high:u64,missing_advisory_high:u64 },
 }
@@ -802,6 +803,21 @@ impl ScopedRecovery {
             || suffix.high!=command.missing_advisory_high {
             return Err(RecoveryError::InvalidEvidence);
         }
+        let progress=repo.inspect_mixed_gap_progress(pool,command,self.pin.values(),false)
+            .await.map_err(RecoveryError::Inbox)?;
+        if let Some(ref progress)=progress {
+            if progress.state!=MixedGapProgressState::Held || progress.slots.len()!=suffix.entries.len() {
+                return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+            }
+            for (slot,entry) in progress.slots.iter().zip(&suffix.entries) {
+                match (slot,entry) {
+                    (_,GapSuffixEntry::Missing{..})=>(),
+                    (MixedGapProgressSlot::Retained{source_sequence:original,observed_absent:false},
+                        GapSuffixEntry::Retained{source_sequence,..}) if original==source_sequence=>(),
+                    _=>return Err(RecoveryError::InvalidEvidence),
+                }
+            }
+        }
         if suffix.entries.iter().any(|entry|matches!(entry,GapSuffixEntry::Retained{..})) {
             return Ok(GapRangeRetirementReadiness::RetainedAdvisories);
         }
@@ -819,10 +835,16 @@ impl ScopedRecovery {
             || self.inspect_drain().await?!=drain
             || self.inspect_incidents(repo,pool).await?!=incident
             || repo.inspect_admission_blockers(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?!=blockers
-            || repo.inspect_maintenance_hold(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?!=hold {
+            || repo.inspect_maintenance_hold(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?!=hold
+            || repo.inspect_mixed_gap_progress(pool,command,self.pin.values(),false).await.map_err(RecoveryError::Inbox)?!=progress {
             return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
         }
         if !drain.is_drained() { return Ok(GapRangeRetirementReadiness::BrokerNotDrained); }
+        if let Some(progress)=progress {
+            if progress.source_high!=source_high { return Err(RecoveryError::InvalidEvidence); }
+            let remaining=progress.remaining_observations();
+            if remaining>0 { return Ok(GapRangeRetirementReadiness::CleanupObservationsPending{remaining}); }
+        }
         Ok(GapRangeRetirementReadiness::EvidenceReady{generation,cursor:blockers.cursor,source_high,
             missing_advisory_high:suffix.high})
     }

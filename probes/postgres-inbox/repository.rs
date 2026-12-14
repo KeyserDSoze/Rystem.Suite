@@ -139,6 +139,32 @@ pub enum MixedGapSlot {
     Retained { source_sequence:u64, advisory:Vec<u8> },
 }
 
+/// A database-only observation; never permission to delete or seal.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum MixedGapProgressState { Held, Sealed, Retired }
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum MixedGapProgressSlot {
+    Missing,
+    Retained { source_sequence:u64, observed_absent:bool },
+}
+
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct MixedGapProgress {
+    pub generation:u64,
+    pub cursor:u64,
+    pub high:u64,
+    pub source_high:u64,
+    pub state:MixedGapProgressState,
+    pub slots:Vec<MixedGapProgressSlot>,
+}
+
+impl MixedGapProgress {
+    pub fn remaining_observations(&self)->usize {
+        self.slots.iter().filter(|slot|matches!(slot,MixedGapProgressSlot::Retained{observed_absent:false,..})).count()
+    }
+}
+
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct GapResolutionReceipt {
     pub generation:u64,
@@ -717,6 +743,70 @@ impl InboxRepository {
         let result=match status.as_str() {
             "sealed"=>SealDisposition::Sealed,"duplicate"=>SealDisposition::Duplicate,
             _=>return Err(InboxError::Storage),
+        };
+        tx.commit().await.map_err(|_|InboxError::Storage)?;
+        Ok(result)
+    }
+
+    /// Observe the exact current or explicitly retired original boundary.
+    /// No current manifest is distinct from a stale or malformed reference.
+    pub async fn inspect_mixed_gap_progress(&self,pool:&PgPool,command:GapRangeSealCommand,
+        pin:[&str;3],retired:bool)->Result<Option<MixedGapProgress>,InboxError>
+    {
+        let (generation,cursor,high)=gap_range_command_bounds(command)?;
+        let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let row:Option<(Option<String>,Option<i64>,Vec<i64>,Vec<bool>)>=sqlx::query_as(
+            "WITH evidence AS MATERIALIZED (
+                SELECT CASE WHEN $12::boolean OR identity.mixed_gap_manifest_present($1::uuid,$2,$6)
+                    THEN identity.inspect_mixed_gap_progress($1::uuid,$2,$3::uuid,$4::uuid,$5::uuid,
+                        $6,$7,$8,$9,$10,$11,$12)
+                    ELSE NULL::json END AS p
+                FROM identity.recovery_checkpoint c
+                WHERE c.organization_id=$1::uuid AND c.consumer=$2
+                  AND ($12::boolean OR (c.generation=$6 AND c.last_advisory=$7
+                      AND c.events_created=$9 AND c.exhaustion_created=$10 AND c.consumer_created=$11))
+             )
+             SELECT p->>'state',(p->>'source_high')::bigint,
+                ARRAY(SELECT value::bigint FROM json_array_elements_text(p->'source_sequences')
+                    WITH ORDINALITY AS x(value,n) ORDER BY n),
+                ARRAY(SELECT value::boolean FROM json_array_elements_text(p->'observed_absent')
+                    WITH ORDINALITY AS x(value,n) ORDER BY n)
+             FROM evidence",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(uuid(&command.seal.review_id))
+            .bind(uuid(&command.seal.fence_id)).bind(uuid(&command.seal.hold.hold_id))
+            .bind(generation).bind(cursor).bind(high).bind(pin[0]).bind(pin[1]).bind(pin[2]).bind(retired)
+            .fetch_optional(&mut *tx).await.map_err(registration_error)?;
+        let (phase,source_high,sources,flags)=row.ok_or(InboxError::TerminalConflict)?;
+        let result=match (phase,source_high) {
+            (None,None) if !retired && sources.is_empty() && flags.is_empty()=>None,
+            (Some(phase),Some(source_high))=>{
+                let state=match phase.as_str() {
+                    "held" if !retired=>MixedGapProgressState::Held,
+                    "sealed" if !retired=>MixedGapProgressState::Sealed,
+                    "retired" if retired=>MixedGapProgressState::Retired,
+                    _=>return Err(InboxError::TerminalConflict),
+                };
+                if !(1..=32).contains(&source_high) || sources.len() as i64!=high-cursor
+                    || flags.len()!=sources.len() || sources.first()!=Some(&0) {
+                    return Err(InboxError::TerminalConflict);
+                }
+                let mut seen=std::collections::BTreeSet::new();
+                let mut slots=Vec::with_capacity(sources.len());
+                for (source,observed_absent) in sources.into_iter().zip(flags) {
+                    match source {
+                        0 if !observed_absent=>slots.push(MixedGapProgressSlot::Missing),
+                        n if (1..=source_high).contains(&n) && seen.insert(n)
+                            && (state==MixedGapProgressState::Held || observed_absent)=>
+                            slots.push(MixedGapProgressSlot::Retained{source_sequence:n as u64,observed_absent}),
+                        _=>return Err(InboxError::TerminalConflict),
+                    }
+                }
+                if seen.is_empty() { return Err(InboxError::TerminalConflict); }
+                Some(MixedGapProgress{generation:generation as u64,cursor:cursor as u64,high:high as u64,
+                    source_high:source_high as u64,state,slots})
+            }
+            _=>return Err(InboxError::TerminalConflict),
         };
         tx.commit().await.map_err(|_|InboxError::Storage)?;
         Ok(result)

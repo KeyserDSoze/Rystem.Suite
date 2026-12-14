@@ -2360,3 +2360,18 @@ then seals, rotates and reads historical progress after replacement.
 This models response loss and connection restart, not an actual
 process kill. Cross-system serialization is still an external
 operator responsibility. No production migration or ACL change.
+
+
+## Typed mixed progress and range readiness (#324–325)
+
+The Rust repository exposes a bounded typed current/retired manifest
+projection with original source indices and durable absence flags.
+Missing manifest, held, sealed and retired are distinct; scope, pin,
+exact references and receipt consistency are validated in the database
+and the returned slot shape is validated by the adapter. Range readiness
+does not report evidence-ready while any required mixed cleanup
+observation remains unrecorded, even if all broker positions are absent.
+The existing all-missing path without a mixed manifest is unchanged.
+An originally missing or already observed-absent slot becoming retained
+is rejected. The real fixture exercises the interval between a lost
+delete response and its eventual durable absence observation.
