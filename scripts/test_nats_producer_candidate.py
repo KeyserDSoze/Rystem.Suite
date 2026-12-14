@@ -3,6 +3,8 @@
 import argparse
 import json
 import os
+import re
+import socket
 from pathlib import Path
 import shutil
 import subprocess
@@ -11,7 +13,8 @@ import tempfile
 import time
 import tomllib
 
-from nats_events_contract import ORG_A, ORG_B, check_state, connection, create_stream, create_consumer, publish, pull, raw_request, PULL
+from nats_events_contract import (ORG_A, ORG_B, Client, check_state, connection, create_stream,
+                                  create_consumer, publish, pull, confirm_ack, raw_request, route, PULL)
 from nats_exhaustion_contract import setup as setup_exhaustion, expect_invalid
 from nats_recovery_maintenance import cleanup_committed, inspect_next, capacity_snapshot, observe_incident, admission_status
 from nats_exhaustion import ADVISORY, validate_advisory
@@ -21,11 +24,16 @@ from probe_webauthn import sha256
 from test_outbox_postgres_candidate import Fixture
 
 
-def start_broker(name):
+def start_broker(name, fence_directory=None):
+    if fence_directory is None:
+        mount = f"type=bind,source={ROOT / 'tests/fixtures/nats-events.conf'},target=/etc/nats/events.conf,readonly"
+        config = "/etc/nats/events.conf"
+    else:
+        mount = f"type=bind,source={fence_directory},target=/etc/nats-fence,readonly"
+        config = "/etc/nats-fence/events.conf"
     subprocess.run(["docker", "run", "-d", "--name", name,
-                    "-p", "127.0.0.1::4222",
-                    "--mount", f"type=bind,source={ROOT / 'tests/fixtures/nats-events.conf'},target=/etc/nats/events.conf,readonly",
-                    "nats:2.12.15-alpine", "-c", "/etc/nats/events.conf"], check=True)
+                    "-p", "127.0.0.1::4222", "--mount", mount,
+                    "nats:2.12.15-alpine", "-c", config], check=True)
     port = int(subprocess.check_output(["docker", "port", name, "4222/tcp"],
                                        text=True).strip().rsplit(":", 1)[1])
     for _ in range(30):
@@ -50,6 +58,138 @@ def wait_until(predicate, child=None, timeout=15):
             return
         time.sleep(0.1)
     raise AssertionError("crash fixture barrier timed out")
+
+
+def fixture_fence_config(original, phase):
+    """Transform only the reviewed disposable fixture, never a deployment."""
+    if (phase not in ("fenced", "fresh")
+            or not original.startswith("# Isolated integration fixture ONLY. Never deploy these credentials.")
+            or original.count("  TENANT_A {") != 1
+            or original.count("  TENANT_B {") != 1):
+        raise ValueError("unexpected fence fixture")
+    a, b = original.split("  TENANT_B {", 1)
+    names = re.findall(r"\buser:\s*([a-z0-9-]+),", a)
+    if sorted(names) != sorted(("admin-a", "producer-a", "consumer-a", "recovery-a", "maintenance-a")):
+        raise ValueError("unexpected fixture principals")
+    for role in ("producer", "consumer"):
+        user = role + "-a"
+        pattern = (r"^      \{user: " + user + r", password: fixture-" + user
+                   + r", permissions: \{\n(?:        [^\n]*\n)+      \}\},\n")
+        matches = list(re.finditer(pattern, a, flags=re.MULTILINE))
+        if len(matches) != 1:
+            raise ValueError("unexpected fixture worker permission block")
+        block = matches[0].group()
+        replacement = "" if phase == "fenced" else block.replace(user, user + "-v2")
+        a = a[:matches[0].start()] + replacement + a[matches[0].end():]
+    return a + "  TENANT_B {" + b
+
+
+def fixture_auth_denied(port, user, password):
+    """Require an explicit authentication refusal, not an outage/timeout."""
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        with sock.makefile("rb") as reader:
+            c = Client(sock, reader, user)
+            assert c.line().startswith(b"INFO ")
+            options = {"verbose": False, "pedantic": True, "headers": True,
+                       "user": user, "pass": password}
+            c.send(b"CONNECT " + json.dumps(options).encode() + b"\r\nPING\r\n")
+            response = c.line()
+            if response == b"PONG\r\n":
+                return False
+            if response.startswith(b"-ERR") and (b"authorization" in response.lower()
+                                                  or b"authentication" in response.lower()):
+                return True
+            raise AssertionError("unexpected authentication response")
+
+
+def revoked_live_connection(client):
+    """A timeout alone is not proof of revocation."""
+    try:
+        client.send(b"PING\r\n")
+        response = client.line()
+    except TimeoutError:
+        raise
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        return
+    except RuntimeError as error:
+        if str(error) == "invalid or closed fixture protocol":
+            return
+        raise
+    assert response.startswith(b"-ERR") and (b"authorization" in response.lower()
+                                             or b"authentication" in response.lower()), response
+
+
+def credential_fence_contract(name):
+    """Real disposable broker reload; does not establish a production fence."""
+    original = (ROOT / "tests/fixtures/nats-events.conf").read_text()
+    with tempfile.TemporaryDirectory(prefix="rsuite-fence-") as directory:
+        folder = Path(directory)
+        folder.chmod(0o755)
+        config = folder / "events.conf"
+        config.write_text(original)
+        try:
+            port = start_broker(name, folder)
+            with connection(port, "admin-a", "fixture-admin-a") as a, connection(
+                port, "admin-b", "fixture-admin-b"
+            ) as b, connection(port, "producer-a", "fixture-producer-a") as old_p, connection(
+                port, "consumer-a", "fixture-consumer-a"
+            ) as old_c:
+                for admin, org in ((a, ORG_A), (b, ORG_B)):
+                    create_stream(admin, org)
+                    create_consumer(admin, org)
+                publish(old_p, ORG_A, 238, b"before-fence", 1)
+                confirm_ack(old_c, pull(old_c, ORG_A, 238, b"before-fence", 1, 1))
+                def pins(admin):
+                    return (admin.api("STREAM.INFO")["created"],
+                            admin.request("$JS.API.CONSUMER.INFO.EVENTS.IDENTITY", b"")["created"])
+                original_pins = pins(a), pins(b)
+
+                def reload(phase):
+                    staged = folder / "events.next"
+                    staged.write_text(fixture_fence_config(original, phase))
+                    staged.replace(config)
+                    subprocess.run(["docker", "kill", "--signal=HUP", name], check=True,
+                                   stdout=subprocess.DEVNULL)
+
+                def old_denied():
+                    return all(fixture_auth_denied(port, user, "fixture-" + user)
+                               for user in ("producer-a", "consumer-a"))
+
+                reload("fenced")
+                wait_until(old_denied, timeout=15)
+                revoked_live_connection(old_p)
+                revoked_live_connection(old_c)
+                for user in ("producer-a-v2", "consumer-a-v2"):
+                    assert fixture_auth_denied(port, user, "fixture-" + user)
+                assert (pins(a), pins(b)) == original_pins
+                check_state(a, ORG_A, [(238, b"before-fence")])
+                with connection(port, "recovery-a", "fixture-recovery-a") as recovery:
+                    assert recovery.request("$JS.API.STREAM.INFO.EVENTS", b"")["created"] == original_pins[0][0]
+                with connection(port, "producer-b", "fixture-producer-b") as producer, connection(
+                    port, "consumer-b", "fixture-consumer-b"
+                ) as consumer:
+                    publish(producer, ORG_B, 239, b"unaffected-tenant", 1)
+                    confirm_ack(consumer, pull(consumer, ORG_B, 239, b"unaffected-tenant", 1, 1))
+
+                reload("fresh")
+                wait_until(lambda: all(not fixture_auth_denied(port, user, "fixture-" + user)
+                                      for user in ("producer-a-v2", "consumer-a-v2")), timeout=15)
+                assert old_denied()
+                with connection(port, "producer-a-v2", "fixture-producer-a-v2") as producer, connection(
+                    port, "consumer-a-v2", "fixture-consumer-a-v2"
+                ) as consumer:
+                    publish(producer, ORG_A, 240, b"fresh-credentials", 2)
+                    confirm_ack(consumer, pull(consumer, ORG_A, 240, b"fresh-credentials", 1, 2))
+                assert (pins(a), pins(b)) == original_pins
+                check_state(a, ORG_A, [(238, b"before-fence"), (240, b"fresh-credentials")])
+                check_state(b, ORG_B, [(239, b"unaffected-tenant")])
+            print("Isolated tenant credential revocation, old connections, fresh credentials and unaffected tenant verified.")
+        except (OSError, RuntimeError, AssertionError, ValueError, subprocess.CalledProcessError):
+            subprocess.run(["docker", "logs", name], check=False)
+            raise
+        finally:
+            subprocess.run(["docker", "rm", "-f", "-v", name], check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def crash_contract(fixture, executable, port, pg_port, pins):
@@ -712,6 +852,7 @@ def run(workspace, bundle, evidence):
         admission_port = start_broker(admission_broker)
         admitted_producer_contract(admission_port, fixture, pg_port, workspace, inbox_command)
         admitted_producer_contract(admission_port, fixture, pg_port, workspace, inbox_command, suffix="b")
+        credential_fence_contract(name + "-credential-fence")
         if lockfile.read_bytes() != derived:
             raise ValueError("locked fixture modified test lock")
         print("Real Rust scoped producer, ACK, duplicate and exact retained bytes verified.")
