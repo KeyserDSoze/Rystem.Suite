@@ -498,9 +498,20 @@ async fn real_retired_admission_finalization_receipts() {
     repo.release_maintenance_hold(&owner,hold,old).await.unwrap();
     assert_eq!(repo.reserve_admission(&owner,&pending,0,1,1,1,8,old).await.unwrap(),2);
     let cancel_hold=repository::MaintenanceHoldCommand { hold_id:[248;16],generation:1 };
+    assert_eq!(repo.cancel_held_admission(&owner,&pending,cancel_hold,2,&occupant,old).await.unwrap_err(),InboxError::TerminalConflict);
     repo.open_maintenance_hold(&owner,cancel_hold,old).await.unwrap();
     repo.authorize_pending_replay(&owner,&pending,cancel_hold,0,2,old).await.unwrap();
-    repo.cancel_fenced_admission(&owner,&pending,2,&occupant,old).await.unwrap();
+    for wrong in [repository::MaintenanceHoldCommand{hold_id:[249;16],..cancel_hold},
+        repository::MaintenanceHoldCommand{generation:2,..cancel_hold}] {
+        assert_eq!(repo.cancel_held_admission(&owner,&pending,wrong,2,&occupant,old).await.unwrap_err(),InboxError::TerminalConflict);
+    }
+    assert_eq!(repo.cancel_held_admission(&other,&pending,cancel_hold,2,&occupant,old).await.unwrap_err(),InboxError::ScopeMismatch);
+    assert_eq!(repo.cancel_held_admission(&owner,&pending,cancel_hold,2,&occupant,fresh).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.cancel_held_admission(&owner,&pending,cancel_hold,2,&pending,old).await.unwrap_err(),InboxError::InvalidTerminalDecision);
+    assert_eq!(repo.cancel_held_admission(&owner,&first,cancel_hold,2,&occupant,old).await.unwrap_err(),InboxError::Collision);
+    repo.cancel_held_admission(&owner,&pending,cancel_hold,2,&occupant,old).await.unwrap();
+    assert!(repo.inspect_admission_blockers(&owner,old).await.unwrap().maintenance_held);
+    assert_eq!(repo.cancel_held_admission(&owner,&pending,cancel_hold,2,&occupant,old).await.unwrap_err(),InboxError::TerminalConflict);
     assert_eq!(repo.inspect_replay_status(&owner,&pending,cancel_hold,2,old).await.unwrap(),ReplayIntentStatus::Cancelled);
     repo.release_maintenance_hold(&owner,cancel_hold,old).await.unwrap();
     assert_eq!(repo.inspect_retired_admission(&owner,&first,1,1,old).await.unwrap_err(),InboxError::TerminalConflict);
