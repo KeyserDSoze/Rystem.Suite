@@ -3036,3 +3036,25 @@ are unchanged; held recovery still requires its named hold. The new route
 is not an idempotent restart receipt: after confirmation, use the existing
 exact finalization inspection to reconcile an uncertain commit result.
 No schema, grants or production runtime changes.
+
+## Relay finalization observation after process loss (#382)
+
+`inspect_relay_confirmation_outcome` takes the exact event, source sequence,
+explicit current or retired generation and the original configured pin.
+It delegates to the existing scoped durable finalization inspections without
+requiring a local supervisor or querying broker topology. Confirmed and
+Cancelled refer to exact admission history, not attribution to the reviewed
+route, a particular session, or its advisory cursor. NoReceipt does not
+establish that a send never occurred. The caller must select the original
+boundary explicitly; there is no fallback to another generation. No retry,
+release, outbox completion or new privileges are introduced.
+
+The combined candidate fixture now includes a final maintenance race phase:
+a real hold opening retains the checkpoint lock while the reviewed ordinary
+confirmation waits, with the wait observed through pg_blocking_pids. After
+the hold commits, the existing reviewed repository guard must refuse the
+confirmation, preserving the pending frame and hold without outbox completion.
+The earlier successful ordinary confirmation remains separately covered.
+The new phase sends one exact test event only after the previous stream and
+backlog assertions. This is a regression contract, not executed evidence
+until the explicit test checkpoint passes.

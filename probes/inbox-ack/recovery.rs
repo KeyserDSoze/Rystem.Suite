@@ -330,6 +330,14 @@ pub struct RelayConfirmationReference {
     pub sequence:u64,
 }
 
+/// Exact database generation to inspect with the configured incarnation.
+/// The caller selects the original boundary; never discover a replacement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayFinalizationBoundary {
+    Current { generation:u64 },
+    Retired { generation:u64 },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayPostSessionError {
     ScopeMismatch,
@@ -2684,6 +2692,28 @@ impl ScopedRecovery {
         repo.confirm_reviewed_admission(pool,event,reference.generation,reference.cursor,reference.sequence,self.pin.values())
             .await.map_err(RelayPostSessionError::Database)?;
         Ok(reference.sequence)
+    }
+
+    /// Inspect exact durable finalization after a lost response or process.
+    /// No local supervisor, advisory cursor or live broker access is needed.
+    /// Confirmation proves admission, not which session/route recorded it.
+    /// NoReceipt is not proof of no send, nor permission to try again.
+    pub async fn inspect_relay_confirmation_outcome(&self,
+        repo:&InboxRepository,pool:&PgPool,event:&EventEnvelope,
+        boundary:RelayFinalizationBoundary,sequence:u64,
+    )->Result<AdmissionFinalization,RecoveryError> {
+        if repo.scope()!=self.scope || event.scope()!=self.scope {
+            return Err(RecoveryError::Inbox(InboxError::ScopeMismatch));
+        }
+        if repo.consumer()!="identity" {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        match boundary {
+            RelayFinalizationBoundary::Current{generation}=>
+                repo.inspect_admission_finalization(pool,event,generation,sequence,self.pin.values()).await,
+            RelayFinalizationBoundary::Retired{generation}=>
+                repo.inspect_retired_admission(pool,event,generation,sequence,self.pin.values()).await,
+        }.map_err(RecoveryError::Inbox)
     }
 
     /// Run one explicitly bounded session for this scoped candidate.
