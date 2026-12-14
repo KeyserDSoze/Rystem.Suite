@@ -1,6 +1,6 @@
 //! Isolated read-only broker recovery; fixed reviewed stream incarnation.
 use crate::producer::ScopedProducer;
-use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason, ReviewDisposition, SaturationResolutionCommand, CommittedSealReceipt, CommittedRotationReceipt, ResolutionStatus, ActivationDisposition, MaintenanceHoldCommand, MaintenanceHoldStatus, MaintenanceDisposition, GapSealCommand, GapRangeSealCommand, SealDisposition, ReplayIntentStatus, ReviewedRotation, RotationRecoveryStatus, ActivationStatus};
+use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason, ReviewDisposition, SaturationResolutionCommand, CommittedSealReceipt, CommittedRotationReceipt, ResolutionStatus, ActivationDisposition, MaintenanceHoldCommand, MaintenanceHoldStatus, MaintenanceDisposition, GapSealCommand, GapRangeSealCommand, MixedGapSlot, SealDisposition, ReplayIntentStatus, ReviewedRotation, RotationRecoveryStatus, ActivationStatus};
 use async_nats::{Client, Request};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use r_suite_messaging::{Application, EventEnvelope, EventScope};
@@ -486,6 +486,12 @@ impl ScopedRecovery {
     pub async fn inspect_gap_suffix(&self,repo:&InboxRepository,pool:&PgPool)
         ->Result<GapSuffixObservation,RecoveryError>
     {
+        Ok(self.inspect_gap_suffix_evidence(repo,pool).await?.0)
+    }
+
+    async fn inspect_gap_suffix_evidence(&self,repo:&InboxRepository,pool:&PgPool)
+        ->Result<(GapSuffixObservation,Vec<(GapSuffixEntry,Option<Vec<u8>>,Option<Vec<u8>>)>),RecoveryError>
+    {
         let incident=self.inspect_incidents(repo,pool).await?;
         let gap=incident.incidents.iter().find(|i|i.reason==IncidentReason::Gap)
             .ok_or(RecoveryError::InvalidEvidence)?;
@@ -508,9 +514,9 @@ impl ScopedRecovery {
             return Err(RecoveryError::InvalidEvidence);
         }
         let observation=GapSuffixObservation { generation:incident.generation,cursor:incident.current_cursor,
-            high:capacity.high,entries:first.into_iter().map(|(entry,_,_)|entry).collect() };
+            high:capacity.high,entries:first.iter().map(|(entry,_,_)|*entry).collect() };
         observation.validate(capacity.messages,source_high)?;
-        Ok(observation)
+        Ok((observation,first))
     }
 
     async fn gap_suffix_entries(&self,next:u64,high:u64,source_high:u64)
@@ -695,6 +701,73 @@ impl ScopedRecovery {
             return Ok(GapRetirementReadiness::BrokerNotDrained);
         }
         Ok(GapRetirementReadiness::EvidenceReady{generation,cursor:blockers.cursor,source_high,missing_advisory})
+    }
+
+    /// Persist the original mixed suffix before any retained advisory is
+    /// removed. The read-only broker client never performs cleanup.
+    /// Caller must independently fence producer/consumer/topology activity.
+    pub async fn record_mixed_gap_manifest(&self,repo:&InboxRepository,pool:&PgPool,
+        command:GapRangeSealCommand)->Result<ReviewDisposition,RecoveryError>
+    {
+        if repo.consumer()!="identity" { return Err(RecoveryError::InvalidEvidence); }
+        if repo.scope()!=self.scope { return Err(RecoveryError::Inbox(InboxError::ScopeMismatch)); }
+        validate_gap_range_command(command)?;
+        let seal=command.seal;
+        let blockers=repo.inspect_admission_blockers(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?;
+        if blockers.generation!=seal.hold.generation || blockers.cursor!=seal.cursor || blockers.sealed
+            || blockers.activation_pending || blockers.pending_reservation || !blockers.incident_latched {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        let hold=repo.inspect_maintenance_hold(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?;
+        if !matches!(&hold,MaintenanceHoldStatus::Held{generation,hold_id,..}
+            if *generation==seal.hold.generation && *hold_id==command_uuid(&seal.hold.hold_id)) {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        let (snapshot,review,high,frames)=self.collect_gap_review(repo,pool).await?;
+        if snapshot.incidents.len()!=1 || snapshot.incidents[0].reason!=IncidentReason::Gap
+            || snapshot.generation!=blockers.generation || snapshot.current_cursor!=seal.cursor
+            || high!=command.missing_advisory_high {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        repo.revalidate_gap_review(pool,seal.review_id,&snapshot,high,&frames,self.pin.values())
+            .await.map_err(RecoveryError::Inbox)?;
+        let evidence=self.inspect_gap_suffix_evidence(repo,pool).await?;
+        let (suffix,entries)=&evidence;
+        let drain=self.inspect_drain().await?;
+        if suffix.generation!=snapshot.generation || suffix.cursor!=seal.cursor || suffix.high!=high
+            || drain.advisory_high!=high || drain.source_high!=frames.len() as u64
+            || !(DrainSnapshot{advisory_messages:0,..drain}).is_drained() {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        let mut slots=Vec::with_capacity(entries.len());
+        let mut retained=0u64;
+        for (entry,body,frame) in entries {
+            match (entry,body,frame) {
+                (GapSuffixEntry::Missing{..},None,None)=>slots.push(MixedGapSlot::Missing),
+                (GapSuffixEntry::Retained{source_sequence,..},Some(body),Some(frame))=>{
+                    if frames.get((*source_sequence-1) as usize)!=Some(frame) {
+                        return Err(RecoveryError::InvalidEvidence);
+                    }
+                    retained+=1;
+                    slots.push(MixedGapSlot::Retained{source_sequence:*source_sequence,advisory:body.clone()});
+                }
+                _=>return Err(RecoveryError::InvalidEvidence),
+            }
+        }
+        // Earlier journaled advisories must have been cleaned separately.
+        // Every currently retained advisory must belong to this suffix.
+        if retained==0 || retained!=drain.advisory_messages {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        if self.inspect_gap_suffix_evidence(repo,pool).await?!=evidence
+            || self.revalidate_gap_review(repo,pool,seal.review_id).await?!=review
+            || self.inspect_drain().await?!=drain
+            || self.inspect_incidents(repo,pool).await?!=snapshot
+            || repo.inspect_admission_blockers(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?!=blockers
+            || repo.inspect_maintenance_hold(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?!=hold {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        repo.record_mixed_gap_manifest(pool,command,&slots,self.pin.values()).await.map_err(RecoveryError::Inbox)
     }
 
     /// Observe an exact explicitly requested interval under the current
