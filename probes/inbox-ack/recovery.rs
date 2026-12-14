@@ -1,6 +1,6 @@
 //! Isolated read-only broker recovery; fixed reviewed stream incarnation.
 use crate::producer::ScopedProducer;
-use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason, ReviewDisposition, SaturationResolutionCommand, CommittedSealReceipt, CommittedRotationReceipt, ResolutionStatus, ActivationDisposition, MaintenanceHoldCommand, MaintenanceHoldStatus, MaintenanceDisposition, GapSealCommand, SealDisposition, ReplayIntentStatus};
+use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason, ReviewDisposition, SaturationResolutionCommand, CommittedSealReceipt, CommittedRotationReceipt, ResolutionStatus, ActivationDisposition, MaintenanceHoldCommand, MaintenanceHoldStatus, MaintenanceDisposition, GapSealCommand, SealDisposition, ReplayIntentStatus, ReviewedRotation, RotationRecoveryStatus, ActivationStatus};
 use async_nats::{Client, Request};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use r_suite_messaging::{Application, EventEnvelope, EventScope};
@@ -16,6 +16,13 @@ pub enum RecoveryError {
     IncarnationMismatch,
     Unavailable,
     Inbox(InboxError),
+}
+
+/// A new committed rotation or observation of the exact prior commit.
+#[derive(Debug)]
+pub enum RotationRecovery {
+    Committed(CommittedRotationReceipt),
+    AlreadyCommitted(RotationRecoveryStatus),
 }
 
 /// Result of a single read-only discovery and durable confirmation step.
@@ -602,6 +609,42 @@ impl ScopedRecovery {
         repo.resolve_gap_and_seal(pool,command,self.pin.values()).await.map_err(RecoveryError::Inbox)
     }
 
+    /// Observe an exact old reviewed seal or immediate successor using
+    /// only the durable database. Neither broker must be reachable.
+    pub async fn inspect_reviewed_rotation(&self,fresh:&ScopedRecovery,repo:&InboxRepository,
+        pool:&PgPool,command:ReviewedRotation)->Result<RotationRecoveryStatus,RecoveryError>
+    {
+        if repo.consumer()!="identity" { return Err(RecoveryError::InvalidEvidence); }
+        if repo.scope()!=self.scope || fresh.scope!=self.scope {
+            return Err(RecoveryError::Inbox(InboxError::ScopeMismatch));
+        }
+        if self.pin.values().iter().zip(fresh.pin.values().iter()).any(|(a,b)|a==b) {
+            return Err(RecoveryError::IncarnationMismatch);
+        }
+        repo.inspect_reviewed_rotation(pool,command,self.pin.values(),fresh.pin.values()).await
+            .map_err(RecoveryError::Inbox)
+    }
+
+    /// Explicit restart-safe orchestration. Existing committed evidence
+    /// is returned as observation only. A new rotation retains the strict
+    /// fresh broker checks and independent external barrier requirement.
+    pub async fn recover_reviewed_rotation(&self,fresh:&ScopedRecovery,repo:&InboxRepository,
+        pool:&PgPool,command:ReviewedRotation)->Result<RotationRecovery,RecoveryError>
+    {
+        let observed=self.inspect_reviewed_rotation(fresh,repo,pool,command).await?;
+        match observed {
+            RotationRecoveryStatus::Sealed=>{
+                let receipt=match command {
+                    ReviewedRotation::Saturation(command)=>self.rotate_resolved_generation(fresh,repo,pool,command).await?,
+                    ReviewedRotation::Gap(command)=>self.rotate_gap_generation(fresh,repo,pool,command).await?,
+                };
+                Ok(RotationRecovery::Committed(receipt))
+            }
+            RotationRecoveryStatus::RotatedHeld | RotationRecoveryStatus::Activated=>
+                Ok(RotationRecovery::AlreadyCommitted(observed)),
+        }
+    }
+
     /// The old broker may be gone. The committed gap audit and the
     /// independently controlled fresh empty pinned topology are required.
     pub async fn rotate_gap_generation(&self,fresh:&ScopedRecovery,repo:&InboxRepository,pool:&PgPool,
@@ -888,6 +931,25 @@ impl ScopedRecovery {
             || command.cursor > i64::MAX as u64
         {
             return Err(RecoveryError::Inbox(InboxError::InvalidTerminalDecision));
+        }
+        // A committed activation remains a read-only reconciliation even
+        // after source progress or replacement of the pinned broker.
+        let activation=repo.inspect_activation(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?;
+        match activation {
+            ActivationStatus::Activated { generation,previous_generation,review_id,fence_id }
+                if generation==command.generation+1 && previous_generation==command.generation=>{
+                if review_id!=command_uuid(&command.review_id) || fence_id!=command_uuid(&command.fence_id) {
+                    return Err(RecoveryError::Inbox(InboxError::Collision));
+                }
+                return repo.activate_rotated_generation(pool,command,self.pin.values()).await.map_err(RecoveryError::Inbox);
+            }
+            ActivationStatus::Held { generation,previous_generation,review_id,fence_id }
+                if generation==command.generation+1 && previous_generation==command.generation=>{
+                if review_id!=command_uuid(&command.review_id) || fence_id!=command_uuid(&command.fence_id) {
+                    return Err(RecoveryError::Inbox(InboxError::Collision));
+                }
+            }
+            _=>return Err(RecoveryError::Inbox(InboxError::TerminalConflict)),
         }
         if repo.inspect_resolution(pool, self.pin.values()).await.map_err(RecoveryError::Inbox)?
             != (ResolutionStatus::Unsealed { generation: command.generation+1, cursor: 0 })

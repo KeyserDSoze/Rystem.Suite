@@ -2142,3 +2142,28 @@ confirmation after replacement of the old source incarnation. The
 fixture asserts one intent, one confirmation, one domain effect, and no
 additional publication. This is a controlled process-exit simulation,
 not an assertion that arbitrary real-world failures are resolved.
+
+
+## Restart-safe reviewed rotation (#297–300)
+
+A new typed reviewed rotation reference distinguishes saturation and gap
+commands. The database-only observation binds the old generation, cursor,
+review/fence (and gap hold), original creation markers and proposed fresh
+markers to either the exact current seal or its immediate current successor.
+The result is Sealed, RotatedHeld or Activated. Unknown, contradictory,
+nonempty unactivated, stale and wrong-reference boundaries fail closed.
+
+The explicit recovery adapter returns a new committed rotation only when
+the old seal is still current and the independently fenced fresh empty
+broker passes the existing strict checks. An exact previously committed
+rotation is returned as an observation, without touching either broker
+or implicitly activating or releasing maintenance. The existing strict
+rotation APIs are unchanged. This is not a new rotation authorization.
+
+Saturation activation and admission now also require the exact retired
+audit boundary: original pins, source floor, fully pruned journal and
+absence of old incidents. An exact committed saturation activation is
+reconcilable without a fresh broker drain after publication has resumed;
+a new activation still requires the fresh empty topology. Independent
+SQL rollback, SQLx and NATS fixture contracts exercise these boundaries.
+No production migrations, ACL changes or dependency adoption.
