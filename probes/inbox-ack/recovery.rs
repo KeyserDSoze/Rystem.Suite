@@ -1,6 +1,6 @@
 //! Isolated read-only broker recovery; fixed reviewed stream incarnation.
 use crate::producer::ScopedProducer;
-use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason, ReviewDisposition, SaturationResolutionCommand, CommittedSealReceipt, ResolutionStatus};
+use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason, ReviewDisposition, SaturationResolutionCommand, CommittedSealReceipt, CommittedRotationReceipt, ResolutionStatus};
 use async_nats::{Client, Request};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use r_suite_messaging::{Application, EventEnvelope, EventScope};
@@ -508,6 +508,48 @@ impl ScopedRecovery {
         let receipt = repo.resolve_saturation_and_seal(pool, command, self.pin.values())
             .await.map_err(RecoveryError::Inbox)?;
         Ok(MaintenanceSeal::Committed(receipt))
+    }
+
+    /// Only a trusted operator may replace topology while holding the
+    /// independently established maintenance fence. The old broker may be
+    /// gone; only the exact old audit receipt and fresh pinned broker matter.
+    pub async fn rotate_resolved_generation(&self, fresh: &ScopedRecovery,
+        repo: &InboxRepository, pool: &PgPool, command: SaturationResolutionCommand)
+        -> Result<CommittedRotationReceipt, RecoveryError>
+    {
+        if repo.consumer() != "identity" { return Err(RecoveryError::InvalidEvidence); }
+        if repo.scope() != self.scope || fresh.scope != self.scope {
+            return Err(RecoveryError::Inbox(InboxError::ScopeMismatch));
+        }
+        if self.pin.values().iter().zip(fresh.pin.values().iter()).any(|(a,b)| a == b) {
+            return Err(RecoveryError::IncarnationMismatch);
+        }
+        if command.review_id == [0;16] || command.fence_id == [0;16]
+            || command.generation == 0 || command.generation >= i64::MAX as u64
+            || command.cursor > i64::MAX as u64
+        {
+            return Err(RecoveryError::Inbox(InboxError::InvalidTerminalDecision));
+        }
+        let status = repo.inspect_resolution(pool, self.pin.values()).await.map_err(RecoveryError::Inbox)?;
+        match status {
+            ResolutionStatus::Resolved { generation, cursor, review_id, fence_id, .. }
+                if generation == command.generation && cursor == command.cursor =>
+            {
+                if review_id != command_uuid(&command.review_id) || fence_id != command_uuid(&command.fence_id) {
+                    return Err(RecoveryError::Inbox(InboxError::Collision));
+                }
+            }
+            _ => return Err(RecoveryError::Inbox(InboxError::TerminalConflict)),
+        }
+        let observed = fresh.inspect_drain().await?;
+        if !observed.is_drained() || observed.source_high != 0 || observed.advisory_high != 0
+            || fresh.advisory_capacity().await?.saturated()
+            || fresh.inspect_drain().await? != observed
+        {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        repo.rotate_resolved_generation(pool, command, self.pin.values(), fresh.pin.values())
+            .await.map_err(RecoveryError::Inbox)
     }
 
     async fn collect_saturation_review(&self, repo: &InboxRepository, pool: &PgPool)

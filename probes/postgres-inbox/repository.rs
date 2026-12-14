@@ -133,6 +133,29 @@ impl CommittedSealReceipt {
     pub fn disposition(&self) -> SealDisposition { self.disposition }
 }
 
+/// Receipt for a committed rotation, not evidence that an external fence
+/// has been released or permission to publish to the new broker topology.
+pub struct CommittedRotationReceipt {
+    scope: EventScope,
+    consumer: String,
+    generation: u64,
+    pin: [String;3],
+}
+
+impl fmt::Debug for CommittedRotationReceipt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommittedRotationReceipt")
+            .field("generation", &self.generation).finish_non_exhaustive()
+    }
+}
+
+impl CommittedRotationReceipt {
+    pub fn scope(&self) -> EventScope { self.scope }
+    pub fn consumer(&self) -> &str { &self.consumer }
+    pub fn generation(&self) -> u64 { self.generation }
+    pub fn pin(&self) -> [&str;3] { [&self.pin[0], &self.pin[1], &self.pin[2]] }
+}
+
 pub type EffectFuture<'a> = Pin<Box<dyn Future<Output = Result<(), InboxError>> + Send + 'a>>;
 
 /// A trusted caller supplies a DB-local handler and authenticated pool.
@@ -497,6 +520,65 @@ impl InboxRepository {
         tx.commit().await.map_err(|_| InboxError::Storage)?;
         Ok(CommittedSealReceipt {
             scope: self.scope, consumer: self.consumer.as_str().to_owned(), command, disposition,
+        })
+    }
+
+    /// Trusted operator has independently replaced and checked the broker
+    /// under the same external maintenance fence. No automatic retry.
+    pub async fn rotate_resolved_generation(&self, pool: &PgPool,
+        command: SaturationResolutionCommand, old: [&str;3], fresh: [&str;3])
+        -> Result<CommittedRotationReceipt, InboxError>
+    {
+        if command.review_id == [0;16] || command.fence_id == [0;16]
+            || command.generation == 0 || command.generation >= i64::MAX as u64
+            || old.iter().zip(fresh.iter()).any(|(a,b)| a == b)
+            || fresh.iter().any(|value| !(20..=64).contains(&value.len())
+                || !value.is_ascii() || !value.ends_with('Z') || !value.contains('T'))
+        {
+            return Err(InboxError::InvalidTerminalDecision);
+        }
+        let cursor = i64::try_from(command.cursor).map_err(|_| InboxError::InvalidTerminalDecision)?;
+        let mut tx = pool.begin().await.map_err(|_| InboxError::Storage)?;
+        let result = async {
+            self.verify_marker(&mut tx).await?;
+            // Pin and lock the exact audited seal, not merely a sealed flag.
+            let row: Option<(String, String)> = sqlx::query_as(
+                "SELECT x.review_id::text,x.fence_id::text FROM identity.recovery_checkpoint c
+                 JOIN identity.recovery_resolution x ON x.organization_id=c.organization_id
+                   AND x.consumer=c.consumer AND x.generation=c.generation
+                 JOIN identity.recovery_review r ON r.organization_id=x.organization_id
+                   AND r.consumer=x.consumer AND r.review_id=x.review_id
+                 WHERE c.organization_id=$1::uuid AND c.consumer=$2 AND c.sealed
+                   AND c.generation=$3 AND c.last_advisory=$4 AND x.final_cursor=$4
+                   AND c.events_created=$5 AND c.exhaustion_created=$6 AND c.consumer_created=$7
+                   AND r.generation=c.generation AND r.review_cursor=c.last_advisory
+                   AND r.events_created=c.events_created AND r.exhaustion_created=c.exhaustion_created
+                   AND r.consumer_created=c.consumer_created AND r.source_high>=c.admission_floor
+                 FOR UPDATE OF c",
+            ).bind(&self.organization).bind(self.consumer.as_str()).bind(command.generation as i64)
+                .bind(cursor).bind(old[0]).bind(old[1]).bind(old[2])
+                .fetch_optional(&mut *tx).await.map_err(|_| InboxError::Storage)?;
+            let (review, fence) = row.ok_or(InboxError::TerminalConflict)?;
+            if review != uuid(&command.review_id) || fence != uuid(&command.fence_id) {
+                return Err(InboxError::Collision);
+            }
+            let status: String = sqlx::query_scalar(
+                "SELECT identity.rotate_recovery_checkpoint($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9)",
+            ).bind(&self.organization).bind(self.consumer.as_str()).bind(cursor)
+                .bind(old[0]).bind(old[1]).bind(old[2]).bind(fresh[0]).bind(fresh[1]).bind(fresh[2])
+                .fetch_one(&mut *tx).await.map_err(registration_error)?;
+            if status != "rotated" { return Err(InboxError::Storage); }
+            Ok(())
+        }.await;
+        if let Err(error) = result {
+            tx.rollback().await.map_err(|_| InboxError::Storage)?;
+            return Err(error);
+        }
+        tx.commit().await.map_err(|_| InboxError::Storage)?;
+        Ok(CommittedRotationReceipt {
+            scope: self.scope, consumer: self.consumer.as_str().to_owned(),
+            generation: command.generation + 1,
+            pin: [fresh[0].to_owned(), fresh[1].to_owned(), fresh[2].to_owned()],
         })
     }
 
