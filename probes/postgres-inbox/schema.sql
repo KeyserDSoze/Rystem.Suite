@@ -1841,6 +1841,90 @@ END;
 $body$;
 REVOKE ALL ON FUNCTION identity.inspect_mixed_gap_cleanup(uuid,text,uuid,uuid,uuid,bigint,text,text,text) FROM PUBLIC;
 
+-- Absence observed after original mixed evidence capture. This is an
+-- attestation, not a deletion receipt or evidence of who removed a message.
+CREATE TABLE identity.recovery_mixed_gap_absence (
+    organization_id uuid NOT NULL,
+    consumer text COLLATE "C" NOT NULL,
+    generation bigint NOT NULL CHECK (generation>0),
+    advisory_sequence bigint NOT NULL CHECK (advisory_sequence>0),
+    source_sequence bigint NOT NULL CHECK (source_sequence BETWEEN 1 AND 32),
+    advisory_hex text NOT NULL CHECK (octet_length(advisory_hex) BETWEEN 2 AND 8192),
+    source_hex text NOT NULL CHECK (octet_length(source_hex) BETWEEN 106 AND 131272),
+    observed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (organization_id,consumer,generation,advisory_sequence),
+    FOREIGN KEY (organization_id,consumer,generation)
+        REFERENCES identity.recovery_mixed_gap_manifest(organization_id,consumer,generation)
+);
+REVOKE ALL ON identity.recovery_mixed_gap_absence FROM PUBLIC;
+CREATE TRIGGER recovery_mixed_gap_absence_append_only
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON identity.recovery_mixed_gap_absence
+    FOR EACH STATEMENT EXECUTE FUNCTION identity.reject_recovery_review_mutation();
+
+-- Validate every recorded observation against the original immutable
+-- manifest and source review. No receipt is valid for an originally missing slot.
+CREATE FUNCTION identity.mixed_gap_absences_match(p_org uuid,p_consumer text,p_generation bigint,p_complete boolean)
+RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+    SELECT EXISTS (
+        SELECT 1 FROM identity.recovery_mixed_gap_manifest m
+        JOIN identity.recovery_gap_review r ON r.organization_id=m.organization_id
+            AND r.consumer=m.consumer AND r.review_id=m.review_id
+        WHERE m.organization_id=p_org AND m.consumer=p_consumer AND m.generation=p_generation
+          AND identity.mixed_gap_manifest_matches(p_org,p_consumer,p_generation,m.review_id,m.fence_id,
+              m.hold_id,m.original_cursor,m.advisory_high)
+          AND NOT EXISTS (
+              SELECT 1 FROM identity.recovery_mixed_gap_absence a
+              WHERE a.organization_id=m.organization_id AND a.consumer=m.consumer AND a.generation=m.generation
+                AND NOT EXISTS (
+                    SELECT 1 FROM generate_subscripts(m.source_sequences,1) AS slot(n)
+                    WHERE a.advisory_sequence=m.original_cursor+slot.n
+                      AND m.source_sequences[slot.n]>0
+                      AND a.source_sequence=m.source_sequences[slot.n]
+                      AND a.advisory_hex=m.advisory_frames_hex[slot.n]
+                      AND a.source_hex=r.frames_hex[a.source_sequence::integer]
+                      AND a.observed_at>=m.recorded_at))
+          AND (NOT p_complete OR NOT EXISTS (
+              SELECT 1 FROM generate_subscripts(m.source_sequences,1) AS slot(n)
+              WHERE m.source_sequences[slot.n]>0 AND NOT EXISTS (
+                  SELECT 1 FROM identity.recovery_mixed_gap_absence a
+                  WHERE a.organization_id=m.organization_id AND a.consumer=m.consumer AND a.generation=m.generation
+                    AND a.advisory_sequence=m.original_cursor+slot.n)))
+    )
+$body$;
+REVOKE ALL ON FUNCTION identity.mixed_gap_absences_match(uuid,text,bigint,boolean) FROM PUBLIC;
+
+-- Trusted owner calls only after stable exact absence observation in the
+-- independently fenced broker. inspect_mixed_gap_cleanup locks the checkpoint
+-- and revalidates the original source receipts in the same transaction.
+CREATE FUNCTION identity.record_mixed_gap_absence(
+    p_org uuid,p_consumer text,p_review uuid,p_fence uuid,p_hold uuid,p_sequence bigint,
+    p_events text,p_exhaustion text,p_durable text
+) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    evidence json;
+    generation_id bigint;
+    prior identity.recovery_mixed_gap_absence%ROWTYPE;
+BEGIN
+    evidence:=identity.inspect_mixed_gap_cleanup(p_org,p_consumer,p_review,p_fence,p_hold,p_sequence,
+        p_events,p_exhaustion,p_durable);
+    generation_id:=(evidence->>'generation')::bigint;
+    IF NOT identity.mixed_gap_absences_match(p_org,p_consumer,generation_id,false) THEN
+        RAISE EXCEPTION 'mixed absence audit mismatch' USING ERRCODE='55000';
+    END IF;
+    SELECT q.* INTO prior FROM identity.recovery_mixed_gap_absence q
+        WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.generation=generation_id
+          AND q.advisory_sequence=p_sequence;
+    IF FOUND THEN RETURN 'duplicate'; END IF;
+    INSERT INTO identity.recovery_mixed_gap_absence(organization_id,consumer,generation,advisory_sequence,
+        source_sequence,advisory_hex,source_hex)
+    VALUES(p_org,p_consumer,generation_id,p_sequence,(evidence->>'source_sequence')::bigint,
+        evidence->>'advisory_hex',evidence->>'source_hex');
+    RETURN 'recorded';
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.record_mixed_gap_absence(uuid,text,uuid,uuid,uuid,bigint,text,text,text) FROM PUBLIC;
+
 CREATE TABLE identity.recovery_gap_resolution (
     organization_id uuid NOT NULL,
     consumer text COLLATE "C" NOT NULL,
@@ -1891,6 +1975,7 @@ CREATE FUNCTION identity.gap_resolution_matches(
           AND (CASE WHEN x.mixed_suffix THEN
                  identity.mixed_gap_manifest_matches(p_org,p_consumer,x.generation,x.review_id,x.fence_id,
                      x.hold_id,x.final_cursor,x.missing_advisory_high)
+                 AND identity.mixed_gap_absences_match(p_org,p_consumer,x.generation,true)
                ELSE NOT EXISTS (SELECT 1 FROM identity.recovery_mixed_gap_manifest m
                    WHERE m.organization_id=x.organization_id AND m.consumer=x.consumer AND m.generation=x.generation)
                END)
@@ -2006,6 +2091,9 @@ BEGIN
     IF has_manifest AND NOT identity.mixed_gap_manifest_matches(p_org,p_consumer,p_generation,p_review,
         p_fence,p_hold,p_cursor,p_high) THEN
         RAISE EXCEPTION 'mixed gap manifest reference mismatch' USING ERRCODE='23505';
+    END IF;
+    IF has_manifest AND NOT identity.mixed_gap_absences_match(p_org,p_consumer,p_generation,true) THEN
+        RAISE EXCEPTION 'mixed gap absence observations incomplete or inconsistent' USING ERRCODE='55000';
     END IF;
     -- Reuse the existing-only exact terminal evidence comparison under
     -- checkpoint/event-key locks. No new review can be inserted.
