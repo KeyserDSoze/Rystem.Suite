@@ -821,6 +821,29 @@ def run(workspace, bundle, evidence):
                                env={**os.environ, **pins, "RSUITE_NATS_FIXTURE_PORT": str(recovery_port),
                                     "RSUITE_INBOX_FIXTURE_PORT": pg_port, "RSUITE_SATURATION_PHASE": phase})
             assert admission_status(maintenance, fixture, ORG_A, pin_a).admission_allowed
+            hold_variables = {"org": ORG_A, "hold": "fcfcfcfc-fcfc-fcfc-fcfc-fcfcfcfcfcfc",
+                              **dict(zip(("events", "exhaustion", "durable"), pin_a))}
+            assert fixture.sql("outbox_a", """SELECT identity.open_maintenance_hold(
+                :'org'::uuid,'identity',:'hold'::uuid,1,:'events',:'exhaustion',:'durable');""",
+                variables=hold_variables) == "held"
+            status = admission_status(maintenance, fixture, ORG_A, pin_a)
+            assert status.capacity.admission_allowed and status.maintenance_held
+            assert not status.admission_allowed and not status.pending_reservation
+            assert fixture.sql("outbox_a", """SELECT identity.release_maintenance_hold(
+                :'org'::uuid,'identity',:'hold'::uuid,1,:'events',:'exhaustion',:'durable');""",
+                variables=hold_variables) == "released"
+            # Disposable fixture-only pending tuple; restore before the
+            # actual saturation contract. No publication is performed.
+            fixture.sql("outbox_a", """UPDATE identity.recovery_checkpoint c
+                SET admission_event=j.event_id,admission_frame=j.frame,admission_sequence=2
+                FROM identity.recovery_journal j
+                WHERE c.consumer='identity' AND j.consumer=c.consumer AND j.generation=c.generation
+                  AND j.organization_id=c.organization_id AND j.advisory_sequence=1;""")
+            status = admission_status(maintenance, fixture, ORG_A, pin_a)
+            assert status.pending_reservation and not status.maintenance_held and not status.admission_allowed
+            fixture.sql("outbox_a", """UPDATE identity.recovery_checkpoint SET
+                admission_event=NULL,admission_frame=NULL,admission_sequence=NULL WHERE consumer='identity';""")
+            assert admission_status(maintenance, fixture, ORG_A, pin_a).admission_allowed
             rust_saturation("healthy")
             info = admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")
             config = info["config"]
