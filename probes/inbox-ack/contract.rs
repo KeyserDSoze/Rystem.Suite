@@ -1353,6 +1353,7 @@ async fn real_interrupted_replay_exact_confirmation() {
     use recovery::{ScopedRecovery,RecoveryError,PendingReplayCommand,ReplayRecoveryStatus,
         PendingSequenceStatus,PendingTerminalObservation};
     use repository::{MaintenanceHoldCommand,MaintenanceDisposition,ReplayIntentStatus,TerminalOutcome};
+    use recovery::HeldPendingAction;
     let phase=std::env::var("RSUITE_REPLAY_RECOVERY_PHASE").unwrap();
     let nats=std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
     let pg=std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
@@ -1370,6 +1371,9 @@ async fn real_interrupted_replay_exact_confirmation() {
             assert_eq!(recovery.reserve_publication(&repo,&owner,&original).await.unwrap(),1);
             assert_eq!(recovery.open_maintenance_hold(&repo,&owner,hold).await.unwrap(),MaintenanceDisposition::Held);
             recovery.preflight_pending_replay(&repo,&owner,command).await.unwrap();
+            assert_eq!(recovery.inspect_held_pending_plan(&repo,&owner,&original,command).await.unwrap(),
+                HeldPendingAction::FirstReplayReview);
+            assert_eq!(recovery.confirm_held_pending(&repo,&owner,&original,command).await.unwrap_err(),RecoveryError::InvalidEvidence);
             repo.authorize_pending_replay(&owner,&original,hold,0,1,pin).await.unwrap();
             assert_eq!(recovery.inspect_interrupted_replay(&repo,&owner,&original,command).await.unwrap(),
                 ReplayRecoveryStatus::Pending(PendingTerminalObservation::Pending {
@@ -1377,6 +1381,9 @@ async fn real_interrupted_replay_exact_confirmation() {
                     terminal:TerminalOutcome::Missing }));
             assert_eq!(recovery.reconcile_interrupted_replay(&repo,&owner,&original,command).await.unwrap_err(),RecoveryError::InvalidEvidence);
             assert!(recovery.preflight_pending_replay(&repo,&owner,command).await.is_err());
+            assert_eq!(recovery.inspect_held_pending_plan(&repo,&owner,&original,command).await.unwrap(),
+                HeldPendingAction::InterruptedIntentAmbiguous);
+            assert_eq!(recovery.confirm_held_pending(&repo,&owner,&original,command).await.unwrap_err(),RecoveryError::InvalidEvidence);
         }
         "sent"=>{
             // The fixture supervisor owns the independently serialized
@@ -1393,8 +1400,16 @@ async fn real_interrupted_replay_exact_confirmation() {
                 ReplayRecoveryStatus::Pending(PendingTerminalObservation::Pending {
                     position:PendingSequenceStatus::ExactRetainedPublication { sequence:1,source_high:1 },
                     terminal:TerminalOutcome::Missing }));
-            assert_eq!(recovery.reconcile_interrupted_replay(&repo,&owner,&original,command).await.unwrap(),1);
-            assert_eq!(recovery.reconcile_interrupted_replay(&repo,&owner,&original,command).await.unwrap(),1);
+            assert_eq!(recovery.inspect_held_pending_plan(&repo,&owner,&original,command).await.unwrap(),
+                HeldPendingAction::ConfirmRetained);
+            let wrong=PendingReplayCommand{hold:MaintenanceHoldCommand{hold_id:[240;16],..hold},..command};
+            assert!(recovery.confirm_held_pending(&repo,&owner,&original,wrong).await.is_err());
+            let wrong_frame=event(a,237);
+            assert!(recovery.confirm_held_pending(&repo,&owner,&wrong_frame,command).await.is_err());
+            assert_eq!(recovery.confirm_held_pending(&repo,&owner,&original,command).await.unwrap(),1);
+            assert_eq!(recovery.confirm_held_pending(&repo,&owner,&original,command).await.unwrap(),1);
+            assert_eq!(recovery.inspect_held_pending_plan(&repo,&owner,&original,command).await.unwrap(),
+                HeldPendingAction::Confirmed);
             assert_eq!(repo.inspect_replay_status(&owner,&original,hold,1,pin).await.unwrap(),ReplayIntentStatus::Confirmed);
             assert!(repo.inspect_admission_blockers(&owner,pin).await.unwrap().maintenance_held);
             assert_eq!(recovery.release_maintenance_hold(&repo,&owner,hold).await.unwrap_err(),RecoveryError::InvalidEvidence);
@@ -1411,6 +1426,9 @@ async fn real_interrupted_replay_exact_confirmation() {
             assert_eq!(recovery.inspect_drain().await.unwrap_err(),RecoveryError::IncarnationMismatch);
             assert_eq!(recovery.inspect_interrupted_replay(&repo,&owner,&original,command).await.unwrap(),ReplayRecoveryStatus::Confirmed);
             assert_eq!(recovery.reconcile_interrupted_replay(&repo,&owner,&original,command).await.unwrap(),1);
+            assert_eq!(recovery.inspect_held_pending_plan(&repo,&owner,&original,command).await.unwrap(),
+                HeldPendingAction::Confirmed);
+            assert_eq!(recovery.confirm_held_pending(&repo,&owner,&original,command).await.unwrap(),1);
             let counts:(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM identity.pending_replay_intent),
                 (SELECT count(*) FROM identity.admission_confirmation)").fetch_one(&owner).await.unwrap();
             assert_eq!(counts,(1,1));
@@ -1723,4 +1741,31 @@ async fn real_saturation_activation_after_broker_loss() {
     let counts:(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM identity.recovery_activation),
         (SELECT count(*) FROM identity.recovery_retired)").fetch_one(&owner).await.unwrap();
     assert_eq!(counts,(1,1));
+}
+
+
+#[test]
+fn held_pending_plan_policy_is_conservative() {
+    use recovery::{classify_held_pending,HeldPendingAction,PendingSequenceStatus as Position,PendingTerminalObservation as Observation};
+    use repository::{ReplayIntentStatus as Intent,TerminalOutcome as Terminal};
+    let missing=Terminal::Missing;
+    let unallocated=Position::Unallocated{sequence:2,source_high:1};
+    let hole=Position::AllocatedMissing{sequence:2,source_high:2};
+    let exact=Position::ExactRetainedPublication{sequence:2,source_high:2};
+    let occupied=Position::DistinctRetainedOccupant{sequence:2,source_high:2};
+    for (intent,position,terminal,action) in [
+        (Intent::Absent,unallocated,missing,HeldPendingAction::FirstReplayReview),
+        (Intent::Pending,unallocated,missing,HeldPendingAction::InterruptedIntentAmbiguous),
+        (Intent::Absent,hole,missing,HeldPendingAction::AllocatedEvidenceMissing),
+        (Intent::Pending,hole,Terminal::Applied,HeldPendingAction::AllocatedEvidenceMissing),
+        (Intent::Pending,exact,missing,HeldPendingAction::ConfirmRetained),
+        (Intent::Absent,exact,Terminal::Applied,HeldPendingAction::ConfirmRetained),
+        (Intent::Absent,occupied,missing,HeldPendingAction::DistinctOccupantReviewRequired),
+        (Intent::Pending,occupied,Terminal::Quarantined,HeldPendingAction::TerminalConflict),
+        (Intent::Absent,unallocated,Terminal::Applied,HeldPendingAction::TerminalConflict),
+    ] {
+        assert_eq!(classify_held_pending(intent,Observation::Pending{position,terminal}).unwrap(),action);
+    }
+    assert!(classify_held_pending(Intent::Confirmed,Observation::Pending{position:exact,terminal:missing}).is_err());
+    assert!(classify_held_pending(Intent::Absent,Observation::Idle).is_err());
 }
