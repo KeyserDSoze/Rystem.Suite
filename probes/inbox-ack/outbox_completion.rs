@@ -117,6 +117,7 @@ pub enum AdmissionEvidence {
     Pending,
     Cancelled,
     Occupied,
+    TerminalOnly,
     Current(AdmissionReference),
     Retired(AdmissionReference),
 }
@@ -141,6 +142,7 @@ pub async fn inspect_admission_evidence(
             "pending"=>Ok(AdmissionEvidence::Pending),
             "cancelled"=>Ok(AdmissionEvidence::Cancelled),
             "occupied"=>Ok(AdmissionEvidence::Occupied),
+            "terminal-only"=>Ok(AdmissionEvidence::TerminalOnly),
             _=>Err(AdmissionCompletionError::EvidenceConflict),
         },
         (status,Some(g),Some(s),Some(e),Some(x),Some(c)) if g>0 && s>0 => {
@@ -166,7 +168,8 @@ pub async fn complete_discovered_admission(
         AdmissionEvidence::Retired(reference) =>
             complete_retired_confirmed_admission(pool,claim,reference.generation(),reference.sequence(),reference.pin()).await,
         AdmissionEvidence::Unproven | AdmissionEvidence::Pending | AdmissionEvidence::Cancelled
-            | AdmissionEvidence::Occupied => Err(AdmissionCompletionError::NotConfirmed),
+            | AdmissionEvidence::Occupied | AdmissionEvidence::TerminalOnly =>
+            Err(AdmissionCompletionError::NotConfirmed),
     }
 }
 
@@ -178,6 +181,7 @@ pub enum ClaimRecovery {
     Pending,
     Cancelled,
     Occupied,
+    TerminalOnly,
     Completed(OutboxAdmissionReceipt),
     AlreadyCompleted(OutboxAdmissionReceipt),
 }
@@ -207,6 +211,7 @@ pub async fn recover_claimed_admission(
         AdmissionEvidence::Pending=>return Ok(ClaimRecovery::Pending),
         AdmissionEvidence::Cancelled=>return Ok(ClaimRecovery::Cancelled),
         AdmissionEvidence::Occupied=>return Ok(ClaimRecovery::Occupied),
+        AdmissionEvidence::TerminalOnly=>return Ok(ClaimRecovery::TerminalOnly),
         AdmissionEvidence::Current(reference) | AdmissionEvidence::Retired(reference)=>reference,
     };
     let completed=match complete_discovered_admission(pool,claim,&evidence).await {

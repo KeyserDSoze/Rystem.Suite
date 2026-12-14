@@ -262,6 +262,8 @@ DECLARE
     confirmations integer := 0;
     cancellations integer := 0;
     occupants integer := 0;
+    applied_frame bytea;
+    quarantined_frame bytea;
     boundary text;
     found_generation bigint;
     found_sequence bigint;
@@ -292,6 +294,17 @@ BEGIN
         WHERE o.organization_id=p_org AND o.event_id=p_id;
     IF FOUND AND stored.frame IS DISTINCT FROM p_frame THEN
         RAISE EXCEPTION 'outbox event frame conflict' USING ERRCODE='55000';
+    END IF;
+    -- Terminal history by event key is not admission confirmation. It
+    -- independently blocks a first send when no stronger reference exists.
+    SELECT i.frame INTO applied_frame FROM identity.event_inbox i
+        WHERE i.organization_id=p_org AND i.consumer='identity' AND i.event_id=p_id;
+    SELECT q.frame INTO quarantined_frame FROM identity.event_quarantine q
+        WHERE q.organization_id=p_org AND q.consumer='identity' AND q.event_id=p_id;
+    IF (applied_frame IS NOT NULL AND quarantined_frame IS NOT NULL)
+       OR (applied_frame IS NOT NULL AND applied_frame IS DISTINCT FROM p_frame)
+       OR (quarantined_frame IS NOT NULL AND quarantined_frame IS DISTINCT FROM p_frame) THEN
+        RAISE EXCEPTION 'outbox terminal evidence conflict' USING ERRCODE='55000';
     END IF;
     FOR a IN SELECT q.* FROM identity.admission_confirmation q
         WHERE q.organization_id=p_org AND q.consumer='identity' AND q.event_id=p_id
@@ -373,7 +386,11 @@ BEGIN
     ELSIF cancellations=1 THEN
         boundary := 'cancelled';
     ELSIF confirmations=0 THEN
-        boundary := 'unproven';
+        IF applied_frame IS NOT NULL OR quarantined_frame IS NOT NULL THEN
+            boundary := 'terminal-only';
+        ELSE
+            boundary := 'unproven';
+        END IF;
     END IF;
     RETURN QUERY SELECT boundary,found_generation,found_sequence,
         found_events,found_exhaustion,found_durable;
@@ -413,6 +430,12 @@ BEGIN
        OR c.consumer_created IS DISTINCT FROM p_durable THEN
         RAISE EXCEPTION 'outbox reservation checkpoint conflict' USING ERRCODE='55000';
     END IF;
+    -- Match the lock order of recovery finalization: checkpoint, terminal
+    -- key, then outbox. The terminal writers use the same event-key lock.
+    IF p_id IS NULL OR p_id='00000000-0000-0000-0000-000000000000' THEN
+        RAISE EXCEPTION 'invalid outbox event' USING ERRCODE='23514';
+    END IF;
+    PERFORM identity.lock_inbox_key(p_org,'identity',p_id);
     SELECT e.status INTO evidence FROM identity.inspect_outbox_admission_evidence(p_org,p_id,p_frame) e;
     IF NOT FOUND OR evidence IS DISTINCT FROM 'unproven' THEN
         RAISE EXCEPTION 'outbox admission history blocks reservation' USING ERRCODE='55000';
@@ -541,6 +564,10 @@ BEGIN
               WHERE k.organization_id=p_org AND k.consumer='identity' AND k.pending_event=o.event_id)
           AND NOT EXISTS (SELECT 1 FROM identity.admission_cancellation k
               WHERE k.organization_id=p_org AND k.consumer='identity' AND k.occupied_event=o.event_id)
+          AND NOT EXISTS (SELECT 1 FROM identity.event_inbox i
+              WHERE i.organization_id=p_org AND i.consumer='identity' AND i.event_id=o.event_id)
+          AND NOT EXISTS (SELECT 1 FROM identity.event_quarantine q
+              WHERE q.organization_id=p_org AND q.consumer='identity' AND q.event_id=o.event_id)
         ORDER BY o.due_at,o.event_id
         LIMIT 1 FOR UPDATE OF o SKIP LOCKED;
     IF NOT FOUND THEN

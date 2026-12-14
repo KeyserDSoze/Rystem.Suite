@@ -2777,3 +2777,15 @@ one-shot reservation independently validates the claim before any send.
 No automatic retry, implicit release or production privileges. This policy
 requires exclusive admitted producers: absence of durable history alone is
 not evidence of broker nonpublication outside that boundary.
+
+## Terminal-only inbox history blocks first publication (#362)
+
+The event-keyed discovery validates exact applied and quarantined frames
+and rejects mutually contradictory terminal outcomes. When no admission
+reference exists, terminal-only evidence is a distinct non-action, not
+proof of broker admission or permission to complete or resend. The
+first-publication selector excludes both terminal tables. Authoritative
+reservation takes the existing terminal key lock after the checkpoint lock
+and before rechecking evidence and acquiring the outbox row. The tests
+include explicitly labelled owner fixture injection without a broker claim;
+no production migration or privilege change is introduced.
