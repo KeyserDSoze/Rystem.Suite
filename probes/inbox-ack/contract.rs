@@ -934,7 +934,14 @@ async fn real_maintenance_rotation() {
     assert_eq!(state(&owner).await, (2, 2));
     // Rotation is not activation: even a fresh healthy broker must not
     // permit a reservation until the explicit activation audit commits.
-    use repository::ActivationDisposition;
+    use repository::{ActivationDisposition, ActivationStatus};
+    let expected_hold = ActivationStatus::Held { generation: 2, previous_generation: 1,
+        review_id: "e7e7e7e7-e7e7-e7e7-e7e7-e7e7e7e7e7e7".to_owned(),
+        fence_id: "e8e8e8e8-e8e8-e8e8-e8e8-e8e8e8e8e8e8".to_owned() };
+    assert_eq!(repo.inspect_activation(&owner, receipt.pin()).await.unwrap(), expected_hold);
+    assert_eq!(repo.inspect_activation(&other, receipt.pin()).await.unwrap_err(), InboxError::ScopeMismatch);
+    let old_values: Vec<String> = serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_A").unwrap()).unwrap();
+    assert_eq!(repo.inspect_activation(&owner, [&old_values[0], &old_values[1], &old_values[2]]).await.unwrap_err(), InboxError::TerminalConflict);
     assert!(fresh.inspect_activation_hold(&repo, &owner).await.unwrap());
     assert_eq!(fresh.inspect_activation_hold(&repo, &other).await.unwrap_err(),
         RecoveryError::Inbox(InboxError::ScopeMismatch));
@@ -954,6 +961,12 @@ async fn real_maintenance_rotation() {
         .fetch_one(&owner).await.unwrap();
     assert_eq!(activations, 1);
     assert!(!fresh.inspect_activation_hold(&repo, &owner).await.unwrap());
+    let activated = ActivationStatus::Activated { generation: 2, previous_generation: 1,
+        review_id: "e7e7e7e7-e7e7-e7e7-e7e7-e7e7e7e7e7e7".to_owned(),
+        fence_id: "e8e8e8e8-e8e8-e8e8-e8e8-e8e8e8e8e8e8".to_owned() };
+    assert_eq!(repo.inspect_activation(&owner, receipt.pin()).await.unwrap(), activated);
     // Fixture operator explicitly releases its external fence only now.
     assert_eq!(fresh.publish_admitted(&repo, &owner, &mut producer, &event(a, 234)).await.unwrap(), 1);
+    // A committed activation remains observable even after the broker is nonempty.
+    assert_eq!(repo.inspect_activation(&owner, receipt.pin()).await.unwrap(), activated);
 }
