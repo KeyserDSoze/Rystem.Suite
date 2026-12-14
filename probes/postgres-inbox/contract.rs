@@ -317,7 +317,7 @@ async fn real_sealed_checkpoint_refuses_rust_cursor_and_old_evidence() {
 
 #[tokio::test]
 async fn real_resolution_receipt_inspection_after_commit_and_rotation() {
-    use repository::{ResolutionStatus, CheckpointResolution, IncidentDisposition, ReviewDisposition};
+    use repository::{ResolutionStatus, CheckpointResolution, IncidentDisposition, ReviewDisposition, SaturationResolutionCommand, SealDisposition};
     let port = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
     let owner = pool(port, "outbox_a", "outbox_fixture_owner", "fixture-outbox-owner").await;
     let other = pool(port, "outbox_b", "outbox_fixture_owner", "fixture-outbox-owner").await;
@@ -342,12 +342,42 @@ async fn real_resolution_receipt_inspection_after_commit_and_rotation() {
         ReviewDisposition::Recorded);
     assert_eq!(repo.inspect_resolution(&owner, old).await.unwrap(),
         ResolutionStatus::Unsealed { generation: 1, cursor: 1 });
-    // Trusted fixture owner asserts external fencing. Inspection itself
-    // neither invokes this mutation nor authorizes operational release.
-    sqlx::query("SELECT identity.resolve_saturation_and_seal(organization_id,'rust-resolution-projection',
-        'dddddddd-dddd-dddd-dddd-dddddddddddd','dededede-dede-dede-dede-dededededede',1,1,$1,$2,$3)
-        FROM r_suite.organization_identity")
-        .bind(old[0]).bind(old[1]).bind(old[2]).execute(&owner).await.unwrap();
+    // Trusted fixture owner asserts external fencing; the command does
+    // not establish that fence itself.
+    let command = SaturationResolutionCommand { review_id: [221;16],
+        fence_id: [222;16], generation: 1, cursor: 1 };
+    assert_eq!(repo.resolve_saturation_and_seal(&other, command, old).await.unwrap_err(), InboxError::ScopeMismatch);
+    assert_eq!(repo.resolve_saturation_and_seal(&owner, command, fresh).await.unwrap_err(), InboxError::TerminalConflict);
+    for invalid in [
+        SaturationResolutionCommand { review_id: [0;16], ..command },
+        SaturationResolutionCommand { fence_id: [0;16], ..command },
+        SaturationResolutionCommand { generation: 0, ..command },
+        SaturationResolutionCommand { generation: u64::MAX, ..command },
+        SaturationResolutionCommand { cursor: u64::MAX, ..command },
+    ] {
+        assert_eq!(repo.resolve_saturation_and_seal(&owner, invalid, old).await.unwrap_err(),
+            InboxError::InvalidTerminalDecision);
+    }
+    for stale in [
+        SaturationResolutionCommand { review_id: [223;16], ..command },
+        SaturationResolutionCommand { generation: 2, ..command },
+        SaturationResolutionCommand { cursor: 0, ..command },
+    ] {
+        assert_eq!(repo.resolve_saturation_and_seal(&owner, stale, old).await.unwrap_err(),
+            InboxError::TerminalConflict);
+    }
+    assert_eq!(repo.inspect_resolution(&owner, old).await.unwrap(),
+        ResolutionStatus::Unsealed { generation: 1, cursor: 1 });
+    let sealed = repo.resolve_saturation_and_seal(&owner, command, old).await.unwrap();
+    assert_eq!(sealed.scope(), a);
+    assert_eq!(sealed.consumer(), "rust-resolution-projection");
+    assert_eq!(sealed.command(), command);
+    assert_eq!(sealed.disposition(), SealDisposition::Sealed);
+    assert_eq!(repo.resolve_saturation_and_seal(&owner, command, old).await.unwrap().disposition(),
+        SealDisposition::Duplicate);
+    assert_eq!(repo.resolve_saturation_and_seal(&owner,
+        SaturationResolutionCommand { fence_id: [224;16], ..command }, old).await.unwrap_err(),
+        InboxError::Collision);
     let receipt = ResolutionStatus::Resolved { generation: 1, cursor: 1, source_high: 1,
         review_id: "dddddddd-dddd-dddd-dddd-dddddddddddd".to_owned(),
         fence_id: "dededede-dede-dede-dede-dededededede".to_owned() };
@@ -366,6 +396,8 @@ async fn real_resolution_receipt_inspection_after_commit_and_rotation() {
     assert_eq!(repo.inspect_resolution(&owner, old).await.unwrap_err(), InboxError::TerminalConflict);
     assert_eq!(repo.inspect_resolution(&owner, fresh).await.unwrap(),
         ResolutionStatus::Unsealed { generation: 2, cursor: 0 });
+    assert_eq!(repo.resolve_saturation_and_seal(&owner, command, old).await.unwrap_err(),
+        InboxError::TerminalConflict);
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.recovery_resolution WHERE consumer='rust-resolution-projection'")
         .fetch_one(&owner).await.unwrap();
     assert_eq!(count, 1);
