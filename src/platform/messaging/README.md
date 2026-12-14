@@ -2508,3 +2508,13 @@ observations. Missing evidence, same event ID, wrong hold or stale reference
 cannot authorize cancellation. The ordinary cancellation path remains separate;
 external producer/topology serialization is still required. No automatic
 retry, hold release or production enrollment is introduced.
+
+## Held cancellation attribution and reconciliation (#338)
+
+The held cancellation operation now atomically records an immutable named
+hold link to its existing cancellation receipt. The shared current/retired
+projection validates the same boundary and original event plus the exact
+reviewed occupant. A committed explicit cancellation can be observed again
+without contacting NATS, including without replay intent. Ordinary
+cancellation is not retroactively attributed; no missing-evidence cancellation
+or implicit retry/release is authorized.

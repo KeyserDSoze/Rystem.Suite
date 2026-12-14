@@ -2038,6 +2038,11 @@ impl ScopedRecovery {
             .await.map_err(RecoveryError::Inbox)?;
         let held_confirmation=repo.inspect_held_admission_confirmation(pool,event,command.hold,command.sequence,pin)
             .await.map_err(RecoveryError::Inbox)?;
+        let held_cancellation=match &finalization {
+            AdmissionFinalization::Cancelled(receipt)=>repo.inspect_held_admission_cancellation(
+                pool,event,command.hold,command.sequence,receipt.occupant(),pin).await.map_err(RecoveryError::Inbox)?,
+            _=>false,
+        };
         let active=matches!(&hold,MaintenanceReceipt::Open{current_generation,..} if *current_generation==blockers.generation)
             && blockers.maintenance_held;
         let named_hold=active || matches!(&hold,MaintenanceReceipt::Released{released_generation,..}
@@ -2047,6 +2052,7 @@ impl ScopedRecovery {
             (AdmissionFinalization::Confirmed,ReplayIntentStatus::Confirmed)=>HeldPendingAction::Confirmed,
             (AdmissionFinalization::Confirmed,ReplayIntentStatus::Absent) if held_confirmation=>HeldPendingAction::Confirmed,
             (AdmissionFinalization::Cancelled(_),ReplayIntentStatus::Cancelled)=>HeldPendingAction::Cancelled,
+            (AdmissionFinalization::Cancelled(_),ReplayIntentStatus::Absent) if held_cancellation=>HeldPendingAction::Cancelled,
             (AdmissionFinalization::Confirmed|AdmissionFinalization::Cancelled(_),ReplayIntentStatus::Absent) if active=>
                 HeldPendingAction::FinalizedWithoutIntent,
             (AdmissionFinalization::NoReceipt,ReplayIntentStatus::Absent|ReplayIntentStatus::Pending)
@@ -2094,6 +2100,12 @@ impl ScopedRecovery {
             || repo.inspect_held_admission_confirmation(pool,event,command.hold,command.sequence,pin)
                 .await.map_err(RecoveryError::Inbox)?!=held_confirmation {
             return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        if let AdmissionFinalization::Cancelled(receipt)=&finalization {
+            if repo.inspect_held_admission_cancellation(pool,event,command.hold,command.sequence,receipt.occupant(),pin)
+                .await.map_err(RecoveryError::Inbox)?!=held_cancellation {
+                return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+            }
         }
         Ok(action)
     }
@@ -2405,9 +2417,16 @@ impl ScopedRecovery {
         if occupied.scope()!=self.scope || occupied.id()==pending.id() {
             return Err(RecoveryError::InvalidEvidence);
         }
-        if self.inspect_held_pending_plan(repo,pool,pending,command).await?
-            !=HeldPendingAction::DistinctOccupantReviewRequired {
-            return Err(RecoveryError::InvalidEvidence);
+        match self.inspect_held_pending_plan(repo,pool,pending,command).await? {
+            HeldPendingAction::Cancelled=>{
+                if repo.inspect_held_admission_cancellation(pool,pending,command.hold,command.sequence,occupied,self.pin.values())
+                    .await.map_err(RecoveryError::Inbox)? {
+                    return Ok(command.sequence);
+                }
+                return Err(RecoveryError::InvalidEvidence);
+            }
+            HeldPendingAction::DistinctOccupantReviewRequired=>(),
+            _=>return Err(RecoveryError::InvalidEvidence),
         }
         let (subject,frame)=self.retained("EVENTS",command.sequence,65636).await?;
         if subject!=occupied.subject() || frame!=occupied.encode() {

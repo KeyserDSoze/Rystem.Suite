@@ -2370,18 +2370,32 @@ impl InboxRepository {
     pub async fn inspect_held_admission_confirmation(&self,pool:&PgPool,envelope:&EventEnvelope,
         hold:MaintenanceHoldCommand,sequence:u64,pin:[&str;3])->Result<bool,InboxError>
     {
-        self.inspect_held_confirmation_at(pool,envelope,hold,sequence,pin,false).await
+        self.inspect_held_finalization_at(pool,envelope,hold,sequence,pin,false,None).await
     }
 
     /// Exact fully retired generation; never current admission authority.
     pub async fn inspect_retired_held_admission_confirmation(&self,pool:&PgPool,envelope:&EventEnvelope,
         hold:MaintenanceHoldCommand,sequence:u64,pin:[&str;3])->Result<bool,InboxError>
     {
-        self.inspect_held_confirmation_at(pool,envelope,hold,sequence,pin,true).await
+        self.inspect_held_finalization_at(pool,envelope,hold,sequence,pin,true,None).await
     }
 
-    async fn inspect_held_confirmation_at(&self,pool:&PgPool,envelope:&EventEnvelope,
-        hold:MaintenanceHoldCommand,sequence:u64,pin:[&str;3],retired:bool)->Result<bool,InboxError>
+    /// Exact cancellation and independently supplied occupant evidence.
+    pub async fn inspect_held_admission_cancellation(&self,pool:&PgPool,pending:&EventEnvelope,
+        hold:MaintenanceHoldCommand,sequence:u64,occupied:&EventEnvelope,pin:[&str;3])->Result<bool,InboxError>
+    {
+        self.inspect_held_finalization_at(pool,pending,hold,sequence,pin,false,Some(occupied)).await
+    }
+
+    /// Retired cancellation observation does not authorize current mutation.
+    pub async fn inspect_retired_held_admission_cancellation(&self,pool:&PgPool,pending:&EventEnvelope,
+        hold:MaintenanceHoldCommand,sequence:u64,occupied:&EventEnvelope,pin:[&str;3])->Result<bool,InboxError>
+    {
+        self.inspect_held_finalization_at(pool,pending,hold,sequence,pin,true,Some(occupied)).await
+    }
+
+    async fn inspect_held_finalization_at(&self,pool:&PgPool,envelope:&EventEnvelope,
+        hold:MaintenanceHoldCommand,sequence:u64,pin:[&str;3],retired:bool,occupied:Option<&EventEnvelope>)->Result<bool,InboxError>
     {
         if hold.hold_id==[0;16] { return Err(InboxError::InvalidTerminalDecision); }
         let generation=i64::try_from(hold.generation).ok().filter(|n|*n>0)
@@ -2390,9 +2404,13 @@ impl InboxRepository {
             .ok_or(InboxError::InvalidTerminalDecision)?;
         let frame=envelope.encode();
         self.validate_frame(&envelope.subject(),&frame)?;
+        if let Some(occupant)=occupied {
+            self.validate_frame(&occupant.subject(),&occupant.encode())?;
+            if occupant.id()==envelope.id() { return Err(InboxError::InvalidTerminalDecision); }
+        }
         let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
         self.verify_marker(&mut tx).await?;
-        let row:Option<(Option<String>,Option<String>,Option<Vec<u8>>,bool)>=sqlx::query_as(
+        let row:Option<(Option<String>,Option<String>,Option<Vec<u8>>,Option<String>,Option<Vec<u8>>,bool)>=sqlx::query_as(
             "WITH boundary AS (
                 SELECT c.organization_id,c.consumer,c.generation,c.events_created,c.exhaustion_created,
                     c.consumer_created,c.admission_floor,c.admission_sequence
@@ -2405,8 +2423,23 @@ impl InboxRepository {
                     ON c.organization_id=t.organization_id AND c.consumer=t.consumer AND c.generation>t.generation
                 WHERE $8 AND t.organization_id=$1::uuid AND t.consumer=$2 AND t.generation=$3
                     AND t.pruned_through=t.last_advisory
+             ), attribution AS (
+                SELECT organization_id,consumer,generation,source_sequence,hold_id
+                FROM identity.held_admission_confirmation WHERE NOT $9
+                UNION ALL
+                SELECT organization_id,consumer,generation,source_sequence,hold_id
+                FROM identity.held_admission_cancellation WHERE $9
+             ), finalization AS (
+                SELECT organization_id,consumer,generation,source_sequence,event_id,frame,
+                    NULL::uuid AS occupied_event,NULL::bytea AS occupied_frame,
+                    events_created,exhaustion_created,consumer_created
+                FROM identity.admission_confirmation WHERE NOT $9
+                UNION ALL
+                SELECT organization_id,consumer,generation,source_sequence,pending_event,pending_frame,
+                    occupied_event,occupied_frame,events_created,exhaustion_created,consumer_created
+                FROM identity.admission_cancellation WHERE $9
              )
-             SELECT x.hold_id::text,a.event_id::text,a.frame,
+             SELECT x.hold_id::text,a.event_id::text,a.frame,a.occupied_event::text,a.occupied_frame,
                 CASE WHEN x.hold_id IS NULL THEN true ELSE coalesce(
                     a.source_sequence<=b.admission_floor
                     AND (b.admission_sequence IS NULL OR b.admission_sequence>a.source_sequence)
@@ -2431,13 +2464,16 @@ impl InboxRepository {
                                   AND t.events_created=r.events_created AND t.exhaustion_created=r.exhaustion_created
                                   AND t.consumer_created=r.consumer_created AND t.pruned_through=t.last_advisory))))
                     AND NOT EXISTS (SELECT 1 FROM identity.admission_cancellation k
-                        WHERE k.organization_id=b.organization_id AND k.consumer=b.consumer
+                        WHERE NOT $9 AND k.organization_id=b.organization_id AND k.consumer=b.consumer
+                          AND k.generation=b.generation AND k.source_sequence=x.source_sequence)
+                    AND NOT EXISTS (SELECT 1 FROM identity.admission_confirmation k
+                        WHERE $9 AND k.organization_id=b.organization_id AND k.consumer=b.consumer
                           AND k.generation=b.generation AND k.source_sequence=x.source_sequence),false) END
              FROM boundary b
              JOIN identity.recovery_checkpoint c ON c.organization_id=b.organization_id AND c.consumer=b.consumer
-             LEFT JOIN identity.held_admission_confirmation x ON x.organization_id=b.organization_id
+             LEFT JOIN attribution x ON x.organization_id=b.organization_id
                 AND x.consumer=b.consumer AND x.generation=b.generation AND x.source_sequence=$4
-             LEFT JOIN identity.admission_confirmation a ON a.organization_id=x.organization_id
+             LEFT JOIN finalization a ON a.organization_id=x.organization_id
                 AND a.consumer=x.consumer AND a.generation=x.generation AND a.source_sequence=x.source_sequence
              LEFT JOIN identity.maintenance_hold h ON h.organization_id=x.organization_id
                 AND h.consumer=x.consumer AND h.hold_id=x.hold_id
@@ -2446,14 +2482,24 @@ impl InboxRepository {
              WHERE b.events_created=$5 AND b.exhaustion_created=$6 AND b.consumer_created=$7
                 AND identity.maintenance_openings_consistent(c.organization_id,c.consumer,c.maintenance_hold_id)",
         ).bind(&self.organization).bind(self.consumer.as_str()).bind(generation).bind(sequence)
-            .bind(pin[0]).bind(pin[1]).bind(pin[2]).bind(retired).fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
-        let (stored_hold,id,stored,valid)=row.ok_or(InboxError::TerminalConflict)?;
+            .bind(pin[0]).bind(pin[1]).bind(pin[2]).bind(retired).bind(occupied.is_some())
+            .fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
+        let (stored_hold,id,stored,occupant_id,occupant_frame,valid)=row.ok_or(InboxError::TerminalConflict)?;
         if !valid { return Err(InboxError::TerminalConflict); }
         let found=match (stored_hold,id,stored) {
-            (None,None,None)=>false,
+            (None,None,None) if occupant_id.is_none() && occupant_frame.is_none()=>false,
             (Some(h),Some(id),Some(f))=>{
                 if h!=uuid(&hold.hold_id) || id!=uuid(envelope.id().as_bytes()) || f!=frame {
                     return Err(InboxError::Collision);
+                }
+                match (occupied,occupant_id,occupant_frame) {
+                    (None,None,None)=>(),
+                    (Some(expected),Some(id),Some(frame))=>{
+                        if id!=uuid(expected.id().as_bytes()) || frame!=expected.encode() {
+                            return Err(InboxError::Collision);
+                        }
+                    }
+                    _=>return Err(InboxError::TerminalConflict),
                 }
                 true
             }

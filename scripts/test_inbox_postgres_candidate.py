@@ -1265,8 +1265,9 @@ def cancellation_contract(f):
     assert state(a) == "2|0|f"
     assert f.sql(a, "SELECT count(*) FROM identity.admission_cancellation;") == "2"
     for operation in ("UPDATE identity.admission_cancellation SET source_sequence=source_sequence",
-                      "DELETE FROM identity.admission_cancellation","TRUNCATE identity.admission_cancellation"):
+                      "DELETE FROM identity.admission_cancellation","TRUNCATE identity.admission_cancellation CASCADE"):
         f.sql(a, operation + ";", fail="55000")
+    f.sql(a, "TRUNCATE identity.admission_cancellation;", fail="0A000")
     for role in ("outbox_a_writer", "outbox_a_relay"):
         f.sql(a, cancel(), role=role, fail="42501")
         f.sql(a, "SELECT * FROM identity.admission_cancellation;", role=role, fail="42501")

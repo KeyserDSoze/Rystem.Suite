@@ -1582,6 +1582,23 @@ END;
 $body$;
 REVOKE ALL ON FUNCTION identity.cancel_fenced_admission(uuid,text,uuid,bytea,bigint,uuid,bytea,text,text,text) FROM PUBLIC;
 
+CREATE TABLE identity.held_admission_cancellation (
+    organization_id uuid NOT NULL,
+    consumer text COLLATE "C" NOT NULL,
+    generation bigint NOT NULL CHECK (generation>0),
+    source_sequence bigint NOT NULL CHECK (source_sequence>0),
+    hold_id uuid NOT NULL,
+    PRIMARY KEY (organization_id,consumer,generation,source_sequence),
+    FOREIGN KEY (organization_id,consumer,generation,source_sequence)
+        REFERENCES identity.admission_cancellation(organization_id,consumer,generation,source_sequence),
+    FOREIGN KEY (organization_id,consumer,hold_id)
+        REFERENCES identity.maintenance_hold(organization_id,consumer,hold_id)
+);
+REVOKE ALL ON identity.held_admission_cancellation FROM PUBLIC;
+CREATE TRIGGER held_admission_cancellation_append_only
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON identity.held_admission_cancellation
+    FOR EACH STATEMENT EXECUTE FUNCTION identity.reject_recovery_review_mutation();
+
 -- An explicit held cancellation is authorized for the exact checkpoint
 -- reference, not whichever reservation a later inspection finds.
 CREATE FUNCTION identity.cancel_held_recovery_admission(
@@ -1613,8 +1630,11 @@ BEGIN
        OR NOT identity.replay_intents_consistent(p_org,p_consumer,c.generation) THEN
         RAISE EXCEPTION 'held cancellation checkpoint mismatch' USING ERRCODE='55000';
     END IF;
-    RETURN identity.cancel_fenced_admission(p_org,p_consumer,p_event,p_frame,p_sequence,
+    PERFORM identity.cancel_fenced_admission(p_org,p_consumer,p_event,p_frame,p_sequence,
         p_occupied,p_occupied_frame,p_events,p_exhaustion,p_durable);
+    INSERT INTO identity.held_admission_cancellation(organization_id,consumer,generation,source_sequence,hold_id)
+    VALUES(p_org,p_consumer,p_generation,p_sequence,p_hold);
+    RETURN 'cancelled';
 END;
 $body$;
 REVOKE ALL ON FUNCTION identity.cancel_held_recovery_admission(uuid,text,uuid,bigint,uuid,bytea,bigint,uuid,bytea,text,text,text) FROM PUBLIC;
