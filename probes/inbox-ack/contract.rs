@@ -1119,6 +1119,8 @@ async fn real_maintenance_rotation() {
     assert_eq!(fresh.preflight_pending_replay(&repo,&owner,replay).await.unwrap(),
         PendingReplayReady { generation:2,sequence:2 });
     assert_eq!(fresh.inspect_drain().await.unwrap().source_high,1);
+    assert!(!repo.inspect_replay_intent(&owner,&next,replay_hold,2,receipt.pin()).await.unwrap());
+    assert_eq!(repo.inspect_replay_intent(&other,&next,replay_hold,2,receipt.pin()).await.unwrap_err(),InboxError::ScopeMismatch);
     // Fixture operator independently serializes all producer/topology work.
     assert_eq!(fresh.replay_held_pending(&repo,&owner,&mut producer,replay).await.unwrap(),2);
     assert!(matches!(repo.inspect_admission_finalization(&owner,&next,2,2,receipt.pin()).await.unwrap(),
@@ -1126,6 +1128,12 @@ async fn real_maintenance_rotation() {
     assert_eq!(fresh.inspect_drain().await.unwrap().source_high,2);
     assert!(fresh.replay_held_pending(&repo,&owner,&mut producer,replay).await.is_err());
     assert_eq!(fresh.inspect_drain().await.unwrap().source_high,2);
+    assert!(repo.inspect_replay_intent(&owner,&next,replay_hold,2,receipt.pin()).await.unwrap());
+    assert_eq!(repo.inspect_replay_intent(&owner,&event(a,236),replay_hold,2,receipt.pin()).await.unwrap_err(),InboxError::Collision);
+    assert_eq!(repo.inspect_replay_intent(&owner,&next,replay_hold,2,historical_pin).await.unwrap_err(),InboxError::TerminalConflict);
+    let intent_count:i64=sqlx::query_scalar("SELECT count(*) FROM identity.pending_replay_intent")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(intent_count,1);
     assert!(matches!(repo.inspect_maintenance_hold(&owner,receipt.pin()).await.unwrap(),
         MaintenanceHoldStatus::Held { generation:2,.. }));
 }

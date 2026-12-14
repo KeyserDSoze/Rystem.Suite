@@ -1013,6 +1013,24 @@ def maintenance_hold_contract(f):
     assert held()==hold_id
     assert f.sql(a,opening())=="duplicate"
     f.sql(a,opening(id=event_id(249)),fail="23505")
+    def intent(id=hold_id,generation=1,cursor=0,sequence=1,org=ORG_A,pin=PIN):
+        pins=",".join(f"'{v}'" for v in pin)
+        return (f"SELECT identity.authorize_pending_replay('{org}','{consumer}','{id}',{generation},{cursor},{sequence},"
+                f"'{event_id(248)}',decode('{envelope(ORG_A,248).hex()}','hex'),{pins});")
+
+    for invalid in (intent(id=event_id(249)),intent(generation=2),intent(cursor=1),intent(sequence=2),intent(pin=NEW_PIN)):
+        f.sql(a,invalid,fail="55000")
+    f.sql(a,intent(org=ORG_B),fail="23503")
+    for role in ("outbox_a_writer","outbox_a_relay"):
+        f.sql(a,intent(),role=role,fail="42501")
+        f.sql(a,"SELECT * FROM identity.pending_replay_intent;",role=role,fail="42501")
+    assert f.sql(a,"BEGIN; "+intent()+" ROLLBACK;")=="authorized"
+    assert f.sql(a,f"SELECT count(*) FROM identity.pending_replay_intent WHERE consumer='{consumer}';")=="0"
+    assert f.sql(a,intent())=="authorized"
+    f.sql(a,intent(),fail="55000")
+    assert f.sql(a,f"SELECT count(*) FROM identity.pending_replay_intent WHERE consumer='{consumer}';")=="1"
+    for operation in ("UPDATE identity.pending_replay_intent SET generation=generation","DELETE FROM identity.pending_replay_intent","TRUNCATE identity.pending_replay_intent"):
+        f.sql(a,operation+";",fail="55000")
     # Previously reserved publication may still be reconciled, but no
     # new reservation can enter while the hold is active.
     assert f.sql(a,f"SELECT identity.confirm_recovery_admission({key},'{event_id(248)}',decode('{envelope(ORG_A,248).hex()}','hex'),1,{old});")=="confirmed"
