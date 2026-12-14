@@ -937,6 +937,8 @@ def run(workspace, bundle, evidence):
     inbox_command = ["cargo", "test", "--locked", "-p", "r-suite-messaging",
                      "--test", "inbox_ack_candidate"]
     build = compile_candidate(inbox_command, workspace)
+    subprocess.run([*inbox_command, "held_pending_plan_policy_is_conservative", "--", "--exact"],
+                   cwd=workspace, check=True, timeout=30)
     executables = [item["executable"] for item in map(json.loads, build.splitlines())
                    if item.get("reason") == "compiler-artifact"
                    and item.get("target", {}).get("name") == "inbox_ack_candidate"

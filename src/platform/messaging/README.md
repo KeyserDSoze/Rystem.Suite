@@ -2413,3 +2413,31 @@ remains unchanged. The real fixtures exercise single-gap one-step
 transitions, mixed range blockers and saturation state before and after
 activation, release, publication and topology replacement. No production
 deployment or external fencing capability is introduced.
+
+
+## Held pending admission recovery planner (#331–332)
+
+The separate exact held-reservation planner combines the durable
+generation, original frame/sequence, named hold, replay intent and
+mutually exclusive finalization receipt with repeated live source and
+terminal observations only while a reservation remains pending.
+An unallocated sequence with no intent and no terminal receipt may
+be reviewed for an explicit first replay only after the existing
+strict replay preflight. A committed intent with unallocated source
+is ambiguous; an allocated hole remains missing evidence, even if a
+terminal receipt exists. A distinct retained occupant requires a
+separate independently fenced review and cannot trigger automatic
+cancellation. An exact retained publication can be explicitly
+confirmed, never resent by this API.
+
+The confirmation-only entrypoint repeats the exact plan before
+delegating to the existing commit path. It has no producer capability,
+cancellation or release. A committed intent confirmation remains
+observable without the broker, after release or replacement of the
+old topology. Ordinary finalization without intent is deliberately
+not attributed to the hold and is not an idempotent confirmation
+authorization in this interface. The independent external serialization
+requirement remains in force. The real process-separated replay fixture
+exercises the ambiguous intent, later exact publication, explicit
+confirmation and receipt recovery after broker replacement; a pure
+bounded classification contract runs before starting the broker.

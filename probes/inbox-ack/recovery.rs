@@ -2089,6 +2089,39 @@ impl ScopedRecovery {
         Ok(action)
     }
 
+    /// Confirmation-only explicit recovery under the named hold. The
+    /// exact committed intent is observable without broker access. For
+    /// an ordinary finalized reservation with no intent, the planner
+    /// exposes the receipt but does not attribute it to this hold.
+    pub async fn confirm_held_pending(&self,repo:&InboxRepository,pool:&PgPool,
+        event:&EventEnvelope,command:PendingReplayCommand)->Result<u64,RecoveryError>
+    {
+        match self.inspect_held_pending_plan(repo,pool,event,command).await? {
+            HeldPendingAction::Confirmed=>Ok(command.sequence),
+            HeldPendingAction::ConfirmRetained=>{
+                if self.inspect_held_pending_plan(repo,pool,event,command).await?!=HeldPendingAction::ConfirmRetained {
+                    return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+                }
+                // Independent external producer/topology serialization
+                // remains required through the existing exact SQL commit.
+                let intent=repo.inspect_replay_status(pool,event,command.hold,command.sequence,self.pin.values())
+                    .await.map_err(RecoveryError::Inbox)?;
+                match intent {
+                    ReplayIntentStatus::Pending=>self.reconcile_interrupted_replay(repo,pool,event,command).await,
+                    ReplayIntentStatus::Absent=>{
+                        if repo.pending_admission(pool,event,self.pin.values()).await.map_err(RecoveryError::Inbox)?
+                            !=command.sequence {
+                            return Err(RecoveryError::Inbox(InboxError::Collision));
+                        }
+                        self.confirm_retained_publication(repo,pool,event,command.sequence).await
+                    }
+                    _=>Err(RecoveryError::Inbox(InboxError::TerminalConflict)),
+                }
+            }
+            _=>Err(RecoveryError::InvalidEvidence),
+        }
+    }
+
     /// Inspect the exact original intent, without producer credentials.
     /// Finalized and absent intents are database-only observations.
     pub async fn inspect_interrupted_replay(&self,repo:&InboxRepository,pool:&PgPool,
