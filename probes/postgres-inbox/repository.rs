@@ -84,6 +84,16 @@ pub enum ReviewDisposition {
     Duplicate,
 }
 
+/// Database-only status for the exact current generation. A receipt is
+/// not authority to rotate, release admission or access broker state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolutionStatus {
+    Unsealed { generation: u64, cursor: u64 },
+    SealedWithoutResolution { generation: u64, cursor: u64 },
+    Resolved { generation: u64, cursor: u64, source_high: u64,
+        review_id: String, fence_id: String },
+}
+
 pub type EffectFuture<'a> = Pin<Box<dyn Future<Output = Result<(), InboxError>> + Send + 'a>>;
 
 /// A trusted caller supplies a DB-local handler and authenticated pool.
@@ -406,6 +416,58 @@ impl InboxRepository {
         tx.commit().await.map_err(|_| InboxError::Storage)?;
         Ok(IncidentSnapshot { generation: generation as u64,
             current_cursor: current as u64, incidents })
+    }
+
+    /// Observe the exact current pinned generation even after sealing.
+    /// No historical receipt is silently substituted after rotation.
+    pub async fn inspect_resolution(&self, pool: &PgPool, pin: [&str;3])
+        -> Result<ResolutionStatus, InboxError>
+    {
+        let mut tx = pool.begin().await.map_err(|_| InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let row: Option<(i64, i64, bool, bool, bool, Option<String>, Option<String>,
+            Option<i64>, Option<bool>)> = sqlx::query_as(
+            "SELECT c.generation,c.last_advisory,c.sealed,c.admission_event IS NOT NULL,
+                EXISTS(SELECT 1 FROM identity.recovery_incident i
+                    WHERE i.organization_id=c.organization_id AND i.consumer=c.consumer
+                      AND i.generation=c.generation),
+                x.review_id::text,x.fence_id::text,r.source_high,
+                CASE WHEN x.review_id IS NOT NULL THEN
+                    coalesce(r.generation=c.generation AND r.review_cursor=c.last_advisory
+                      AND x.final_cursor=c.last_advisory AND r.events_created=c.events_created
+                      AND r.exhaustion_created=c.exhaustion_created AND r.consumer_created=c.consumer_created
+                      AND r.source_high>=c.admission_floor
+                      AND cardinality(r.event_ids)=r.source_high AND cardinality(r.frames_hex)=r.source_high
+                      AND cardinality(r.outcomes)=r.source_high
+                      AND x.review_id<>'00000000-0000-0000-0000-000000000000'::uuid
+                      AND x.fence_id<>'00000000-0000-0000-0000-000000000000'::uuid,false)
+                ELSE NULL END
+             FROM identity.recovery_checkpoint c
+             LEFT JOIN identity.recovery_resolution x ON x.organization_id=c.organization_id
+               AND x.consumer=c.consumer AND x.generation=c.generation
+             LEFT JOIN identity.recovery_review r ON r.organization_id=x.organization_id
+               AND r.consumer=x.consumer AND r.review_id=x.review_id
+             WHERE c.organization_id=$1::uuid AND c.consumer=$2
+               AND c.events_created=$3 AND c.exhaustion_created=$4 AND c.consumer_created=$5",
+        ).bind(&self.organization).bind(self.consumer.as_str())
+            .bind(pin[0]).bind(pin[1]).bind(pin[2])
+            .fetch_optional(&mut *tx).await.map_err(|_| InboxError::Storage)?;
+        let (generation, cursor, sealed, pending, incident, review, fence, high, matches) =
+            row.ok_or(InboxError::TerminalConflict)?;
+        if generation <= 0 || cursor < 0 || (sealed && (pending || incident)) {
+            return Err(InboxError::TerminalConflict);
+        }
+        let (generation, cursor) = (generation as u64, cursor as u64);
+        let status = match (review, fence, high, matches) {
+            (None, None, None, None) if !sealed => ResolutionStatus::Unsealed { generation, cursor },
+            (None, None, None, None) => ResolutionStatus::SealedWithoutResolution { generation, cursor },
+            (Some(review_id), Some(fence_id), Some(high), Some(true))
+                if sealed && (1..=32).contains(&high) =>
+                ResolutionStatus::Resolved { generation, cursor, source_high: high as u64, review_id, fence_id },
+            _ => return Err(InboxError::TerminalConflict),
+        };
+        tx.commit().await.map_err(|_| InboxError::Storage)?;
+        Ok(status)
     }
 
     /// Persist exact ordered terminal frame evidence; no clearance or admission.
