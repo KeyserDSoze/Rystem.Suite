@@ -94,6 +94,45 @@ pub enum ResolutionStatus {
         review_id: String, fence_id: String },
 }
 
+/// Explicit trusted-owner attestation. The fence identifier is not a
+/// broker lock or proof that producer and consumer operations are stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SaturationResolutionCommand {
+    pub review_id: [u8;16],
+    pub fence_id: [u8;16],
+    pub generation: u64,
+    pub cursor: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealDisposition {
+    Sealed,
+    Duplicate,
+}
+
+/// Constructed only after a committed resolution transaction. It confers
+/// no authority to rotate the broker or reopen producer admission.
+pub struct CommittedSealReceipt {
+    scope: EventScope,
+    consumer: String,
+    command: SaturationResolutionCommand,
+    disposition: SealDisposition,
+}
+
+impl fmt::Debug for CommittedSealReceipt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommittedSealReceipt")
+            .field("disposition", &self.disposition).finish_non_exhaustive()
+    }
+}
+
+impl CommittedSealReceipt {
+    pub fn scope(&self) -> EventScope { self.scope }
+    pub fn consumer(&self) -> &str { &self.consumer }
+    pub fn command(&self) -> SaturationResolutionCommand { self.command }
+    pub fn disposition(&self) -> SealDisposition { self.disposition }
+}
+
 pub type EffectFuture<'a> = Pin<Box<dyn Future<Output = Result<(), InboxError>> + Send + 'a>>;
 
 /// A trusted caller supplies a DB-local handler and authenticated pool.
@@ -416,6 +455,49 @@ impl InboxRepository {
         tx.commit().await.map_err(|_| InboxError::Storage)?;
         Ok(IncidentSnapshot { generation: generation as u64,
             current_cursor: current as u64, incidents })
+    }
+
+    /// Trusted owner must independently fence broker activity and revalidate
+    /// current retained evidence and drain. The SQL transaction verifies
+    /// the durable review and atomically resolves and seals the generation.
+    /// On an uncertain commit, inspect_resolution rather than auto-retry.
+    pub async fn resolve_saturation_and_seal(&self, pool: &PgPool,
+        command: SaturationResolutionCommand, pin: [&str;3])
+        -> Result<CommittedSealReceipt, InboxError>
+    {
+        if command.review_id == [0;16] || command.fence_id == [0;16]
+            || command.generation == 0
+        {
+            return Err(InboxError::InvalidTerminalDecision);
+        }
+        let generation = i64::try_from(command.generation).map_err(|_| InboxError::InvalidTerminalDecision)?;
+        let cursor = i64::try_from(command.cursor).map_err(|_| InboxError::InvalidTerminalDecision)?;
+        let mut tx = pool.begin().await.map_err(|_| InboxError::Storage)?;
+        let result = async {
+            self.verify_marker(&mut tx).await?;
+            let status: String = sqlx::query_scalar(
+                "SELECT identity.resolve_saturation_and_seal($1::uuid,$2,$3::uuid,$4::uuid,$5,$6,$7,$8,$9)",
+            ).bind(&self.organization).bind(self.consumer.as_str()).bind(uuid(&command.review_id))
+                .bind(uuid(&command.fence_id)).bind(generation).bind(cursor)
+                .bind(pin[0]).bind(pin[1]).bind(pin[2])
+                .fetch_one(&mut *tx).await.map_err(registration_error)?;
+            match status.as_str() {
+                "sealed" => Ok(SealDisposition::Sealed),
+                "duplicate" => Ok(SealDisposition::Duplicate),
+                _ => Err(InboxError::Storage),
+            }
+        }.await;
+        let disposition = match result {
+            Ok(value) => value,
+            Err(error) => {
+                tx.rollback().await.map_err(|_| InboxError::Storage)?;
+                return Err(error);
+            }
+        };
+        tx.commit().await.map_err(|_| InboxError::Storage)?;
+        Ok(CommittedSealReceipt {
+            scope: self.scope, consumer: self.consumer.as_str().to_owned(), command, disposition,
+        })
     }
 
     /// Observe the exact current pinned generation even after sealing.
