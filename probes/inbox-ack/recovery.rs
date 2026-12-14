@@ -1,6 +1,6 @@
 //! Isolated read-only broker recovery; fixed reviewed stream incarnation.
 use crate::producer::ScopedProducer;
-use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot};
+use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason};
 use async_nats::{Client, Request};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use r_suite_messaging::{Application, EventEnvelope, EventScope};
@@ -66,6 +66,21 @@ pub enum GapLatch {
 pub enum SaturationLatch {
     NotObserved,
     Latched { high_watermark: u64, disposition: IncidentDisposition },
+}
+
+/// Bounded diagnostic preflight; EvidenceComplete is not permission to clear
+/// a latch, publish, or rotate. No external maintenance fence is attested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaturationReview {
+    NoIncident,
+    GapPresent,
+    StillSaturated,
+    AdvisoryNotDrained,
+    PendingAdmission,
+    SourceRangeUnsupported,
+    SourceMissing { sequence: u64 },
+    SourceNotTerminal { sequence: u64 },
+    EvidenceComplete { generation: u64, cursor: u64, source_high: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -326,6 +341,66 @@ impl ScopedRecovery {
         let disposition = repo.record_saturation_incident(pool, cursor, capacity.high,
             self.pin.values()).await.map_err(RecoveryError::Inbox)?;
         Ok(SaturationLatch::Latched { high_watermark: capacity.high, disposition })
+    }
+
+    /// Evaluate only saturation incidents with a complete, bounded retained
+    /// source range. A gap requires independent reconciliation evidence.
+    pub async fn review_saturation(&self, repo: &InboxRepository, pool: &PgPool)
+        -> Result<SaturationReview, RecoveryError>
+    {
+        let incident = self.inspect_incidents(repo, pool).await?;
+        if incident.incidents.is_empty() {
+            return Ok(SaturationReview::NoIncident);
+        }
+        if incident.incidents.iter().any(|entry| entry.reason == IncidentReason::Gap) {
+            return Ok(SaturationReview::GapPresent);
+        }
+        let capacity = self.advisory_capacity().await?;
+        if capacity.high < incident.current_cursor {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        if capacity.saturated() {
+            return Ok(SaturationReview::StillSaturated);
+        }
+        if capacity.high != incident.current_cursor || capacity.messages != 0
+            || incident.incidents.iter().any(|entry| entry.observed_high > incident.current_cursor)
+        {
+            return Ok(SaturationReview::AdvisoryNotDrained);
+        }
+        if self.inspect_pending(repo, pool).await? != PendingAdmissionObservation::Idle {
+            return Ok(SaturationReview::PendingAdmission);
+        }
+        let scan = self.start_source_scan(repo, pool).await?;
+        if scan.advisory_next.checked_sub(1) != Some(incident.current_cursor) {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        if scan.high == 0 || scan.high > MAX_SOURCE_PAGE as u64 {
+            return Ok(SaturationReview::SourceRangeUnsupported);
+        }
+        let page = self.inspect_source_page(repo, pool, &scan, MAX_SOURCE_PAGE).await?;
+        for observation in page.observations() {
+            match *observation {
+                SourceObservation::MissingRetainedEvidence { sequence } =>
+                    return Ok(SaturationReview::SourceMissing { sequence }),
+                SourceObservation::NoTerminalReceipt { sequence } =>
+                    return Ok(SaturationReview::SourceNotTerminal { sequence }),
+                SourceObservation::Applied { .. } | SourceObservation::Quarantined { .. } => (),
+            }
+        }
+        if page.continuation().is_some() || page.observations().len() as u64 != scan.high
+            || self.advisory_capacity().await? != capacity
+            || self.source_high_watermark().await? != scan.high
+        {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        if self.inspect_pending(repo, pool).await? != PendingAdmissionObservation::Idle
+            || self.inspect_incidents(repo, pool).await? != incident
+        {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        Ok(SaturationReview::EvidenceComplete {
+            generation: incident.generation, cursor: incident.current_cursor, source_high: scan.high,
+        })
     }
 
     async fn advisory_capacity(&self) -> Result<AdvisoryCapacity, RecoveryError> {
