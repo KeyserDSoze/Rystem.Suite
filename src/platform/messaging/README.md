@@ -1516,3 +1516,30 @@ restored but undrained capacity, fully reconciled retained sources,
 a separate tenant's gap, nonterminal sources and pending admission.
 No incident, journal, checkpoint or terminal state is changed by
 review. No production dependencies, migrations or ACL changes.
+
+## Append-only saturation review evidence receipt (#246)
+
+ScopedRecovery::record_saturation_review requires a nonzero caller-selected
+review UUID and a fresh complete saturation-only preflight. It gathers
+the exact retained canonical source frames in sequence order, repeats
+the preflight, and submits the bounded evidence to the repository.
+The isolated owner-only PostgreSQL routine locks the active checkpoint,
+rechecks its pin, generation, cursor, original saturation observation,
+absence of a gap and absence of pending admission, then reconciles each
+of the 1–32 ordered frames with its durable terminal receipt under the
+existing event-key locks. The review header retains the first incident
+timestamp, the exact source evidence and the corresponding outcomes.
+
+A successful commit returns Recorded; retrying the same UUID with
+identical current evidence returns Duplicate. Conflicting evidence for
+that UUID is rejected. The audit table denies PUBLIC access and rejects
+ordinary UPDATE, DELETE and TRUNCATE statements. This is append-only
+within the trusted database-owner boundary, not tamper-proof against
+an administrator who can change the schema. The original incident,
+checkpoint, terminal receipts and recovery journal remain unchanged.
+
+A review receipt is not an authorization to clear a latch, publish,
+rotate or synthesize an advisory. PostgreSQL cannot independently attest
+the broker range or external maintenance fence. A later explicit
+resolution must revalidate both the receipt and independently fenced
+broker state; no production schema, ACL or dependencies are changed.
