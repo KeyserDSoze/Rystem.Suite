@@ -712,6 +712,13 @@ def gap_review_contract(f):
     f.sql(a,activate(fence_id=event_id(207)),fail="23505")
     f.sql(a,activate(hold_id=event_id(207)),fail="23505")
     f.sql(a,activate(pin=PIN),fail="55000")
+    old_incident=(f"INSERT INTO identity.recovery_incident(organization_id,consumer,generation,reason,observed_cursor,observed_high) "
+                  f"VALUES ({key},1,'gap',1,2); ")
+    old_journal=(f"INSERT INTO identity.recovery_journal(organization_id,consumer,generation,advisory_sequence,event_id,stream_sequence,frame,outcome) "
+                 f"SELECT organization_id,consumer,1,1,event_ids[1]::uuid,1,decode(frames_hex[1],'hex'),outcomes[1] "
+                 f"FROM identity.recovery_gap_review WHERE consumer='{consumer}'; ")
+    for drift in (old_incident,old_journal):
+        f.sql(a,"BEGIN; "+drift+activate(),fail="55000")
     for role in ("outbox_a_writer","outbox_a_relay"):
         f.sql(a,activate(),role=role,fail="42501")
         f.sql(a,"SELECT * FROM identity.recovery_gap_activation;",role=role,fail="42501")
@@ -720,9 +727,15 @@ def gap_review_contract(f):
     assert f.sql(a,activate())=="activated"
     assert f.sql(a,activate())=="duplicate"
     assert f.sql(a,f"SELECT identity.recovery_activation_pending({key},2);")=="f"
+    for drift in (old_incident,old_journal):
+        assert f.sql(a,"BEGIN; "+drift+f"SELECT identity.recovery_activation_pending({key},2); ROLLBACK;")=="t"
+        f.sql(a,"BEGIN; "+drift+release_new(),fail="55000")
+        f.sql(a,"BEGIN; "+drift+activate(),fail="55000")
     f.sql(a,reserve_new(),fail="55000")
     assert f.sql(a,release_new())=="released"
     assert f.sql(a,activate())=="duplicate"
+    for drift in (old_incident,old_journal):
+        f.sql(a,"BEGIN; "+drift+reserve_new(),fail="55000")
     assert f.sql(a,"BEGIN; "+reserve_new()+" ROLLBACK;")=="1"
     assert audit_count()=="1"
     for operation in ("UPDATE identity.recovery_gap_activation SET generation=generation",

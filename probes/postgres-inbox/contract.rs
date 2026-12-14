@@ -539,6 +539,11 @@ async fn real_gap_resolution_current_retired_and_activation() {
         fence_id:"fbfbfbfb-fbfb-fbfb-fbfb-fbfbfbfbfbfb".to_owned(),
         hold_id:"f9f9f9f9-f9f9-f9f9-f9f9-f9f9f9f9f9f9".to_owned() };
     assert_eq!(repo.inspect_gap_resolution(&owner,old).await.unwrap(),Some(receipt.clone()));
+    sqlx::query("UPDATE identity.recovery_checkpoint SET maintenance_hold_id=NULL WHERE consumer='rust-gap-resolution'")
+        .execute(&owner).await.unwrap();
+    assert_eq!(repo.inspect_gap_resolution(&owner,old).await.unwrap_err(),InboxError::TerminalConflict);
+    sqlx::query("UPDATE identity.recovery_checkpoint SET maintenance_hold_id='f9f9f9f9-f9f9-f9f9-f9f9-f9f9f9f9f9f9' WHERE consumer='rust-gap-resolution'")
+        .execute(&owner).await.unwrap();
     assert_eq!(repo.inspect_resolution(&owner,old).await.unwrap_err(),InboxError::TerminalConflict);
     assert_eq!(repo.inspect_retired_gap_resolution(&owner,1,old).await.unwrap_err(),InboxError::TerminalConflict);
     let rotation=repo.rotate_gap_generation(&owner,command,old,fresh).await.unwrap();
@@ -556,6 +561,16 @@ async fn real_gap_resolution_current_retired_and_activation() {
     assert_eq!(repo.activate_gap_generation(&owner,command,fresh).await.unwrap(),ActivationDisposition::Activated);
     assert_eq!(repo.activate_gap_generation(&owner,command,fresh).await.unwrap(),ActivationDisposition::Duplicate);
     assert!(repo.inspect_gap_activation(&owner,fresh).await.unwrap().unwrap().activated);
+    assert!(!repo.activation_pending(&owner,fresh).await.unwrap());
+    sqlx::query("INSERT INTO identity.recovery_incident(organization_id,consumer,generation,reason,observed_cursor,observed_high)
+        SELECT organization_id,'rust-gap-resolution',1,'gap',1,2 FROM r_suite.organization_identity")
+        .execute(&owner).await.unwrap();
+    assert_eq!(repo.inspect_retired_gap_resolution(&owner,1,old).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.inspect_gap_activation(&owner,fresh).await.unwrap_err(),InboxError::TerminalConflict);
+    assert!(repo.activation_pending(&owner,fresh).await.unwrap());
+    assert_eq!(repo.release_maintenance_hold(&owner,MaintenanceHoldCommand { generation:2,..hold },fresh).await.unwrap_err(),InboxError::TerminalConflict);
+    sqlx::query("DELETE FROM identity.recovery_incident WHERE consumer='rust-gap-resolution' AND generation=1")
+        .execute(&owner).await.unwrap();
     assert!(!repo.activation_pending(&owner,fresh).await.unwrap());
     repo.release_maintenance_hold(&owner,MaintenanceHoldCommand { generation:2,..hold },fresh).await.unwrap();
     assert!(repo.inspect_gap_activation(&owner,fresh).await.unwrap().unwrap().activated);
