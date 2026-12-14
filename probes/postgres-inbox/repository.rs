@@ -210,6 +210,18 @@ impl CommittedSealReceipt {
     pub fn disposition(&self) -> SealDisposition { self.disposition }
 }
 
+/// Explicit reviewed rotation reference, not a broker fence.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum ReviewedRotation {
+    Saturation(SaturationResolutionCommand),
+    Gap(GapSealCommand),
+}
+
+/// Database-only recovery of the original seal or exact immediate
+/// successor. This observation confers no permission to release admission.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum RotationRecoveryStatus { Sealed, RotatedHeld, Activated }
+
 /// Receipt for a committed rotation, not evidence that an external fence
 /// has been released or permission to publish to the new broker topology.
 pub struct CommittedRotationReceipt {
@@ -744,6 +756,48 @@ impl InboxRepository {
         Ok(result)
     }
 
+    /// One pinned database snapshot, independent of broker availability.
+    /// No historical successor is substituted for the current generation.
+    pub async fn inspect_reviewed_rotation(&self,pool:&PgPool,command:ReviewedRotation,
+        old:[&str;3],fresh:[&str;3])->Result<RotationRecoveryStatus,InboxError>
+    {
+        let (generation,cursor,review,fence,hold)=match command {
+            ReviewedRotation::Gap(command)=>{
+                let (generation,cursor)=gap_command_bounds(command)?;
+                (generation,cursor,command.review_id,command.fence_id,Some(uuid(&command.hold.hold_id)))
+            }
+            ReviewedRotation::Saturation(command)=>{
+                if command.review_id==[0;16] || command.fence_id==[0;16] || command.generation==0
+                    || command.generation>=i64::MAX as u64 || command.cursor>i64::MAX as u64 {
+                    return Err(InboxError::InvalidTerminalDecision);
+                }
+                (command.generation as i64,command.cursor as i64,command.review_id,command.fence_id,None)
+            }
+        };
+        if old.iter().zip(fresh.iter()).any(|(a,b)|a==b)
+            || old.iter().chain(fresh.iter()).any(|value|!(20..=64).contains(&value.len())
+                || !value.is_ascii() || !value.ends_with('Z') || !value.contains('T')) {
+            return Err(InboxError::InvalidTerminalDecision);
+        }
+        let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let status:String=sqlx::query_scalar(
+            "SELECT identity.inspect_reviewed_rotation($1::uuid,$2,$3,$4,$5::uuid,$6::uuid,$7::uuid,
+                $8,$9,$10,$11,$12,$13)",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(generation).bind(cursor)
+            .bind(uuid(&review)).bind(uuid(&fence)).bind(hold).bind(old[0]).bind(old[1]).bind(old[2])
+            .bind(fresh[0]).bind(fresh[1]).bind(fresh[2])
+            .fetch_one(&mut *tx).await.map_err(registration_error)?;
+        let result=match status.as_str() {
+            "sealed"=>RotationRecoveryStatus::Sealed,
+            "rotated_held"=>RotationRecoveryStatus::RotatedHeld,
+            "activated"=>RotationRecoveryStatus::Activated,
+            _=>return Err(InboxError::Storage),
+        };
+        tx.commit().await.map_err(|_|InboxError::Storage)?;
+        Ok(result)
+    }
+
     /// Caller independently checks a fresh empty broker while keeping the
     /// same hold. The row lock binds the exact gap receipt before rotation.
     pub async fn rotate_gap_generation(&self,pool:&PgPool,command:GapSealCommand,old:[&str;3],fresh:[&str;3])
@@ -966,11 +1020,13 @@ impl InboxRepository {
                       AND t.events_created<>c.events_created AND t.exhaustion_created<>c.exhaustion_created
                       AND t.consumer_created<>c.consumer_created
                       AND x.review_id<>'00000000-0000-0000-0000-000000000000'::uuid
-                      AND x.fence_id<>'00000000-0000-0000-0000-000000000000'::uuid,false),
+                      AND x.fence_id<>'00000000-0000-0000-0000-000000000000'::uuid
+                      AND identity.saturation_retired_resolution_matches(t.organization_id,t.consumer,t.generation),false),
                     a.generation IS NOT NULL,
                     coalesce(a.previous_generation=x.generation AND a.review_id=x.review_id
                       AND a.fence_id=x.fence_id AND a.events_created=c.events_created
-                      AND a.exhaustion_created=c.exhaustion_created AND a.consumer_created=c.consumer_created,false)
+                      AND a.exhaustion_created=c.exhaustion_created AND a.consumer_created=c.consumer_created
+                      AND identity.saturation_activation_matches(c.organization_id,c.consumer,c.generation),false)
                  FROM identity.recovery_checkpoint c
                  LEFT JOIN identity.recovery_resolution x ON x.organization_id=c.organization_id
                    AND x.consumer=c.consumer AND x.generation=c.generation-1
@@ -1318,7 +1374,8 @@ impl InboxRepository {
                             AND cardinality(r.event_ids)=r.source_high AND cardinality(r.frames_hex)=r.source_high
                             AND cardinality(r.outcomes)=r.source_high
                             AND x.review_id<>'00000000-0000-0000-0000-000000000000'::uuid
-                            AND x.fence_id<>'00000000-0000-0000-0000-000000000000'::uuid,false)
+                            AND x.fence_id<>'00000000-0000-0000-0000-000000000000'::uuid
+                            AND identity.saturation_retired_resolution_matches(t.organization_id,t.consumer,t.generation),false)
                     ELSE NULL END
                  FROM identity.recovery_retired t
                  JOIN identity.recovery_checkpoint c ON c.organization_id=t.organization_id
