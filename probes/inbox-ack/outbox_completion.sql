@@ -589,3 +589,51 @@ BEGIN
 END;
 $body$;
 REVOKE ALL ON FUNCTION identity.claim_unproven_outbox(uuid,integer,text,text,text) FROM PUBLIC;
+
+
+-- Bounded diagnostic page, not a queue lease or globally consistent scan.
+CREATE INDEX event_outbox_unpublished_key ON identity.event_outbox(organization_id,event_id)
+    WHERE state<>'published';
+
+CREATE FUNCTION identity.inspect_outbox_backlog_page(p_org uuid,p_after uuid,p_limit integer)
+RETURNS TABLE(event_id uuid,generation bigint,lease_state text,evidence text)
+LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    c identity.recovery_checkpoint%ROWTYPE;
+    at_time timestamptz := statement_timestamp();
+BEGIN
+    IF p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 32 THEN
+        RAISE EXCEPTION 'invalid backlog page limit' USING ERRCODE='23514';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity m
+                    WHERE m.singleton AND m.organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign outbox scope' USING ERRCODE='23503';
+    END IF;
+    SELECT q.* INTO c FROM identity.recovery_checkpoint q
+        WHERE q.organization_id=p_org AND q.consumer='identity';
+    IF NOT FOUND
+       OR NOT identity.maintenance_openings_consistent(p_org,'identity',c.maintenance_hold_id)
+       OR NOT identity.replay_intents_consistent(p_org,'identity',c.generation) THEN
+        RAISE EXCEPTION 'outbox backlog checkpoint conflict' USING ERRCODE='55000';
+    END IF;
+    RETURN QUERY
+        WITH page AS MATERIALIZED (
+            SELECT o.event_id,o.generation,o.state,o.due_at,o.lease_until,o.frame
+            FROM identity.event_outbox o
+            WHERE o.organization_id=p_org AND o.state<>'published'
+                AND (p_after IS NULL OR o.event_id>p_after)
+            ORDER BY o.event_id LIMIT p_limit+1
+        )
+        SELECT p.event_id,p.generation,
+            CASE WHEN p.state='pending' AND p.due_at<=at_time THEN 'due'
+                 WHEN p.state='pending' THEN 'deferred'
+                 WHEN p.state='leased' AND p.lease_until<=at_time THEN 'expired'
+                 WHEN p.state='leased' THEN 'active'
+                 ELSE 'invalid' END,
+            e.status
+        FROM page p CROSS JOIN LATERAL
+            identity.inspect_outbox_admission_evidence(p_org,p.event_id,p.frame) e
+        ORDER BY p.event_id;
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.inspect_outbox_backlog_page(uuid,uuid,integer) FROM PUBLIC;

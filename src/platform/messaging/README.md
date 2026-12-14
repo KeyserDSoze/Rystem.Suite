@@ -2799,3 +2799,13 @@ tick even if further work exists. Idle means no eligible action was selected,
 not global queue emptiness. This prioritization is per call, not a global
 ordering guarantee across workers. No loop, implicit release or production
 runtime enrollment is introduced.
+
+## Bounded backlog diagnostics (#364)
+
+The owner-only diagnostic returns at most 32 unpublished event summaries
+per call, with one bounded lookahead and an organization-bound UUID cursor.
+Each summary separates due, deferred, active or expired lease state from
+exact admission evidence. The SQL snapshot validates checkpoint consistency
+and canonical evidence without returning payloads or changing rows. Pages
+are independent snapshots, not a global count, and do not authorize any
+publication or lease action. No production migration or privilege change.

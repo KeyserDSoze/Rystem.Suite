@@ -286,3 +286,87 @@ fn uuid(bytes: &[u8; 16]) -> String {
     }
     value
 }
+
+
+/// Payload-free diagnostics; an observation is not permission to act.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BacklogLeaseState { Due, Deferred, Expired, Active }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BacklogEvidence { Unproven, Pending, Cancelled, Occupied, TerminalOnly, Current, Retired }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BacklogEntry {
+    pub event_id: r_suite_messaging::EventId,
+    pub generation:u64,
+    pub lease_state:BacklogLeaseState,
+    pub evidence:BacklogEvidence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BacklogCursor {
+    scope:r_suite_messaging::EventScope,
+    after:r_suite_messaging::EventId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BacklogPage {
+    entries:Vec<BacklogEntry>,
+    continuation:Option<BacklogCursor>,
+}
+
+impl BacklogPage {
+    pub fn entries(&self)->&[BacklogEntry] { &self.entries }
+    pub fn continuation(&self)->Option<&BacklogCursor> { self.continuation.as_ref() }
+}
+
+pub async fn inspect_backlog_page(
+    outbox:&OutboxRepository,pool:&PgPool,cursor:Option<&BacklogCursor>,limit:i32,
+)->Result<BacklogPage,AdmissionCompletionError> {
+    let scope=outbox.scope();
+    if cursor.is_some_and(|c|c.scope!=scope) {return Err(AdmissionCompletionError::ScopeMismatch)}
+    if !(1..=32).contains(&limit) {return Err(AdmissionCompletionError::InvalidReference)}
+    let after=cursor.map(|c|uuid(c.after.as_bytes()));
+    let rows:Vec<(Vec<u8>,i64,String,String)>=sqlx::query_as(
+        "SELECT uuid_send(event_id),generation,lease_state,evidence
+         FROM identity.inspect_outbox_backlog_page($1::uuid,$2::uuid,$3) ORDER BY event_id")
+        .bind(uuid(scope.organization().as_bytes())).bind(after).bind(limit)
+        .fetch_all(pool).await.map_err(storage_error)?;
+    let limit=limit as usize;
+    if rows.len()>limit+1 {return Err(AdmissionCompletionError::EvidenceConflict)}
+    let more=rows.len()>limit;
+    let mut previous=cursor.map(|c|*c.after.as_bytes());
+    let mut entries=Vec::with_capacity(rows.len().min(limit));
+    for (bytes,generation,lease,evidence) in rows {
+        let bytes:[u8;16]=bytes.try_into().map_err(|_|AdmissionCompletionError::EvidenceConflict)?;
+        if previous.is_some_and(|id|id>=bytes) || generation<0 {
+            return Err(AdmissionCompletionError::EvidenceConflict);
+        }
+        previous=Some(bytes);
+        let event_id=r_suite_messaging::EventId::new(bytes).map_err(|_|AdmissionCompletionError::EvidenceConflict)?;
+        let lease_state=match lease.as_str() {
+            "due"=>BacklogLeaseState::Due,
+            "deferred"=>BacklogLeaseState::Deferred,
+            "expired" if generation>0=>BacklogLeaseState::Expired,
+            "active" if generation>0=>BacklogLeaseState::Active,
+            _=>return Err(AdmissionCompletionError::EvidenceConflict),
+        };
+        let evidence=match evidence.as_str() {
+            "unproven"=>BacklogEvidence::Unproven,
+            "pending"=>BacklogEvidence::Pending,
+            "cancelled"=>BacklogEvidence::Cancelled,
+            "occupied"=>BacklogEvidence::Occupied,
+            "terminal-only"=>BacklogEvidence::TerminalOnly,
+            "current"=>BacklogEvidence::Current,
+            "retired"=>BacklogEvidence::Retired,
+            _=>return Err(AdmissionCompletionError::EvidenceConflict),
+        };
+        if entries.len()<limit {
+            entries.push(BacklogEntry{event_id,generation:generation as u64,lease_state,evidence});
+        }
+    }
+    let continuation=if more {
+        Some(BacklogCursor{scope,after:entries.last().ok_or(AdmissionCompletionError::EvidenceConflict)?.event_id})
+    } else {None};
+    Ok(BacklogPage{entries,continuation})
+}
