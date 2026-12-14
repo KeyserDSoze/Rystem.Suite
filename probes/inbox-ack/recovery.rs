@@ -1,6 +1,6 @@
 //! Isolated read-only broker recovery; fixed reviewed stream incarnation.
 use crate::producer::ScopedProducer;
-use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason, ReviewDisposition, SaturationResolutionCommand, CommittedSealReceipt, CommittedRotationReceipt, ResolutionStatus, ActivationDisposition, MaintenanceHoldCommand, MaintenanceHoldStatus, MaintenanceDisposition, GapSealCommand, SealDisposition};
+use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason, ReviewDisposition, SaturationResolutionCommand, CommittedSealReceipt, CommittedRotationReceipt, ResolutionStatus, ActivationDisposition, MaintenanceHoldCommand, MaintenanceHoldStatus, MaintenanceDisposition, GapSealCommand, SealDisposition, ReplayIntentStatus};
 use async_nats::{Client, Request};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use r_suite_messaging::{Application, EventEnvelope, EventScope};
@@ -50,6 +50,16 @@ pub enum PendingSequenceStatus {
 pub enum PendingTerminalObservation {
     Idle,
     Pending { position: PendingSequenceStatus, terminal: TerminalOutcome },
+}
+
+/// Durable replay lifecycle with a live observation only while pending.
+/// No variant authorizes another send, cancellation or release.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum ReplayRecoveryStatus {
+    NoIntent,
+    Pending(PendingTerminalObservation),
+    Confirmed,
+    Cancelled,
 }
 
 /// A terminal-state snapshot for one retained source sequence.
@@ -1259,6 +1269,63 @@ impl ScopedRecovery {
             return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
         }
         Ok((event,blockers.cursor))
+    }
+
+    /// Inspect the exact original intent, without producer credentials.
+    /// Finalized and absent intents are database-only observations.
+    pub async fn inspect_interrupted_replay(&self,repo:&InboxRepository,pool:&PgPool,
+        event:&EventEnvelope,command:PendingReplayCommand)->Result<ReplayRecoveryStatus,RecoveryError>
+    {
+        if repo.consumer()!="identity" || event.scope()!=self.scope {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        if repo.scope()!=self.scope { return Err(RecoveryError::Inbox(InboxError::ScopeMismatch)); }
+        if event.id().as_bytes()!=&command.event_id {
+            return Err(RecoveryError::Inbox(InboxError::Collision));
+        }
+        let status=repo.inspect_replay_status(pool,event,command.hold,command.sequence,self.pin.values())
+            .await.map_err(RecoveryError::Inbox)?;
+        match status {
+            ReplayIntentStatus::Absent=>Ok(ReplayRecoveryStatus::NoIntent),
+            ReplayIntentStatus::Confirmed=>Ok(ReplayRecoveryStatus::Confirmed),
+            ReplayIntentStatus::Cancelled=>Ok(ReplayRecoveryStatus::Cancelled),
+            ReplayIntentStatus::Pending=>{
+                let observation=self.inspect_pending_terminal(repo,pool).await?;
+                let PendingTerminalObservation::Pending{position, ..}=observation else {
+                    return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+                };
+                let sequence=match position {
+                    PendingSequenceStatus::Unallocated{sequence,..} |
+                    PendingSequenceStatus::AllocatedMissing{sequence,..} |
+                    PendingSequenceStatus::ExactRetainedPublication{sequence,..} |
+                    PendingSequenceStatus::DistinctRetainedOccupant{sequence,..}=>sequence,
+                    PendingSequenceStatus::Idle=>return Err(RecoveryError::InvalidEvidence),
+                };
+                if sequence!=command.sequence
+                    || repo.inspect_replay_status(pool,event,command.hold,command.sequence,self.pin.values())
+                        .await.map_err(RecoveryError::Inbox)?!=status {
+                    return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+                }
+                Ok(ReplayRecoveryStatus::Pending(observation))
+            }
+        }
+    }
+
+    /// Explicit confirmation-only recovery. No resend or cancellation,
+    /// even if the original intent is present and the event is terminal.
+    /// Existing confirmed evidence is sufficient without the old broker.
+    pub async fn reconcile_interrupted_replay(&self,repo:&InboxRepository,pool:&PgPool,
+        event:&EventEnvelope,command:PendingReplayCommand)->Result<u64,RecoveryError>
+    {
+        match self.inspect_interrupted_replay(repo,pool,event,command).await? {
+            ReplayRecoveryStatus::Confirmed=>Ok(command.sequence),
+            ReplayRecoveryStatus::Pending(PendingTerminalObservation::Pending {
+                position:PendingSequenceStatus::ExactRetainedPublication{sequence,..}, ..
+            }) if sequence==command.sequence=>{
+                self.confirm_retained_publication(repo,pool,event,sequence).await
+            }
+            _=>Err(RecoveryError::InvalidEvidence),
+        }
     }
 
     /// Explicit same-frame replay only. The trusted operator must keep

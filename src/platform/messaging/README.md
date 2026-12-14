@@ -2087,3 +2087,29 @@ maintenance release if its retired boundary becomes inconsistent.
 A current sealed gap receipt also requires its exact active hold.
 The isolated regression injects stale rows inside rollback and restores
 fixture-only pointer corruption. No automatic repair is performed.
+
+
+## Interrupted replay lifecycle reconciliation (#291–293)
+
+The exact current/retired intent inspection now joins the immutable
+intent, pending reservation and both finalization receipts in one pinned
+database statement. An intent is absent, pending, confirmed or cancelled;
+a contradictory receipt, mismatched pending tuple, lost hold or invalid
+occupant cannot be reported as a successful lifecycle. Pending requires
+the exact original active hold. Retired intent evidence must be finalized.
+
+Both finalization routines recheck the original intent, frame, pin and
+hold under the existing checkpoint lock, before updating the reservation.
+Ordinary admissions without replay intents retain the existing contract.
+The scoped interrupted-replay inspection adds stable broker and terminal
+observations only for a still-pending intent. Explicit reconciliation
+may confirm exact retained evidence, or return an already committed
+confirmation without accessing the broker. An unallocated position,
+allocated hole, different occupant, missing intent or cancelled intent
+does not authorize a retry or a confirmation. No producer capability,
+synthetic receipt or automatic repair is introduced.
+
+The disposable fixture records an intent before simulated process loss
+and exercises both unallocated and allocated-missing observations.
+SQLx and rollback-only SQL contracts cover lifecycle states, scope,
+historical receipts, contradictory evidence and original hold/frame drift.
