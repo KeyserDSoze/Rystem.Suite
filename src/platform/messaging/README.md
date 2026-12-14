@@ -1614,3 +1614,23 @@ The real SQLx contract exercises invalid/stale requests, wrong tenant,
 exact duplicate and conflicting fence, successful committed receipt
 and stale retry after rotation. No production migration, ACL or
 dependency changes; no public recovery orchestration is exposed.
+
+## Exact stored saturation review revalidation (#250)
+
+ScopedRecovery::revalidate_saturation_review collects fresh bounded
+canonical source evidence and repeats the existing saturation preflight.
+Unlike record_saturation_review, it requires the specified review UUID
+to exist already. The shared owner-only SQL routine has an explicit
+existing-only mode that performs the same checkpoint and event-key
+locking and exact review/incident/frame/outcome comparison, but rejects
+missing reviews instead of inserting them. The original SQL calling
+convention retains its recording default in the isolated candidate.
+
+The successful diagnostic reports EvidenceComplete for the exact
+reviewed generation, cursor and source range. It neither creates a
+receipt nor clears an incident, seals a generation or authorizes
+publication. External operational fencing and independently validated
+broker drain remain prerequisites for a subsequent trusted resolution.
+The real NATS/SQLx and independent SQL tests cover missing and stale
+reviews, changed ranges, wrong scope, gap refusal and repeatability.
+No production migrations, ACL or dependencies are changed.
