@@ -94,6 +94,15 @@ pub enum ResolutionStatus {
         review_id: String, fence_id: String },
 }
 
+/// Historical observation only: the named generation is already retired.
+/// Never interpret it as the state of the current broker or checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetiredResolution {
+    WithoutResolution { generation: u64, cursor: u64 },
+    Resolved { generation: u64, cursor: u64, source_high: u64,
+        review_id: String, fence_id: String },
+}
+
 /// Explicit trusted-owner attestation. The fence identifier is not a
 /// broker lock or proof that producer and consumer operations are stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -632,6 +641,60 @@ impl InboxRepository {
         };
         tx.commit().await.map_err(|_| InboxError::Storage)?;
         Ok(status)
+    }
+
+    /// Read one explicitly named retired generation and its exact audit.
+    /// No current generation or historical receipt is silently substituted.
+    pub async fn inspect_retired_resolution(&self, pool: &PgPool, generation: u64,
+        pin: [&str;3]) -> Result<RetiredResolution, InboxError>
+    {
+        if generation == 0 { return Err(InboxError::InvalidTerminalDecision); }
+        let expected = i64::try_from(generation).map_err(|_| InboxError::InvalidTerminalDecision)?;
+        let mut tx = pool.begin().await.map_err(|_| InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let row: Option<(i64, bool, Option<String>, Option<String>, Option<i64>, Option<bool>)> =
+            sqlx::query_as(
+                "SELECT t.last_advisory,t.pruned_through=t.last_advisory
+                    AND NOT EXISTS(SELECT 1 FROM identity.recovery_journal j
+                        WHERE j.organization_id=t.organization_id AND j.consumer=t.consumer
+                          AND j.generation=t.generation)
+                    AND NOT EXISTS(SELECT 1 FROM identity.recovery_incident i
+                        WHERE i.organization_id=t.organization_id AND i.consumer=t.consumer
+                          AND i.generation=t.generation),
+                    x.review_id::text,x.fence_id::text,r.source_high,
+                    CASE WHEN x.review_id IS NOT NULL THEN
+                        coalesce(r.generation=t.generation AND r.review_cursor=t.last_advisory
+                            AND x.final_cursor=t.last_advisory AND r.events_created=t.events_created
+                            AND r.exhaustion_created=t.exhaustion_created AND r.consumer_created=t.consumer_created
+                            AND r.observed_high BETWEEN r.observed_cursor AND t.last_advisory
+                            AND cardinality(r.event_ids)=r.source_high AND cardinality(r.frames_hex)=r.source_high
+                            AND cardinality(r.outcomes)=r.source_high
+                            AND x.review_id<>'00000000-0000-0000-0000-000000000000'::uuid
+                            AND x.fence_id<>'00000000-0000-0000-0000-000000000000'::uuid,false)
+                    ELSE NULL END
+                 FROM identity.recovery_retired t
+                 JOIN identity.recovery_checkpoint c ON c.organization_id=t.organization_id
+                   AND c.consumer=t.consumer AND c.generation>t.generation
+                 LEFT JOIN identity.recovery_resolution x ON x.organization_id=t.organization_id
+                   AND x.consumer=t.consumer AND x.generation=t.generation
+                 LEFT JOIN identity.recovery_review r ON r.organization_id=x.organization_id
+                   AND r.consumer=x.consumer AND r.review_id=x.review_id
+                 WHERE t.organization_id=$1::uuid AND t.consumer=$2 AND t.generation=$3
+                   AND t.events_created=$4 AND t.exhaustion_created=$5 AND t.consumer_created=$6",
+            ).bind(&self.organization).bind(self.consumer.as_str()).bind(expected)
+                .bind(pin[0]).bind(pin[1]).bind(pin[2])
+                .fetch_optional(&mut *tx).await.map_err(|_| InboxError::Storage)?;
+        let (cursor, retired, review, fence, high, matches) = row.ok_or(InboxError::TerminalConflict)?;
+        if cursor < 0 || !retired { return Err(InboxError::TerminalConflict); }
+        let cursor = cursor as u64;
+        let result = match (review, fence, high, matches) {
+            (None, None, None, None) => RetiredResolution::WithoutResolution { generation, cursor },
+            (Some(review_id), Some(fence_id), Some(high), Some(true)) if (1..=32).contains(&high) =>
+                RetiredResolution::Resolved { generation, cursor, source_high: high as u64, review_id, fence_id },
+            _ => return Err(InboxError::TerminalConflict),
+        };
+        tx.commit().await.map_err(|_| InboxError::Storage)?;
+        Ok(result)
     }
 
     /// Persist exact ordered terminal frame evidence; no clearance or admission.
