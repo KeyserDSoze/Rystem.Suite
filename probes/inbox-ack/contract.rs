@@ -1425,6 +1425,7 @@ fn retired_held_finalization_policy_is_observation_only() {
 async fn real_held_cancellation_without_intent() {
     use recovery::{ScopedRecovery,RecoveryError,PendingReplayCommand,HeldPendingAction,ReplayRecoveryStatus};
     use repository::{MaintenanceHoldCommand,MaintenanceDisposition,ReplayIntentStatus};
+    use recovery::{HeldFinalizationStep as Step,HeldFinalizationOutcome as Outcome};
     let phase=std::env::var("RSUITE_HELD_CANCELLATION_PHASE").unwrap();
     let nats=std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
     let pg=std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
@@ -1447,6 +1448,8 @@ async fn real_held_cancellation_without_intent() {
             assert_eq!(recovery.open_maintenance_hold(&repo,&owner,hold).await.unwrap(),MaintenanceDisposition::Held);
             assert_eq!(recovery.inspect_held_pending_plan(&repo,&owner,&pending,command).await.unwrap(),HeldPendingAction::FirstReplayReview);
             assert_eq!(recovery.cancel_held_pending(&repo,&owner,&pending,command,&occupied).await.unwrap_err(),RecoveryError::InvalidEvidence);
+            assert!(recovery.execute_held_finalization_step(&repo,&owner,&pending,command,Step::Confirm).await.is_err());
+            assert!(recovery.execute_held_finalization_step(&repo,&owner,&pending,command,Step::Cancel{occupied:&occupied}).await.is_err());
         }
         "occupied"=>{
             // Deliberate conflicting publisher outside the trusted admission
@@ -1461,7 +1464,11 @@ async fn real_held_cancellation_without_intent() {
             assert!(recovery.cancel_held_pending(&repo,&owner,&pending,wrong,&occupied).await.is_err());
             assert_eq!(recovery.cancel_held_pending(&repo,&owner,&pending,command,&altered).await.unwrap_err(),RecoveryError::InvalidEvidence);
             assert!(!repo.inspect_held_admission_cancellation(&owner,&pending,hold,1,&occupied,pin).await.unwrap());
-            assert_eq!(recovery.cancel_held_pending(&repo,&owner,&pending,command,&occupied).await.unwrap(),1);
+            assert!(recovery.execute_held_finalization_step(&repo,&owner,&pending,command,Step::Confirm).await.is_err());
+            assert!(recovery.execute_held_finalization_step(&repo,&owner,&pending,command,Step::Cancel{occupied:&altered}).await.is_err());
+            assert_eq!(recovery.execute_held_finalization_step(&repo,&owner,&pending,command,Step::Cancel{occupied:&occupied})
+                .await.unwrap(),Outcome::Cancelled{sequence:1});
+            assert!(recovery.execute_held_finalization_step(&repo,&owner,&pending,command,Step::Cancel{occupied:&occupied}).await.is_err());
             assert_eq!(recovery.inspect_held_pending_plan(&repo,&owner,&pending,command).await.unwrap(),HeldPendingAction::Cancelled);
             assert!(repo.inspect_held_admission_cancellation(&owner,&pending,hold,1,&occupied,pin).await.unwrap());
         }
@@ -1515,6 +1522,7 @@ async fn real_held_cancellation_without_intent() {
 async fn real_held_confirmation_without_intent() {
     use recovery::{ScopedRecovery,RecoveryError,PendingReplayCommand,HeldPendingAction,ReplayRecoveryStatus};
     use repository::{MaintenanceHoldCommand,MaintenanceDisposition,ReplayIntentStatus};
+    use recovery::{HeldFinalizationStep as Step,HeldFinalizationOutcome as Outcome};
     let phase=std::env::var("RSUITE_HELD_CONFIRMATION_PHASE").unwrap();
     let nats=std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
     let pg=std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
@@ -1548,7 +1556,10 @@ async fn real_held_confirmation_without_intent() {
             assert_eq!(recovery.inspect_held_pending_plan(&repo,&owner,&original,command).await.unwrap(),HeldPendingAction::ConfirmRetained);
             assert!(recovery.revalidate_held_missing_review(&repo,&owner,&original,command,review_id).await.is_err());
             assert!(!repo.inspect_held_admission_confirmation(&owner,&original,hold,1,pin).await.unwrap());
-            assert_eq!(recovery.confirm_held_pending(&repo,&owner,&original,command).await.unwrap(),1);
+            assert!(recovery.execute_held_finalization_step(&repo,&owner,&original,command,Step::Cancel{occupied:&event(a,237)}).await.is_err());
+            assert_eq!(recovery.execute_held_finalization_step(&repo,&owner,&original,command,Step::Confirm)
+                .await.unwrap(),Outcome::Confirmed{sequence:1});
+            assert!(recovery.execute_held_finalization_step(&repo,&owner,&original,command,Step::Confirm).await.is_err());
             assert_eq!(recovery.inspect_held_pending_plan(&repo,&owner,&original,command).await.unwrap(),HeldPendingAction::Confirmed);
             assert!(repo.inspect_held_admission_confirmation(&owner,&original,hold,1,pin).await.unwrap());
         }
