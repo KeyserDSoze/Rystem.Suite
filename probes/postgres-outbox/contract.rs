@@ -63,7 +63,11 @@ async fn real_transaction_and_fenced_repository() {
     assert_eq!(repo.enqueue(&mut duplicate, &original).await, Err(RepositoryError::Duplicate));
     duplicate.rollback().await.unwrap();
 
+    assert!(repo.inspect_publication(&relay, &original).await.unwrap().is_none());
+    assert_eq!(repo.inspect_publication(&relay, &event(b, 7)).await.unwrap_err(), RepositoryError::ScopeMismatch);
+    assert_eq!(repo.inspect_publication(&writer, &original).await.unwrap_err(), RepositoryError::Storage);
     let first = repo.claim(&relay, 30).await.unwrap().unwrap();
+    assert!(repo.inspect_publication(&relay, &original).await.unwrap().is_none());
     assert_eq!(first.envelope().encode(), original.encode());
     assert_eq!(first.generation(), 1);
     assert!(repo.claim(&relay, 30).await.unwrap().is_none());
@@ -88,6 +92,12 @@ async fn real_transaction_and_fenced_repository() {
     let third = repo.claim(&relay, 30).await.unwrap().unwrap();
     assert_eq!(third.generation(), 3);
     repo.complete(&relay, &third, &receipt(a, 7, 42)).await.unwrap();
+    let restarted = OutboxRepository::new(a).unwrap();
+    let observed = restarted.inspect_publication(&relay, &original).await.unwrap().unwrap();
+    assert_eq!(observed.generation(), 3);
+    assert_eq!(observed.sequence(), 42);
+    assert_eq!(restarted.inspect_publication(&relay, &altered).await.unwrap_err(), RepositoryError::ReceiptMismatch);
+    assert!(restarted.inspect_publication(&relay, &event(a, 9)).await.unwrap().is_none());
     assert!(repo.claim(&relay, 30).await.unwrap().is_none());
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.event_outbox WHERE event_id='07070707-0707-0707-0707-070707070707' AND state='published' AND broker_sequence=42 AND generation=3")
         .fetch_one(&owner).await.unwrap();

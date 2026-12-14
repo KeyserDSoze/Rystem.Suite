@@ -181,6 +181,8 @@ def role_contract(f):
         claim = f"SELECT event_id,generation,encode(frame,'hex') FROM identity.claim_outbox('{org}',30);"
         release = f"SELECT identity.release_outbox('{org}','{event}',1,0);"
         complete = f"SELECT identity.complete_outbox('{org}','{event}',1,42);"
+        inspect = f"SELECT generation,broker_sequence FROM identity.inspect_outbox_publication('{org}','{event}',decode('{envelope(org,5).hex()}','hex'));"
+        assert f.sql(db, inspect, role=relay) == ""
         direct = ("SELECT * FROM identity.event_outbox;",
                   "UPDATE identity.event_outbox SET frame=frame;",
                   "UPDATE identity.event_outbox SET state='published';",
@@ -191,7 +193,7 @@ def role_contract(f):
             for statement in direct:
                 f.sql(db, statement, role=role, fail="42501")
             f.sql(other, "SELECT 1;", role=role, fail="permission denied for database")
-        for statement in (claim, release, complete,
+        for statement in (claim, release, complete, inspect,
                           f"INSERT INTO identity.event_outbox(organization_id,event_id,frame,generation) "
                           f"VALUES('{org}','{event_id(6)}',decode('{envelope(org, 6).hex()}','hex'),7);",
                           insert(org, 6).rstrip(";") + " RETURNING frame;"):
@@ -204,18 +206,21 @@ def role_contract(f):
         assert f.sql(db, claim, role=relay) == f"{event}|2|{envelope(org, 5).hex()}"
         assert f.sql(db, complete, role=relay) == "f"
         assert f.sql(db, complete.replace(",1,42", ",2,42"), role=relay) == "t"
+        assert f.sql(db, inspect, role=relay) == "2|42"
+        changed = envelope(org,5)[:-1] + bytes([envelope(org,5)[-1] ^ 1])
+        f.sql(db, inspect.replace(envelope(org,5).hex(),changed.hex()), role=relay, fail="23505")
         assert f.sql(db, claim, role=relay) == ""
         assert f.sql(db, f"SELECT state,generation,broker_sequence,encode(frame,'hex') "
                          f"FROM identity.event_outbox WHERE event_id='{event}';") == (
                              f"published|2|42|{envelope(org, 5).hex()}")
         # Catalog assertions: dedicated no-login owner, no PUBLIC execute or schema CREATE.
         assert f.sql(db, f"""
-            SELECT count(*)=3 AND bool_and(p.prosecdef AND p.proconfig=ARRAY['search_path=pg_catalog']
+            SELECT count(*)=4 AND bool_and(p.prosecdef AND p.proconfig=ARRAY['search_path=pg_catalog']
                 AND pg_get_userbyid(p.proowner)='{executor}'
                 AND NOT EXISTS(SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner)))
                                WHERE grantee=0 AND privilege_type='EXECUTE'))
             FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
-            WHERE n.nspname='identity' AND p.proname IN ('claim_outbox','release_outbox','complete_outbox');
+            WHERE n.nspname='identity' AND p.proname IN ('claim_outbox','release_outbox','complete_outbox','inspect_outbox_publication');
         """) == "t"
         assert f.sql(db, f"""
             SELECT NOT (rolcanlogin OR rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)
