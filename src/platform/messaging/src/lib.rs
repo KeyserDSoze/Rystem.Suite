@@ -418,20 +418,38 @@ pub mod jetstream {
                 scope: self.scope,
                 sequence,
                 duplicate,
+                frame: self.frame.clone(),
             })
         }
     }
 
     /// Broker acceptance is not a consumer or domain transaction guarantee.
-    #[derive(Debug)]
     pub struct PublishReceipt {
         id: EventId,
         scope: EventScope,
         sequence: u64,
         duplicate: bool,
+        frame: Vec<u8>,
+    }
+
+    impl fmt::Debug for PublishReceipt {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("PublishReceipt")
+                .field("sequence", &self.sequence)
+                .field("duplicate", &self.duplicate)
+                .finish_non_exhaustive()
+        }
     }
 
     impl PublishReceipt {
+        /// Correlation to the original local request, not independent
+        /// retained broker-frame proof (including duplicate ACKs).
+        pub fn matches_envelope(&self, envelope: &EventEnvelope) -> bool {
+            self.id == envelope.id()
+                && self.scope == envelope.scope()
+                && self.frame == envelope.encode()
+        }
+
         pub fn event_id(&self) -> EventId {
             self.id
         }
@@ -591,8 +609,7 @@ pub mod outbox {
             receipt: &PublishReceipt,
         ) -> Result<(), OutboxError> {
             self.require_lease(lease, now)?;
-            if receipt.event_id() != self.envelope.id() || receipt.scope() != self.envelope.scope()
-            {
+            if !receipt.matches_envelope(&self.envelope) || receipt.sequence() > MAX_TIME {
                 return Err(OutboxError::ReceiptMismatch);
             }
             self.state = State::Published;

@@ -163,7 +163,7 @@ impl OutboxRepository {
         receipt: &PublishReceipt,
     ) -> Result<(), RepositoryError> {
         self.check_scope(claim.envelope())?;
-        if receipt.scope() != self.scope || receipt.event_id() != claim.envelope.id() {
+        if !receipt.matches_envelope(claim.envelope()) {
             return Err(RepositoryError::ReceiptMismatch);
         }
         let sequence = i64::try_from(receipt.sequence())

@@ -2629,3 +2629,14 @@ rollback, identity collisions, invalid boundaries and injected contradictory
 finalization. Direct SQLx review observations cover wrong reference/pin,
 current versus retired boundaries, later hold release and retired floor
 drift. This remains an isolated audit path, not admission authority.
+
+## Exact outbox publication request correlation (#348)
+
+The private publication receipt now retains the canonical request frame.
+Domain and isolated SQLx completion require exact correlation, not only
+scope and event ID; domain completion rejects sequences outside PostgreSQL's
+positive bigint range. Receipt Debug output excludes frame and identity.
+A duplicate ACK remains a correlated response, not independent evidence
+that the retained broker message matches the request. Immutable event IDs,
+authenticated clients and retained-frame checks in the recovery boundary
+remain necessary. No dependency or production SQL migration is changed.
