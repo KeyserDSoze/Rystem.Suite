@@ -1033,7 +1033,13 @@ async fn real_gap_review_complete_and_missing_source() {
     let journal: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.recovery_journal")
         .fetch_one(&owner).await.unwrap();
     let review_id = [241;16];
+    let raw_pin: Vec<String> = serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_B").unwrap()).unwrap();
+    let pin = [&raw_pin[0][..], &raw_pin[1][..], &raw_pin[2][..]];
+    use repository::GapReviewReceipt;
+    assert_eq!(repo.inspect_gap_review(&owner,[242;16],pin).await.unwrap(),None);
+    assert_eq!(repo.inspect_gap_review(&owner,[0;16],pin).await.unwrap_err(),InboxError::InvalidTerminalDecision);
     if phase == "complete" {
+        assert_eq!(repo.inspect_gap_review(&owner,review_id,pin).await.unwrap(),None);
         assert_eq!(recovery.record_gap_review(&repo, &owner, review_id).await.unwrap_err(),
             RecoveryError::InvalidEvidence);
         let other = pool(pg, "outbox_a").await;
@@ -1083,6 +1089,12 @@ async fn real_gap_review_complete_and_missing_source() {
         assert_eq!(recovery.record_gap_review(&repo, &owner, review_id).await.unwrap_err(),
             RecoveryError::InvalidEvidence);
     }
+    let receipt = repo.inspect_gap_review(&owner,review_id,pin).await.unwrap().unwrap();
+    assert_eq!(receipt,GapReviewReceipt { generation:1, missing_advisory:2, advisory_high:2,
+        source_high:2, observed_high:2, outcomes:vec![repository::TerminalOutcome::Applied;2] });
+    let other = pool(pg,"outbox_a").await;
+    assert_eq!(repo.inspect_gap_review(&other,review_id,pin).await.unwrap_err(),InboxError::ScopeMismatch);
+    assert_eq!(repo.inspect_gap_review(&owner,review_id,[pin[0],pin[1],"2026-01-01T00:00:00Z"]).await.unwrap_err(),InboxError::TerminalConflict);
     let audit: (i64,i64,i64,i64,Vec<String>) = sqlx::query_as(
         "SELECT generation,missing_advisory,advisory_high,source_high,outcomes FROM identity.recovery_gap_review")
         .fetch_one(&owner).await.unwrap();
