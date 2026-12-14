@@ -422,6 +422,35 @@ async fn real_resolution_receipt_inspection_after_commit_and_rotation() {
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.recovery_resolution WHERE consumer='rust-resolution-projection'")
         .fetch_one(&owner).await.unwrap();
     assert_eq!(count, 1);
+    use repository::{ReviewedRotation,RotationRecoveryStatus,HistoricalRotationReceipt,ActivationDisposition};
+    let reviewed=ReviewedRotation::Saturation(command);
+    assert_eq!(repo.inspect_reviewed_rotation(&owner,reviewed,old,fresh).await.unwrap(),RotationRecoveryStatus::RotatedHeld);
+    assert_eq!(repo.inspect_retired_reviewed_rotation(&owner,reviewed,old,fresh).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.activate_rotated_generation(&owner,command,fresh).await.unwrap(),ActivationDisposition::Activated);
+    sqlx::query("SELECT identity.seal_recovery_checkpoint(organization_id,'rust-resolution-projection',0,$1,$2,$3)
+        FROM r_suite.organization_identity").bind(fresh[0]).bind(fresh[1]).bind(fresh[2]).execute(&owner).await.unwrap();
+    let third=["2026-08-01T00:00:00Z","2026-08-01T00:00:01Z","2026-08-01T00:00:02Z"];
+    for invalid in [[old[0],third[1],third[2]],[third[0],old[1],third[2]],[third[0],third[1],old[2]]] {
+        assert!(sqlx::query("SELECT identity.rotate_recovery_checkpoint(organization_id,'rust-resolution-projection',0,$1,$2,$3,$4,$5,$6)
+            FROM r_suite.organization_identity").bind(fresh[0]).bind(fresh[1]).bind(fresh[2])
+            .bind(invalid[0]).bind(invalid[1]).bind(invalid[2]).execute(&owner).await.is_err());
+    }
+    sqlx::query("SELECT identity.rotate_recovery_checkpoint(organization_id,'rust-resolution-projection',0,$1,$2,$3,$4,$5,$6)
+        FROM r_suite.organization_identity").bind(fresh[0]).bind(fresh[1]).bind(fresh[2])
+        .bind(third[0]).bind(third[1]).bind(third[2]).execute(&owner).await.unwrap();
+    assert_eq!(repo.inspect_reviewed_rotation(&owner,reviewed,old,fresh).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.inspect_retired_reviewed_rotation(&owner,reviewed,old,fresh).await.unwrap(),
+        HistoricalRotationReceipt { previous_generation:1,generation:2,previous_cursor:1 });
+    assert_eq!(repo.inspect_retired_reviewed_rotation(&other,reviewed,old,fresh).await.unwrap_err(),InboxError::ScopeMismatch);
+    assert_eq!(repo.inspect_retired_reviewed_rotation(&owner,reviewed,old,third).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.inspect_retired_reviewed_rotation(&owner,ReviewedRotation::Saturation(SaturationResolutionCommand {
+        fence_id:[224;16],..command }),old,fresh).await.unwrap_err(),InboxError::Collision);
+    sqlx::query("UPDATE identity.recovery_retired SET admission_floor=2 WHERE consumer='rust-resolution-projection' AND generation=1")
+        .execute(&owner).await.unwrap();
+    assert_eq!(repo.inspect_retired_reviewed_rotation(&owner,reviewed,old,fresh).await.unwrap_err(),InboxError::TerminalConflict);
+    sqlx::query("UPDATE identity.recovery_retired SET admission_floor=0 WHERE consumer='rust-resolution-projection' AND generation=1")
+        .execute(&owner).await.unwrap();
+    assert!(repo.inspect_retired_reviewed_rotation(&owner,reviewed,old,fresh).await.is_ok());
 }
 
 
@@ -607,4 +636,24 @@ async fn real_gap_resolution_current_retired_and_activation() {
     assert!(!repo.activation_pending(&owner,fresh).await.unwrap());
     repo.release_maintenance_hold(&owner,MaintenanceHoldCommand { generation:2,..hold },fresh).await.unwrap();
     assert!(repo.inspect_gap_activation(&owner,fresh).await.unwrap().unwrap().activated);
+    use repository::HistoricalRotationReceipt;
+    let third=["2026-11-03T00:00:00Z","2026-11-03T00:00:01Z","2026-11-03T00:00:02Z"];
+    assert_eq!(repo.inspect_retired_reviewed_rotation(&owner,reviewed,old,fresh).await.unwrap_err(),InboxError::TerminalConflict);
+    sqlx::query("SELECT identity.seal_recovery_checkpoint(organization_id,'rust-gap-resolution',0,$1,$2,$3)
+        FROM r_suite.organization_identity").bind(fresh[0]).bind(fresh[1]).bind(fresh[2]).execute(&owner).await.unwrap();
+    sqlx::query("SELECT identity.rotate_recovery_checkpoint(organization_id,'rust-gap-resolution',0,$1,$2,$3,$4,$5,$6)
+        FROM r_suite.organization_identity").bind(fresh[0]).bind(fresh[1]).bind(fresh[2])
+        .bind(third[0]).bind(third[1]).bind(third[2]).execute(&owner).await.unwrap();
+    assert_eq!(repo.inspect_reviewed_rotation(&owner,reviewed,old,fresh).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.inspect_retired_reviewed_rotation(&owner,reviewed,old,fresh).await.unwrap(),
+        HistoricalRotationReceipt { previous_generation:1,generation:2,previous_cursor:1 });
+    assert_eq!(repo.inspect_retired_reviewed_rotation(&owner,ReviewedRotation::Gap(GapSealCommand {
+        hold:MaintenanceHoldCommand { hold_id:[248;16],..hold },..command }),old,fresh).await.unwrap_err(),InboxError::Collision);
+    sqlx::query("INSERT INTO identity.recovery_incident(organization_id,consumer,generation,reason,observed_cursor,observed_high)
+        SELECT organization_id,'rust-gap-resolution',2,'gap',0,1 FROM r_suite.organization_identity")
+        .execute(&owner).await.unwrap();
+    assert_eq!(repo.inspect_retired_reviewed_rotation(&owner,reviewed,old,fresh).await.unwrap_err(),InboxError::TerminalConflict);
+    sqlx::query("DELETE FROM identity.recovery_incident WHERE consumer='rust-gap-resolution' AND generation=2")
+        .execute(&owner).await.unwrap();
+    assert!(repo.inspect_retired_reviewed_rotation(&owner,reviewed,old,fresh).await.is_ok());
 }
