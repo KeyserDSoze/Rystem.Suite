@@ -683,11 +683,49 @@ def saturation_resolution_contract(f):
     assert f.sql(a, f"SELECT review_id,fence_id,generation,final_cursor FROM identity.recovery_resolution "
                     f"WHERE consumer='{consumer}';") == f"{event_id(196)}|{event_id(197)}|1|1"
     for operation in ("UPDATE identity.recovery_resolution SET final_cursor=final_cursor",
-                      "DELETE FROM identity.recovery_resolution", "TRUNCATE identity.recovery_resolution"):
+                      "DELETE FROM identity.recovery_resolution", "TRUNCATE identity.recovery_resolution CASCADE"):
         f.sql(a, operation + ";", fail="55000")
+    f.sql(a, "TRUNCATE identity.recovery_resolution;", fail="0A000")
     assert f.sql(a, f"SELECT identity.rotate_recovery_checkpoint({key},1,{args},{new});") == "rotated"
     assert snapshot() == "2|0|f|0|1"
     f.sql(a, resolve(), fail="55000")
+    reserve_new = (f"SELECT identity.reserve_recovery_admission({key},0,0,0,2,8,'{event_id(198)}',"
+                   f"decode('{envelope(ORG_A,198).hex()}','hex'),{new});")
+    def activate(review_id=196, fence=197, previous=1, cursor=1, pin=NEW_PIN, org=ORG_A):
+        pins = ",".join(f"'{v}'" for v in pin)
+        return (f"SELECT identity.activate_rotated_generation('{org}','{consumer}',"
+                f"'{event_id(review_id)}','{event_id(fence)}',{previous},{cursor},{pins});")
+    hold = f"SELECT identity.recovery_activation_pending({key},2);"
+    assert f.sql(a, hold) == "t"
+    f.sql(a, reserve_new, fail="55000")
+    f.sql(a, f"SELECT identity.seal_recovery_checkpoint({key},0,{new});", fail="55000")
+    for invalid in (activate(previous=2), activate(cursor=0), activate(pin=PIN)):
+        f.sql(a, invalid, fail="55000")
+    f.sql(a, activate(fence=0), fail="23514")
+    f.sql(a, activate(fence=199), fail="23505")
+    f.sql(a, activate(org=ORG_B), fail="23503")
+    f.sql(a, "BEGIN ISOLATION LEVEL REPEATABLE READ; " + activate(), fail="25000")
+    for role in ("outbox_a_writer", "outbox_a_relay"):
+        f.sql(a, activate(), role=role, fail="42501")
+        f.sql(a, "SELECT * FROM identity.recovery_activation;", role=role, fail="42501")
+    f.sql(a, "BEGIN; " + f"SELECT identity.record_recovery_incident({key},0,0,'saturated',{new}); "
+          + activate(), fail="55000")
+    f.sql(a, "BEGIN; " + f"UPDATE identity.recovery_checkpoint SET admission_event='{event_id(198)}',"
+          f"admission_frame=decode('{envelope(ORG_A,198).hex()}','hex'),admission_sequence=1 "
+          f"WHERE consumer='{consumer}'; " + activate(), fail="55000")
+    assert f.sql(a, "BEGIN; " + activate() + " ROLLBACK;") == "activated"
+    assert f.sql(a, hold) == "t"
+    f.sql(a, reserve_new, fail="55000")
+    assert f.sql(a, activate()) == "activated"
+    assert f.sql(a, activate()) == "duplicate"
+    f.sql(a, activate(review_id=199), fail="23505")
+    assert f.sql(a, hold) == "f"
+    assert f.sql(a, "BEGIN; " + reserve_new + " ROLLBACK;") == "1"
+    assert f.sql(a, f"SELECT generation,previous_generation,review_id,fence_id FROM identity.recovery_activation "
+                    f"WHERE consumer='{consumer}';") == f"2|1|{event_id(196)}|{event_id(197)}"
+    for operation in ("UPDATE identity.recovery_activation SET generation=generation",
+                      "DELETE FROM identity.recovery_activation", "TRUNCATE identity.recovery_activation"):
+        f.sql(a, operation + ";", fail="55000")
     assert f.sql(a, f"SELECT count(*) FROM identity.recovery_review WHERE consumer='{consumer}';") == "1"
     assert f.sql(a, f"SELECT count(*) FROM identity.event_quarantine WHERE consumer='{consumer}';") == "1"
     assert f.sql(b, "SELECT count(*) FROM identity.recovery_resolution;") == "0"
