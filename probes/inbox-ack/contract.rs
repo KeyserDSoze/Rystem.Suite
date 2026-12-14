@@ -1129,6 +1129,8 @@ async fn real_maintenance_rotation() {
     assert!(fresh.replay_held_pending(&repo,&owner,&mut producer,replay).await.is_err());
     assert_eq!(fresh.inspect_drain().await.unwrap().source_high,2);
     assert!(repo.inspect_replay_intent(&owner,&next,replay_hold,2,receipt.pin()).await.unwrap());
+    assert_eq!(fresh.inspect_interrupted_replay(&repo,&owner,&next,replay).await.unwrap(),recovery::ReplayRecoveryStatus::Confirmed);
+    assert_eq!(fresh.reconcile_interrupted_replay(&repo,&owner,&next,replay).await.unwrap(),2);
     assert_eq!(repo.inspect_replay_intent(&owner,&event(a,236),replay_hold,2,receipt.pin()).await.unwrap_err(),InboxError::Collision);
     assert_eq!(repo.inspect_replay_intent(&owner,&next,replay_hold,2,historical_pin).await.unwrap_err(),InboxError::TerminalConflict);
     let intent_count:i64=sqlx::query_scalar("SELECT count(*) FROM identity.pending_replay_intent")

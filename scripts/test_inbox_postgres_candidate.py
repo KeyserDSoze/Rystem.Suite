@@ -1117,6 +1117,18 @@ def maintenance_hold_contract(f):
     assert f.sql(a,f"SELECT count(*) FROM identity.pending_replay_intent WHERE consumer='{consumer}';")=="1"
     for operation in ("UPDATE identity.pending_replay_intent SET generation=generation","DELETE FROM identity.pending_replay_intent","TRUNCATE identity.pending_replay_intent"):
         f.sql(a,operation+";",fail="55000")
+    # Fault injection after durable intent: neither finalization path may
+    # choose a different pending frame or ignore the original active hold.
+    altered=f"UPDATE identity.recovery_checkpoint SET admission_event='{event_id(249)}',admission_frame=decode('{envelope(ORG_A,249).hex()}','hex') WHERE consumer='{consumer}'; "
+    pointer=f"UPDATE identity.recovery_checkpoint SET maintenance_hold_id=NULL WHERE consumer='{consumer}'; "
+    def confirmation(n):
+        return f"SELECT identity.confirm_recovery_admission({key},'{event_id(n)}',decode('{envelope(ORG_A,n).hex()}','hex'),1,{old});"
+    def cancellation(n):
+        return (f"SELECT identity.cancel_fenced_admission({key},'{event_id(n)}',decode('{envelope(ORG_A,n).hex()}','hex'),1,"
+                f"'{event_id(250)}',decode('{envelope(ORG_A,250).hex()}','hex'),{old});")
+    for drift,n in ((altered,249),(pointer,248)):
+        for operation in (confirmation(n),cancellation(n)):
+            f.sql(a,"BEGIN; "+drift+operation,fail="55000")
     # Previously reserved publication may still be reconciled, but no
     # new reservation can enter while the hold is active.
     assert f.sql(a,f"SELECT identity.confirm_recovery_admission({key},'{event_id(248)}',decode('{envelope(ORG_A,248).hex()}','hex'),1,{old});")=="confirmed"
