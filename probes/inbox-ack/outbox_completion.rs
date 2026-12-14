@@ -1,0 +1,56 @@
+//! Isolated owner-only bridge. No broker capability or resend path.
+use crate::outbox_repository::ClaimedEvent;
+use sqlx::PgPool;
+use std::fmt::Write;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionCompletionError {
+    InvalidReference,
+    ScopeMismatch,
+    EvidenceConflict,
+    LeaseLost,
+    Storage,
+}
+
+/// Complete a live lease only from exact already committed current-generation
+/// admission evidence in the same organization database. The result is not
+/// a consumer receipt. This does not claim, release or publish an event.
+pub async fn complete_confirmed_admission(
+    pool: &PgPool, claim: &ClaimedEvent, generation: u64, sequence: u64, pin: [&str; 3],
+) -> Result<(), AdmissionCompletionError> {
+    let bounded = |value: u64| i64::try_from(value).ok().filter(|n| *n > 0)
+        .ok_or(AdmissionCompletionError::InvalidReference);
+    let generation = bounded(generation)?;
+    let sequence = bounded(sequence)?;
+    let event = claim.envelope();
+    let changed: bool = sqlx::query_scalar(
+        "SELECT identity.complete_outbox_from_confirmed_admission($1::uuid,$2::uuid,$3,$4,$5,$6,$7,$8,$9)",
+    )
+    .bind(uuid(event.scope().organization().as_bytes()))
+    .bind(uuid(event.id().as_bytes()))
+    .bind(event.encode())
+    .bind(claim.generation())
+    .bind(generation)
+    .bind(sequence)
+    .bind(pin[0]).bind(pin[1]).bind(pin[2])
+    .fetch_one(pool)
+    .await
+    .map_err(|error| {
+        match error.as_database_error().and_then(|db| db.code()).as_deref() {
+            Some("55000") => AdmissionCompletionError::EvidenceConflict,
+            Some("23503") => AdmissionCompletionError::ScopeMismatch,
+            Some("23514") => AdmissionCompletionError::InvalidReference,
+            _ => AdmissionCompletionError::Storage,
+        }
+    })?;
+    if changed { Ok(()) } else { Err(AdmissionCompletionError::LeaseLost) }
+}
+
+fn uuid(bytes: &[u8; 16]) -> String {
+    let mut value = String::with_capacity(36);
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) { value.push('-'); }
+        write!(&mut value, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    value
+}

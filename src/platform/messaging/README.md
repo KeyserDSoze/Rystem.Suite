@@ -2650,3 +2650,16 @@ claiming work or changing state. A same-ID altered request fails closed;
 missing, pending or leased rows return no published receipt, which does not
 establish broker nonpublication. The routine uses the isolated no-login
 executor and is not a production migration or privilege grant.
+
+## Outbox completion from exact durable admission evidence (#350)
+
+The isolated combined candidate bridges a confirmed current-generation
+admission and an active outbox lease in the same organization database.
+The owner-only SQL operation locks the checkpoint, checks exact generation,
+pin, source sequence, canonical frame, durable floor and finalization
+mutual exclusion, then updates only the exact live fenced lease. It does
+not require a broker connection, create a new publish receipt, retry a send
+or infer publication from a terminal handler receipt. Separate fixture
+processes exercise a committed domain enqueue, admitted send, lease loss,
+reclaim and completion without another publication. Retired-generation
+authority and production enrollment are explicitly out of scope.
