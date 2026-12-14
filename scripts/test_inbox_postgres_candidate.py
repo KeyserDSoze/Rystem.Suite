@@ -870,6 +870,16 @@ def saturation_resolution_contract(f):
     assert f.sql(a, activate()) == "duplicate"
     f.sql(a, activate(review_id=199), fail="23505")
     assert f.sql(a, hold) == "f"
+    old_incident=(f"INSERT INTO identity.recovery_incident(organization_id,consumer,generation,reason,observed_cursor,observed_high) "
+                  f"VALUES ({key},1,'saturated',1,1); ")
+    old_journal=(f"INSERT INTO identity.recovery_journal(organization_id,consumer,generation,advisory_sequence,event_id,stream_sequence,frame,outcome) "
+                 f"SELECT organization_id,consumer,1,1,event_ids[1]::uuid,1,decode(frames_hex[1],'hex'),outcomes[1] "
+                 f"FROM identity.recovery_review WHERE consumer='{consumer}'; ")
+    old_floor=f"UPDATE identity.recovery_retired SET admission_floor=2 WHERE consumer='{consumer}'; "
+    for drift in (old_incident,old_journal,old_floor):
+        assert f.sql(a,"BEGIN; "+drift+hold+" ROLLBACK;")=="t"
+        f.sql(a,"BEGIN; "+drift+activate(),fail="55000")
+        f.sql(a,"BEGIN; "+drift+reserve_new,fail="55000")
     assert f.sql(a, "BEGIN; " + reserve_new + " ROLLBACK;") == "1"
     assert f.sql(a, f"SELECT generation,previous_generation,review_id,fence_id FROM identity.recovery_activation "
                     f"WHERE consumer='{consumer}';") == f"2|1|{event_id(196)}|{event_id(197)}"

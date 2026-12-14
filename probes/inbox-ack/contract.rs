@@ -992,13 +992,21 @@ async fn real_maintenance_rotation() {
         RecoveryError::Inbox(InboxError::Collision));
     assert_eq!(fresh.next_advisory(&repo, &owner).await.unwrap_err(),
         RecoveryError::Inbox(InboxError::TerminalConflict));
+    use repository::{ReviewedRotation,RotationRecoveryStatus};
+    use recovery::RotationRecovery;
+    let reviewed=ReviewedRotation::Saturation(command);
+    assert_eq!(old.inspect_reviewed_rotation(&fresh,&repo,&owner,reviewed).await.unwrap(),RotationRecoveryStatus::Sealed);
     if phase == "nonempty" {
+        assert_eq!(old.recover_reviewed_rotation(&fresh,&repo,&owner,reviewed).await.unwrap_err(),RecoveryError::InvalidEvidence);
         assert_eq!(old.rotate_resolved_generation(&fresh, &repo, &owner, command).await.unwrap_err(),
             RecoveryError::InvalidEvidence);
         return;
     }
     assert_eq!(phase, "empty");
-    let receipt = old.rotate_resolved_generation(&fresh, &repo, &owner, command).await.unwrap();
+    let RotationRecovery::Committed(receipt)=old.recover_reviewed_rotation(&fresh,&repo,&owner,reviewed).await.unwrap()
+        else { panic!("expected newly committed rotation"); };
+    assert!(matches!(old.recover_reviewed_rotation(&fresh,&repo,&owner,reviewed).await.unwrap(),
+        RotationRecovery::AlreadyCommitted(RotationRecoveryStatus::RotatedHeld)));
     assert_eq!(receipt.scope(), a);
     assert_eq!(receipt.consumer(), "identity");
     assert_eq!(receipt.generation(), 2);
@@ -1094,6 +1102,9 @@ async fn real_maintenance_rotation() {
     assert_eq!(fresh.publish_admitted(&repo, &owner, &mut producer, &event(a, 234)).await.unwrap(), 1);
     // A committed activation remains observable even after the broker is nonempty.
     assert_eq!(repo.inspect_activation(&owner, receipt.pin()).await.unwrap(), activated);
+    assert_eq!(fresh.activate_rotated_generation(&repo,&owner,command).await.unwrap(),ActivationDisposition::Duplicate);
+    assert!(matches!(old.recover_reviewed_rotation(&fresh,&repo,&owner,reviewed).await.unwrap(),
+        RotationRecovery::AlreadyCommitted(RotationRecoveryStatus::Activated)));
     assert_eq!(fresh.inspect_maintenance_hold(&repo,&owner).await.unwrap(),MaintenanceHoldStatus::Clear { generation:2 });
     assert_eq!(repo.inspect_maintenance_receipt(&owner,hold.hold_id,receipt.pin()).await.unwrap(),
         MaintenanceReceipt::Released { opened_generation:1,released_generation:2 });
