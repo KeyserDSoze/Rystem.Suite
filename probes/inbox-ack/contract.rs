@@ -1486,3 +1486,42 @@ async fn real_drained_gap_lifecycle() {
         .fetch_one(&owner).await.unwrap();
     assert_eq!(counts,(1,1,1));
 }
+
+
+#[tokio::test]
+async fn real_gap_suffix_observation() {
+    use recovery::{ScopedRecovery,RecoveryError,GapSuffixEntry,GapSuffixObservation,GapLatch,Incarnation};
+    let phase=std::env::var("RSUITE_GAP_SUFFIX_PHASE").unwrap();
+    let nats=std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
+    let pg=std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
+    let b=scope(3);
+    let owner=pool(pg,"gap_suffix_b").await;
+    let other=pool(pg,"outbox_a").await;
+    let repo=InboxRepository::new(b,"identity").unwrap();
+    let recovery=ScopedRecovery::new(connect(nats,"recovery-b").await,b,recovery_pin("b")).unwrap();
+    if phase=="retained" {
+        assert_eq!(recovery.inspect_gap_suffix(&repo,&owner).await.unwrap_err(),RecoveryError::InvalidEvidence);
+        assert!(matches!(recovery.latch_next_gap(&repo,&owner).await.unwrap(),
+            GapLatch::Latched { advisory_sequence:1,high_watermark:2,.. }));
+    }
+    let expected=GapSuffixObservation { generation:1,cursor:0,high:2,entries:vec![
+        GapSuffixEntry::Missing { advisory_sequence:1 },
+        if phase=="retained" {
+            GapSuffixEntry::Retained { advisory_sequence:2,source_sequence:2,event_id:[248;16] }
+        } else {
+            assert_eq!(phase,"missing");
+            GapSuffixEntry::Missing { advisory_sequence:2 }
+        }
+    ]};
+    assert_eq!(recovery.inspect_gap_suffix(&repo,&owner).await.unwrap(),expected);
+    assert_eq!(recovery.inspect_gap_suffix(&repo,&owner).await.unwrap(),expected);
+    assert_eq!(recovery.inspect_gap_suffix(&repo,&other).await.unwrap_err(),RecoveryError::Inbox(InboxError::ScopeMismatch));
+    let stale=ScopedRecovery::new(connect(nats,"recovery-b").await,b,
+        Incarnation::new("2026-01-01T00:00:00Z","2026-01-01T00:00:01Z","2026-01-01T00:00:02Z").unwrap()).unwrap();
+    assert_eq!(stale.inspect_gap_suffix(&repo,&owner).await.unwrap_err(),RecoveryError::IncarnationMismatch);
+    let counts:(i64,i64,i64)=sqlx::query_as("SELECT last_advisory,(SELECT count(*) FROM identity.recovery_journal),
+        (SELECT count(*) FROM identity.recovery_gap_resolution) FROM identity.recovery_checkpoint")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(counts,(0,0,0));
+    assert_eq!(state(&owner).await,(0,0));
+}

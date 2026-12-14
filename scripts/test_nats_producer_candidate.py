@@ -729,6 +729,42 @@ def gap_lifecycle_contract(port, fixture, pg_port, workspace, command):
     print("Real drained gap seal, restarted rotation, activation and resumed publication verified.", flush=True)
 
 
+def gap_suffix_contract(port, fixture, pg_port, workspace, command):
+    # Tenant B is independent of the positive drained lifecycle in A.
+    pin = setup_admission_fixture(port, fixture, "b", "gap_suffix_b")
+    with connection(port, "producer-b", "fixture-producer-b") as producer:
+        publish(producer, ORG_B, 247, b"suffix-first", 1)
+        publish(producer, ORG_B, 248, b"suffix-second", 2)
+    with connection(port, "consumer-b", "fixture-consumer-b") as consumer, connection(
+        port, "admin-b", "fixture-admin-b"
+    ) as admin:
+        for attempt in range(1, 6):
+            pull(consumer, ORG_B, 247, b"suffix-first", attempt, 1)
+        for attempt in range(1, 6):
+            pull(consumer, ORG_B, 248, b"suffix-second", attempt, 2)
+        time.sleep(2.2)
+        for _ in range(30):
+            _, reply, headers, body = raw_request(consumer, PULL, b'{"batch":1,"no_wait":true}')
+            assert reply is None and headers.startswith(b"NATS/1.0 404") and not body
+            if admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["state"]["messages"] == 2:
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError("gap suffix advisories unavailable")
+        assert admin.request("$JS.API.STREAM.MSG.DELETE.EXHAUSTION", b'{"seq":1}')["success"]
+        def phase(name):
+            subprocess.run([*command, "real_gap_suffix_observation"], cwd=workspace,
+                           check=True, timeout=120,
+                           env={**os.environ, "RSUITE_RECOVERY_PIN_B": json.dumps(pin),
+                                "RSUITE_GAP_SUFFIX_PHASE": name,
+                                "RSUITE_NATS_FIXTURE_PORT": str(port),
+                                "RSUITE_INBOX_FIXTURE_PORT": pg_port})
+        phase("retained")
+        assert admin.request("$JS.API.STREAM.MSG.DELETE.EXHAUSTION", b'{"seq":2}')["success"]
+        phase("missing")
+    print("Bounded gap suffix distinguishes retained advisory identities and multiple missing positions.", flush=True)
+
+
 def compile_candidate(command, workspace):
     """Keep Cargo artifact JSON on success and bounded error summaries on failure."""
     try:
@@ -1034,7 +1070,9 @@ def run(workspace, bundle, evidence):
         admitted_producer_contract(admission_port, fixture, pg_port, workspace, inbox_command)
         admitted_producer_contract(admission_port, fixture, pg_port, workspace, inbox_command, suffix="b")
         interrupted_replay_contract(start_broker(replay_broker), fixture, pg_port, workspace, inbox_command)
-        gap_lifecycle_contract(start_broker(gap_broker), fixture, pg_port, workspace, inbox_command)
+        gap_port = start_broker(gap_broker)
+        gap_lifecycle_contract(gap_port, fixture, pg_port, workspace, inbox_command)
+        gap_suffix_contract(gap_port, fixture, pg_port, workspace, inbox_command)
         fence = credential_fence_contract(name + "-credential-fence", sha256(original), sha256(derived))
         if lockfile.read_bytes() != derived:
             raise ValueError("locked fixture modified test lock")
