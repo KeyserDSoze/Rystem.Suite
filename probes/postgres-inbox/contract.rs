@@ -442,7 +442,14 @@ async fn real_retired_admission_finalization_receipts() {
     let pending=event(a,244,b"cancelled");
     let occupant=event(a,245,b"occupant");
     assert_eq!(repo.reserve_admission(&owner,&first,0,0,0,2,8,old).await.unwrap(),1);
+    let hold=repository::MaintenanceHoldCommand { hold_id:[247;16],generation:1 };
+    repo.open_maintenance_hold(&owner,hold,old).await.unwrap();
+    assert!(!repo.inspect_replay_intent(&owner,&first,hold,1,old).await.unwrap());
+    repo.authorize_pending_replay(&owner,&first,hold,0,1,old).await.unwrap();
+    assert!(repo.inspect_replay_intent(&owner,&first,hold,1,old).await.unwrap());
+    assert_eq!(repo.inspect_retired_replay_intent(&owner,&first,hold,1,old).await.unwrap_err(),InboxError::TerminalConflict);
     repo.confirm_admission(&owner,&first,1,old).await.unwrap();
+    repo.release_maintenance_hold(&owner,hold,old).await.unwrap();
     assert_eq!(repo.reserve_admission(&owner,&pending,0,1,1,1,8,old).await.unwrap(),2);
     repo.cancel_fenced_admission(&owner,&pending,2,&occupant,old).await.unwrap();
     assert_eq!(repo.inspect_retired_admission(&owner,&first,1,1,old).await.unwrap_err(),InboxError::TerminalConflict);
@@ -452,6 +459,14 @@ async fn real_retired_admission_finalization_receipts() {
         FROM r_suite.organization_identity").bind(old[0]).bind(old[1]).bind(old[2])
         .bind(fresh[0]).bind(fresh[1]).bind(fresh[2]).execute(&owner).await.unwrap();
     assert!(matches!(repo.inspect_retired_admission(&owner,&first,1,1,old).await.unwrap(),RetiredAdmission::Confirmed));
+    assert!(repo.inspect_retired_replay_intent(&owner,&first,hold,1,old).await.unwrap());
+    assert!(!repo.inspect_retired_replay_intent(&owner,&pending,hold,2,old).await.unwrap());
+    assert_eq!(repo.inspect_retired_replay_intent(&other,&first,hold,1,old).await.unwrap_err(),InboxError::ScopeMismatch);
+    assert_eq!(repo.inspect_retired_replay_intent(&owner,&first,hold,1,fresh).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.inspect_retired_replay_intent(&owner,&first,repository::MaintenanceHoldCommand { generation:2,..hold },1,fresh).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.inspect_retired_replay_intent(&owner,&pending,hold,1,old).await.unwrap_err(),InboxError::Collision);
+    assert_eq!(repo.inspect_retired_replay_intent(&owner,&first,repository::MaintenanceHoldCommand { hold_id:[248;16],..hold },1,old).await.unwrap_err(),InboxError::Collision);
+    assert_eq!(repo.inspect_replay_intent(&owner,&first,hold,1,old).await.unwrap_err(),InboxError::TerminalConflict);
     match repo.inspect_retired_admission(&owner,&pending,1,2,old).await.unwrap() {
         RetiredAdmission::Cancelled(receipt)=>assert_eq!(receipt.occupant().encode(),occupant.encode()),
         _=>panic!("expected cancellation evidence"),
