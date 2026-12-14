@@ -2876,3 +2876,14 @@ the lease after row selection. Restricted-role SQLx regressions hold an
 unchanged tuple across expiry, observe the wait, reject release/completion
 and verify successor reclaim. No registered production migration or privilege
 change is introduced.
+
+## Pinned read-only relay readiness (#371)
+
+The scoped candidate exposes a readiness observation with a distinct durable
+Blocked result, database error, broker/topology error or changed observation.
+It checks scope and the pinned database admission blockers before accessing
+broker topology. A clear database observation is compared again after the
+broker read. ReadyToProbe describes the observed boundary only: it is not a
+lease, capacity guarantee, publication receipt or permission to admit. The
+method never claims, reserves, sends or mutates durable state. No production
+health endpoint, privilege change or runtime enrollment is introduced.

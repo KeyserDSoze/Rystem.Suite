@@ -52,6 +52,21 @@ pub enum RelayTickError {
     Publication(FirstPublicationTickError),
 }
 
+/// Read-only readiness observation, not an admission capability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayReadiness {
+    ReadyToProbe { generation:u64, cursor:u64 },
+    Blocked(crate::repository::AdmissionBlockers),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayReadinessError {
+    ScopeMismatch,
+    Database(InboxError),
+    Broker(RecoveryError),
+    ObservationChanged,
+}
+
 /// Process-local counts of completed tick observations, not broker or
 /// database totals. No event ID, payload, scope, pin or error text is retained.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -2317,6 +2332,32 @@ impl ScopedRecovery {
                 else {Ok(RelayTick::Blocked(blockers))}
             }
         }
+    }
+
+    /// Inspect pinned readiness without claiming work. A clear observation
+    /// permits probing only; the authoritative admission checks remain in
+    /// the tick. A durable blocker takes precedence over broker access.
+    pub async fn inspect_relay_readiness(&self,
+        outbox:&crate::outbox_repository::OutboxRepository,repo:&InboxRepository,pool:&PgPool,
+    )->Result<RelayReadiness,RelayReadinessError> {
+        if outbox.scope()!=self.scope || repo.scope()!=self.scope || repo.consumer()!="identity" {
+            return Err(RelayReadinessError::ScopeMismatch);
+        }
+        let first=repo.inspect_admission_blockers(pool,self.pin.values()).await
+            .map_err(RelayReadinessError::Database)?;
+        if !first.is_clear() {
+            return Ok(RelayReadiness::Blocked(first));
+        }
+        self.verify_incarnation().await.map_err(RelayReadinessError::Broker)?;
+        let second=repo.inspect_admission_blockers(pool,self.pin.values()).await
+            .map_err(RelayReadinessError::Database)?;
+        if !second.is_clear() {
+            return Ok(RelayReadiness::Blocked(second));
+        }
+        if first!=second {
+            return Err(RelayReadinessError::ObservationChanged);
+        }
+        Ok(RelayReadiness::ReadyToProbe{generation:second.generation,cursor:second.cursor})
     }
 
     /// Run one explicitly bounded session for this scoped candidate.
