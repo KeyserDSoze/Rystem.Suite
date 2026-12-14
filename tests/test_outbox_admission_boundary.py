@@ -138,7 +138,7 @@ class OutboxAdmissionBoundary(unittest.TestCase):
 
     def test_session_never_cancels_inflight_tick(self):
         source = (ROOT / "probes/inbox-ack/recovery.rs").read_text(encoding="utf-8")
-        body = source.split("pub(crate) async fn drive_relay_session", 1)[1]
+        body = source.split("async fn drive_relay_session_with_progress", 1)[1]
         body = body.split("\n}", 1)[0]
         self.assertIn("let result=tick().await", body)
         self.assertIn("metrics.record(&result)", body)
@@ -179,8 +179,8 @@ class OutboxAdmissionBoundary(unittest.TestCase):
         source = (ROOT / "probes/inbox-ack/recovery.rs").read_text(encoding="utf-8")
         body = source.split("impl RelaySupervisor {",1)[1]
         body = body.split("\n}",1)[0]
-        self.assertLess(body.index("self.state=RelaySupervisorState::Started"),body.index("drive_relay_session("))
-        self.assertLess(body.index("drive_relay_session("),body.index("self.state=RelaySupervisorState::Finished"))
+        self.assertLess(body.index("self.state=RelaySupervisorState::Started"),body.index("drive_relay_session_with_progress("))
+        self.assertLess(body.index("drive_relay_session_with_progress("),body.index("self.state=RelaySupervisorState::Finished"))
         self.assertNotIn("tokio::spawn",body)
 
     def test_producer_scope_checked_before_durable_relay_operations(self):
@@ -218,3 +218,12 @@ class OutboxAdmissionBoundary(unittest.TestCase):
             body = source.split(signature,1)[1].split("->",1)[0]
             self.assertIn("stop:RelayStopSignal",body)
             self.assertNotIn("watch::Receiver",body)
+
+    def test_supervisor_retains_progress_in_shared_driver(self):
+        source = (ROOT / "probes/inbox-ack/recovery.rs").read_text(encoding="utf-8")
+        supervisor = source.split("impl RelaySupervisor {",1)[1].split("\n}",1)[0]
+        self.assertIn("drive_relay_session_with_progress(self.config,stop,tick,&mut self.progress)",supervisor)
+        driver = source.split("async fn drive_relay_session_with_progress",1)[1].split("\n}",1)[0]
+        self.assertLess(driver.index("let result=tick().await"),driver.index("metrics.record(&result)"))
+        self.assertLess(driver.index("metrics.record(&result)"),driver.index("wait_relay_delay("))
+        self.assertNotIn("RelayMetrics::default()",driver)
