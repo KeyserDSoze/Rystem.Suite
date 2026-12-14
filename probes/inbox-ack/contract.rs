@@ -2375,7 +2375,7 @@ async fn real_outbox_admission_completion_recovery() {
             assert!(outbox.claim_for_recovery(&owner,30).await.unwrap().is_none());
         }
         "relay"=>{
-            use recovery::{OutboxRelayError,FirstPublicationTickError,RelayTick,RelayTickError};
+            use recovery::{OutboxRelayError,FirstPublicationTickError,RelayTick,RelayTickError,RelayReadiness,RelayReadinessError};
             let fresh_event=event(a,230);
             let uncertain=event(a,229);
             let confirmed=event(a,228);
@@ -2422,6 +2422,20 @@ async fn real_outbox_admission_completion_recovery() {
             assert_eq!(recovery.publish_next_outbox_once(&foreign,&inbox,&owner,&mut producer,30).await.unwrap_err(),
                 FirstPublicationTickError::ScopeMismatch);
             assert_eq!(recovery.relay_tick(&foreign,&inbox,&owner,&mut producer,30).await.unwrap_err(),RelayTickError::ScopeMismatch);
+            assert_eq!(recovery.inspect_relay_readiness(&foreign,&inbox,&owner).await.unwrap_err(),RelayReadinessError::ScopeMismatch);
+            let before:Vec<(Vec<u8>,i64,String)>=sqlx::query_as(
+                "SELECT uuid_send(event_id),generation,state FROM identity.event_outbox ORDER BY event_id")
+                .fetch_all(&owner).await.unwrap();
+            let ready=recovery.inspect_relay_readiness(&outbox,&inbox,&owner).await.unwrap();
+            assert!(matches!(ready,RelayReadiness::ReadyToProbe{generation:2,cursor:0}));
+            let after:Vec<(Vec<u8>,i64,String)>=sqlx::query_as(
+                "SELECT uuid_send(event_id),generation,state FROM identity.event_outbox ORDER BY event_id")
+                .fetch_all(&owner).await.unwrap();
+            assert_eq!(before,after);
+            let wrong_pin=recovery::Incarnation::new("2020-01-01T00:00:00Z",pin[1],pin[2]).unwrap();
+            let wrong_recovery=recovery::ScopedRecovery::new(connect(nats,"recovery-a").await,a,wrong_pin).unwrap();
+            assert_eq!(wrong_recovery.inspect_relay_readiness(&outbox,&inbox,&owner).await.unwrap_err(),
+                RelayReadinessError::Database(InboxError::TerminalConflict));
             // Maintenance is a no-claim observation, not an expired lease.
             let mut hold=owner.begin().await.unwrap();
             sqlx::query("UPDATE identity.recovery_checkpoint SET sealed=true")
@@ -2485,6 +2499,11 @@ async fn real_outbox_admission_completion_recovery() {
             assert_eq!(blockers.generation,2);
             assert!(blockers.pending_reservation && !blockers.is_clear());
             assert!(!blockers.sealed && !blockers.maintenance_held);
+            assert_eq!(recovery.inspect_relay_readiness(&outbox,&inbox,&owner).await.unwrap(),RelayReadiness::Blocked(blockers));
+            // The producer credential cannot inspect recovery topology;
+            // the blocked DB observation must return before using it.
+            let no_topology=recovery::ScopedRecovery::new(connect(nats,"producer-a").await,a,recovery_pin("a")).unwrap();
+            assert_eq!(no_topology.inspect_relay_readiness(&outbox,&inbox,&owner).await.unwrap(),RelayReadiness::Blocked(blockers));
             let (_stop,receiver)=tokio::sync::watch::channel(false);
             let report=recovery.run_relay_session(&outbox,&inbox,&owner,&mut producer,
                 recovery::RelayRunConfig::new(30,10,20,3).unwrap(),receiver).await;

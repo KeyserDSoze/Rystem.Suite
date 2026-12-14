@@ -166,3 +166,11 @@ class OutboxAdmissionBoundary(unittest.TestCase):
         claim = source.split("CREATE FUNCTION identity.claim_outbox(",1)[1]
         claim = claim.split("REVOKE ALL ON FUNCTION",1)[0]
         self.assertIn("lease_until=clock_timestamp()+make_interval",claim)
+
+    def test_readiness_is_observation_not_claim(self):
+        source = (ROOT / "probes/inbox-ack/recovery.rs").read_text(encoding="utf-8")
+        body = source.split("pub async fn inspect_relay_readiness(",1)[1]
+        body = body.split("\n    }",1)[0]
+        self.assertLess(body.index("return Ok(RelayReadiness::Blocked"),body.index("self.verify_incarnation()"))
+        self.assertEqual(body.count("repo.inspect_admission_blockers("),2)
+        self.assertNotRegex(body,r"\b(claim_for_first_publication|relay_tick|reserve_outbox_publication|publish_expected|release)\b")
