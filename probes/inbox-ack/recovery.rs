@@ -83,6 +83,30 @@ pub enum SaturationReview {
     EvidenceComplete { generation: u64, cursor: u64, source_high: u64 },
 }
 
+/// Bounded, stable broker observation, not an external maintenance fence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrainSnapshot {
+    pub source_high: u64,
+    pub source_messages: u64,
+    pub advisory_high: u64,
+    pub advisory_messages: u64,
+    pub pending: u64,
+    pub ack_pending: u64,
+    pub waiting: u64,
+    pub delivered: u64,
+    pub ack_floor: u64,
+}
+
+impl DrainSnapshot {
+    /// Conservative: an exhausted but unacknowledged source may require a
+    /// separate operator procedure. Terminal receipts are checked elsewhere.
+    pub fn is_drained(&self) -> bool {
+        self.source_messages == self.source_high && self.advisory_messages == 0
+            && self.pending == 0 && self.ack_pending == 0 && self.waiting == 0
+            && self.delivered == self.source_high && self.ack_floor == self.source_high
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AdvisoryCapacity {
     high: u64,
@@ -804,7 +828,73 @@ impl ScopedRecovery {
         self.topology().await.map(|_| ())
     }
 
+    /// Compare two consecutive pinned observations. This does not stop
+    /// clients or promise that the broker remains unchanged afterwards.
+    pub async fn inspect_drain(&self) -> Result<DrainSnapshot, RecoveryError> {
+        let first = self.drain_snapshot().await?;
+        if self.drain_snapshot().await? != first {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        Ok(first)
+    }
+
+    async fn drain_snapshot(&self) -> Result<DrainSnapshot, RecoveryError> {
+        let (events, exhaustion, consumer) = self.topology_details().await?;
+        let number = |value: &Value| value.as_u64().filter(|n| *n <= i64::MAX as u64)
+            .ok_or(RecoveryError::InvalidEvidence);
+        for stream in [&events, &exhaustion] {
+            let config = &stream["config"];
+            let state = &stream["state"];
+            if config["retention"].as_str() != Some("limits")
+                || config["discard"].as_str() != Some("new")
+                || config["storage"].as_str() != Some("file")
+                || config["max_age"].as_u64() != Some(0)
+                || config["num_replicas"].as_u64() != Some(1)
+            {
+                return Err(RecoveryError::InvalidEvidence);
+            }
+            let maximum = number(&config["max_msgs"])?;
+            let bytes = number(&config["max_bytes"])?;
+            let frame = number(&config["max_msg_size"])?;
+            let count = number(&state["messages"])?;
+            if maximum == 0 || bytes == 0 || frame == 0 || frame > bytes
+                || count > maximum || count > number(&state["last_seq"])?
+                || number(&state["bytes"])? > bytes
+            {
+                return Err(RecoveryError::InvalidEvidence);
+            }
+        }
+        if events["state"]["consumer_count"].as_u64() != Some(1)
+            || exhaustion["state"]["consumer_count"].as_u64() != Some(0)
+            || consumer["config"]["deliver_policy"].as_str() != Some("all")
+        {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        let snapshot = DrainSnapshot {
+            source_high: number(&events["state"]["last_seq"])?,
+            source_messages: number(&events["state"]["messages"])?,
+            advisory_high: number(&exhaustion["state"]["last_seq"])?,
+            advisory_messages: number(&exhaustion["state"]["messages"])?,
+            pending: number(&consumer["num_pending"])?,
+            ack_pending: number(&consumer["num_ack_pending"])?,
+            waiting: number(&consumer["num_waiting"])?,
+            delivered: number(&consumer["delivered"]["stream_seq"])?,
+            ack_floor: number(&consumer["ack_floor"]["stream_seq"])?,
+        };
+        if snapshot.delivered > snapshot.source_high || snapshot.ack_floor > snapshot.delivered
+            || snapshot.pending > snapshot.source_high || snapshot.ack_pending > snapshot.source_high
+        {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        Ok(snapshot)
+    }
+
     async fn topology(&self) -> Result<(Value, Value), RecoveryError> {
+        let (events, exhaustion, _) = self.topology_details().await?;
+        Ok((events, exhaustion))
+    }
+
+    async fn topology_details(&self) -> Result<(Value, Value, Value), RecoveryError> {
         let events = self.request("$JS.API.STREAM.INFO.EVENTS", b"{}".to_vec()).await?;
         let exhaustion = self.request("$JS.API.STREAM.INFO.EXHAUSTION", b"{}".to_vec()).await?;
         let consumer = self.request("$JS.API.CONSUMER.INFO.EVENTS.IDENTITY", b"{}".to_vec()).await?;
@@ -828,7 +918,7 @@ impl ScopedRecovery {
         {
             return Err(RecoveryError::IncarnationMismatch);
         }
-        Ok((events, exhaustion))
+        Ok((events, exhaustion, consumer))
     }
 
     async fn retained(&self, stream: &'static str, sequence: u64, limit: usize)
