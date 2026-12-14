@@ -594,6 +594,62 @@ def saturation_review_contract(f):
     print("Saturation review rollback, exact terminal evidence, collision, append-only and scope verified.")
 
 
+def gap_review_contract(f):
+    a, b = "outbox_a", "outbox_b"
+    consumer = "gap-review-projection"
+    key = f"'{ORG_A}','{consumer}'"
+    args = ",".join(f"'{v}'" for v in PIN)
+    f.sql(a, f"INSERT INTO identity.recovery_checkpoint(organization_id,consumer,"
+             f"events_created,exhaustion_created,consumer_created) VALUES ({key},{args});")
+    assert f.sql(a, "SELECT " + checkpoint(ORG_A, 201, 1, consumer=consumer, sequence=1) + ";") == "stored"
+
+    def review(numbers=(201, 202), review_id=203, generation=1, cursor=1, observed_high=2,
+               advisory_high=2, pin=PIN, org=ORG_A):
+        pins = ",".join(f"'{v}'" for v in pin)
+        ids = "ARRAY[" + ",".join(f"'{event_id(n)}'" for n in numbers) + "]::text[]"
+        frames = "ARRAY[" + ",".join(f"'{envelope(org,n).hex()}'" for n in numbers) + "]::text[]"
+        return (f"SELECT identity.record_gap_review('{org}','{consumer}',"
+                f"'{event_id(review_id)}',{generation},{cursor},1,{observed_high},{advisory_high},"
+                f"{pins},{ids},{frames});")
+
+    def snapshot():
+        return f.sql(a, f"SELECT generation,last_advisory,sealed,"
+                        f"(SELECT count(*) FROM identity.recovery_incident WHERE consumer='{consumer}'),"
+                        f"(SELECT count(*) FROM identity.recovery_journal WHERE consumer='{consumer}'),"
+                        f"(SELECT count(*) FROM identity.recovery_gap_review WHERE consumer='{consumer}') "
+                        f"FROM identity.recovery_checkpoint WHERE consumer='{consumer}';")
+
+    f.sql(a, review(), fail="55000")
+    assert f.sql(a, f"SELECT identity.record_recovery_incident({key},1,2,'gap',{args});") == "recorded"
+    f.sql(a, review(), fail="55000")
+    assert f.sql(a, "SELECT " + register(ORG_A, 202, consumer=consumer) + ";") == "new"
+    assert snapshot() == "1|1|f|1|1|0"
+    for invalid in (review(numbers=()), review(review_id=0), review(advisory_high=1)):
+        f.sql(a, invalid, fail="23514")
+    for invalid in (review(generation=2), review(cursor=0), review(observed_high=3), review(pin=NEW_PIN)):
+        f.sql(a, invalid, fail="55000")
+    f.sql(a, review(org=ORG_B), fail="23503")
+    f.sql(a, "BEGIN ISOLATION LEVEL REPEATABLE READ; " + review(), fail="25000")
+    for role in ("outbox_a_writer", "outbox_a_relay"):
+        f.sql(a, review(), role=role, fail="42501")
+        f.sql(a, "SELECT * FROM identity.recovery_gap_review;", role=role, fail="42501")
+    assert f.sql(a, "BEGIN; " + review() + " ROLLBACK;") == "recorded"
+    assert snapshot() == "1|1|f|1|1|0"
+    assert f.sql(a, review()) == "recorded"
+    assert f.sql(a, review()) == "duplicate"
+    f.sql(a, review(numbers=(201,)), fail="23505")
+    f.sql(a, review(advisory_high=3), fail="23505")
+    assert f.sql(a, f"SELECT missing_advisory,advisory_high,source_high,array_to_string(outcomes,',') "
+                    f"FROM identity.recovery_gap_review WHERE consumer='{consumer}';") == "2|2|2|quarantined,applied"
+    for operation in ("UPDATE identity.recovery_gap_review SET advisory_high=advisory_high",
+                      "DELETE FROM identity.recovery_gap_review", "TRUNCATE identity.recovery_gap_review"):
+        f.sql(a, operation + ";", fail="55000")
+    f.sql(a, f"SELECT identity.seal_recovery_checkpoint({key},1,{args});", fail="55000")
+    assert snapshot() == "1|1|f|1|1|1"
+    assert f.sql(b, "SELECT count(*) FROM identity.recovery_gap_review;") == "0"
+    print("Gap evidence review exact range, rollback, scope, collision and retained latch verified.")
+
+
 def saturation_resolution_contract(f):
     a, b = "outbox_a", "outbox_b"
     consumer = "resolution-projection"
@@ -946,6 +1002,7 @@ def main():
         retention_contract(f)
         incident_contract(f)
         saturation_review_contract(f)
+        gap_review_contract(f)
         saturation_resolution_contract(f)
         admission_contract(f)
         cancellation_contract(f)
