@@ -56,6 +56,28 @@ pub enum IncidentDisposition {
     Existing,
 }
 
+/// Fixed incident vocabulary; unknown persisted reasons fail closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncidentReason {
+    Gap,
+    Saturated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IncidentObservation {
+    pub reason: IncidentReason,
+    pub observed_cursor: u64,
+    pub observed_high: u64,
+}
+
+/// Diagnostic database snapshot, not a repair authorization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncidentSnapshot {
+    pub generation: u64,
+    pub current_cursor: u64,
+    pub incidents: Vec<IncidentObservation>,
+}
+
 pub type EffectFuture<'a> = Pin<Box<dyn Future<Output = Result<(), InboxError>> + Send + 'a>>;
 
 /// A trusted caller supplies a DB-local handler and authenticated pool.
@@ -329,6 +351,55 @@ impl InboxRepository {
         };
         tx.commit().await.map_err(|_| InboxError::Storage)?;
         Ok(next)
+    }
+
+    /// Read an active generation and its bounded incident set in one SQL
+    /// statement. LEFT JOIN distinguishes enrolled empty from missing scope.
+    pub async fn incident_snapshot(&self, pool: &PgPool, pin: [&str; 3])
+        -> Result<IncidentSnapshot, InboxError>
+    {
+        let mut tx = pool.begin().await.map_err(|_| InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let rows: Vec<(i64, i64, Option<String>, Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT c.generation,c.last_advisory,i.reason,i.observed_cursor,i.observed_high
+             FROM identity.recovery_checkpoint c
+             LEFT JOIN identity.recovery_incident i ON i.organization_id=c.organization_id
+               AND i.consumer=c.consumer AND i.generation=c.generation
+             WHERE c.organization_id=$1::uuid AND c.consumer=$2 AND NOT c.sealed
+               AND c.events_created=$3 AND c.exhaustion_created=$4 AND c.consumer_created=$5
+             ORDER BY i.reason LIMIT 3",
+        ).bind(&self.organization).bind(self.consumer.as_str())
+            .bind(pin[0]).bind(pin[1]).bind(pin[2])
+            .fetch_all(&mut *tx).await.map_err(|_| InboxError::Storage)?;
+        let first = rows.first().ok_or(InboxError::TerminalConflict)?;
+        let (generation, current) = (first.0, first.1);
+        if rows.len() > 2 || generation <= 0 || current < 0 {
+            return Err(InboxError::Storage);
+        }
+        let mut incidents = Vec::with_capacity(rows.len());
+        let count = rows.len();
+        for (g, c, reason, observed, high) in rows {
+            if g != generation || c != current {
+                return Err(InboxError::Storage);
+            }
+            let (reason, observed, high) = match (reason.as_deref(), observed, high) {
+                (None, None, None) if count == 1 => continue,
+                (Some("gap"), Some(o), Some(h)) if h > o => (IncidentReason::Gap, o, h),
+                (Some("saturated"), Some(o), Some(h)) if h >= o => (IncidentReason::Saturated, o, h),
+                _ => return Err(InboxError::Storage),
+            };
+            if observed < 0 || observed > current
+                || incidents.iter().any(|i: &IncidentObservation| i.reason == reason)
+            {
+                return Err(InboxError::Storage);
+            }
+            incidents.push(IncidentObservation {
+                reason, observed_cursor: observed as u64, observed_high: high as u64,
+            });
+        }
+        tx.commit().await.map_err(|_| InboxError::Storage)?;
+        Ok(IncidentSnapshot { generation: generation as u64,
+            current_cursor: current as u64, incidents })
     }
 
     /// Trusted observed allocated gap; the SQL routine locks the active

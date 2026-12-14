@@ -1,6 +1,6 @@
 //! Isolated read-only broker recovery; fixed reviewed stream incarnation.
 use crate::producer::ScopedProducer;
-use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition};
+use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot};
 use async_nats::{Client, Request};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use r_suite_messaging::{Application, EventEnvelope, EventScope};
@@ -261,6 +261,24 @@ impl ScopedRecovery {
             AdvisoryObservation::Idle { .. } | AdvisoryObservation::Ready { .. } =>
                 Ok(GapLatch::NotObserved),
         }
+    }
+
+    /// Read the durable first observations, independently of current broker
+    /// readiness. An empty snapshot is not permission to admit or rotate.
+    pub async fn inspect_incidents(&self, repo: &InboxRepository, pool: &PgPool)
+        -> Result<IncidentSnapshot, RecoveryError>
+    {
+        if repo.consumer() != "identity" {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        if repo.scope() != self.scope {
+            return Err(RecoveryError::Inbox(InboxError::ScopeMismatch));
+        }
+        self.verify_incarnation().await?;
+        let snapshot = repo.incident_snapshot(pool, self.pin.values())
+            .await.map_err(RecoveryError::Inbox)?;
+        self.verify_incarnation().await?;
+        Ok(snapshot)
     }
 
     async fn advisory_high_watermark(&self) -> Result<u64, RecoveryError> {
