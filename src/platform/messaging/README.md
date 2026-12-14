@@ -2675,3 +2675,14 @@ the replacement broker as evidence and never changes the successor
 checkpoint. The combined fixture adds a second committed event, actual
 drain, broker replacement, rotation, lease reclaim and historical
 completion with the new broker remaining empty. No production grant.
+
+## Immutable outbox admission completion attribution (#352)
+
+The combined candidate now atomically attaches the exact admission generation,
+source sequence and topology pin to the successfully completed lease. The
+append-only link references the original confirmation and outbox row; a
+failed insert rolls back completion. A read-only owner projection validates
+exact frame, stored publication state, confirmation exclusion and the current
+or retired boundary. The combined fixture checks rollback, historical
+observation, mutation denial, foreign scope and ordinary completion remaining
+unattributed. No new runtime grant or registered migration is introduced.

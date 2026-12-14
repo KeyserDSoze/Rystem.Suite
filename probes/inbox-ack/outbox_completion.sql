@@ -2,6 +2,26 @@
 -- The exact durable confirmation and leased outbox transition share one
 -- database transaction. A sequence or terminal handler receipt alone is
 -- not authority. The caller must bind the original generation and pin.
+CREATE TABLE identity.outbox_admission_completion (
+    organization_id uuid NOT NULL,
+    event_id uuid NOT NULL REFERENCES identity.event_outbox(event_id),
+    consumer text COLLATE "C" NOT NULL DEFAULT 'identity' CHECK(consumer='identity'),
+    lease_generation bigint NOT NULL CHECK(lease_generation>0),
+    admission_generation bigint NOT NULL CHECK(admission_generation>0),
+    source_sequence bigint NOT NULL CHECK(source_sequence>0),
+    events_created text NOT NULL,
+    exhaustion_created text NOT NULL,
+    consumer_created text NOT NULL,
+    PRIMARY KEY (organization_id,event_id),
+    UNIQUE (organization_id,consumer,admission_generation,source_sequence),
+    FOREIGN KEY (organization_id,consumer,admission_generation,source_sequence)
+        REFERENCES identity.admission_confirmation(organization_id,consumer,generation,source_sequence)
+);
+REVOKE ALL ON identity.outbox_admission_completion FROM PUBLIC;
+CREATE TRIGGER outbox_admission_completion_append_only
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON identity.outbox_admission_completion
+    FOR EACH STATEMENT EXECUTE FUNCTION identity.reject_recovery_review_mutation();
+
 CREATE FUNCTION identity.complete_outbox_from_admission_at(
     p_org uuid,p_id uuid,p_frame bytea,p_lease_generation bigint,
     p_admission_generation bigint,p_sequence bigint,p_events text,p_exhaustion text,p_durable text,
@@ -73,6 +93,11 @@ BEGIN
         RETURNING 1
     )
     SELECT EXISTS(SELECT 1 FROM updated) INTO changed;
+    IF changed THEN
+        INSERT INTO identity.outbox_admission_completion(organization_id,event_id,lease_generation,
+            admission_generation,source_sequence,events_created,exhaustion_created,consumer_created)
+        VALUES(p_org,p_id,p_lease_generation,p_admission_generation,p_sequence,p_events,p_exhaustion,p_durable);
+    END IF;
     RETURN changed;
 END;
 $$;
@@ -99,3 +124,69 @@ LANGUAGE sql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $
         p_org,p_id,p_frame,p_lease_generation,p_admission_generation,p_sequence,p_events,p_exhaustion,p_durable,true)
 $;
 REVOKE ALL ON FUNCTION identity.complete_outbox_from_retired_admission(uuid,uuid,bytea,bigint,bigint,bigint,text,text,text) FROM PUBLIC;
+
+
+-- Database-only historical attribution, not an instruction to publish or
+-- complete another lease. STABLE gives one statement snapshot for the reads.
+CREATE FUNCTION identity.inspect_outbox_admission_completion(p_org uuid,p_id uuid,p_frame bytea)
+RETURNS TABLE(lease_generation bigint,admission_generation bigint,source_sequence bigint,
+    events_created text,exhaustion_created text,consumer_created text)
+LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $$
+DECLARE
+    stored identity.event_outbox%ROWTYPE;
+    linked identity.outbox_admission_completion%ROWTYPE;
+BEGIN
+    IF p_org IS NULL OR p_id IS NULL OR p_frame IS NULL THEN
+        RAISE EXCEPTION 'invalid outbox admission observation' USING ERRCODE='23514';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity m
+                    WHERE m.singleton AND m.organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign outbox scope' USING ERRCODE='23503';
+    END IF;
+    SELECT o.* INTO stored FROM identity.event_outbox o
+        WHERE o.organization_id=p_org AND o.event_id=p_id;
+    IF NOT FOUND THEN
+        RETURN;
+    END IF;
+    IF stored.frame IS DISTINCT FROM p_frame THEN
+        RAISE EXCEPTION 'outbox admission frame conflict' USING ERRCODE='55000';
+    END IF;
+    SELECT l.* INTO linked FROM identity.outbox_admission_completion l
+        WHERE l.organization_id=p_org AND l.event_id=p_id;
+    IF NOT FOUND THEN
+        RETURN;
+    END IF;
+    IF stored.state IS DISTINCT FROM 'published'
+       OR stored.generation IS DISTINCT FROM linked.lease_generation
+       OR stored.broker_sequence IS DISTINCT FROM linked.source_sequence
+       OR NOT EXISTS (SELECT 1 FROM identity.admission_confirmation a
+            WHERE a.organization_id=p_org AND a.consumer=linked.consumer
+              AND a.generation=linked.admission_generation AND a.source_sequence=linked.source_sequence
+              AND a.event_id=p_id AND a.frame=p_frame
+              AND a.events_created=linked.events_created AND a.exhaustion_created=linked.exhaustion_created
+              AND a.consumer_created=linked.consumer_created)
+       OR EXISTS (SELECT 1 FROM identity.admission_cancellation k
+            WHERE k.organization_id=p_org AND k.consumer=linked.consumer
+              AND k.generation=linked.admission_generation AND k.source_sequence=linked.source_sequence)
+       OR NOT EXISTS (SELECT 1 FROM identity.recovery_checkpoint c
+            WHERE c.organization_id=p_org AND c.consumer=linked.consumer AND (
+                (c.generation=linked.admission_generation AND c.admission_floor>=linked.source_sequence
+                 AND (c.admission_sequence IS NULL OR c.admission_sequence>linked.source_sequence)
+                 AND c.events_created=linked.events_created AND c.exhaustion_created=linked.exhaustion_created
+                 AND c.consumer_created=linked.consumer_created
+                 AND identity.maintenance_openings_consistent(p_org,c.consumer,c.maintenance_hold_id)
+                 AND identity.replay_intents_consistent(p_org,c.consumer,c.generation))
+                OR (c.generation>linked.admission_generation AND EXISTS (
+                    SELECT 1 FROM identity.recovery_retired t
+                    WHERE t.organization_id=p_org AND t.consumer=linked.consumer
+                      AND t.generation=linked.admission_generation AND t.admission_floor>=linked.source_sequence
+                      AND t.pruned_through=t.last_advisory
+                      AND t.events_created=linked.events_created AND t.exhaustion_created=linked.exhaustion_created
+                      AND t.consumer_created=linked.consumer_created)))) THEN
+        RAISE EXCEPTION 'outbox admission attribution conflict' USING ERRCODE='55000';
+    END IF;
+    RETURN QUERY SELECT linked.lease_generation,linked.admission_generation,linked.source_sequence,
+        linked.events_created,linked.exhaustion_created,linked.consumer_created;
+END;
+$$;
+REVOKE ALL ON FUNCTION identity.inspect_outbox_admission_completion(uuid,uuid,bytea) FROM PUBLIC;

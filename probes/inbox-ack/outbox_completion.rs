@@ -1,5 +1,6 @@
 //! Isolated owner-only bridge. No broker capability or resend path.
 use crate::outbox_repository::ClaimedEvent;
+use r_suite_messaging::EventEnvelope;
 use sqlx::PgPool;
 use std::fmt::Write;
 
@@ -52,15 +53,53 @@ async fn complete_at(
     .bind(pin[0]).bind(pin[1]).bind(pin[2])
     .fetch_one(pool)
     .await
-    .map_err(|error| {
-        match error.as_database_error().and_then(|db| db.code()).as_deref() {
-            Some("55000") => AdmissionCompletionError::EvidenceConflict,
-            Some("23503") => AdmissionCompletionError::ScopeMismatch,
-            Some("23514") => AdmissionCompletionError::InvalidReference,
-            _ => AdmissionCompletionError::Storage,
-        }
-    })?;
+    .map_err(storage_error)?;
     if changed { Ok(()) } else { Err(AdmissionCompletionError::LeaseLost) }
+}
+
+/// Read-only projection of the durable attribution, not a publication token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxAdmissionReceipt {
+    pub lease_generation: u64,
+    pub admission_generation: u64,
+    pub source_sequence: u64,
+    pub pin: Vec<String>,
+}
+
+pub async fn inspect_admission_completion(
+    pool: &PgPool, event: &EventEnvelope,
+) -> Result<Option<OutboxAdmissionReceipt>, AdmissionCompletionError> {
+    let row: Option<(i64,i64,i64,String,String,String)> = sqlx::query_as(
+        "SELECT lease_generation,admission_generation,source_sequence,events_created,exhaustion_created,consumer_created
+         FROM identity.inspect_outbox_admission_completion($1::uuid,$2::uuid,$3)",
+    )
+    .bind(uuid(event.scope().organization().as_bytes()))
+    .bind(uuid(event.id().as_bytes()))
+    .bind(event.encode())
+    .fetch_optional(pool)
+    .await
+    .map_err(storage_error)?;
+    match row {
+        None => Ok(None),
+        Some((lease,generation,sequence,events,exhaustion,durable))
+            if lease>0 && generation>0 && sequence>0 =>
+            Ok(Some(OutboxAdmissionReceipt {
+                lease_generation:lease as u64,
+                admission_generation:generation as u64,
+                source_sequence:sequence as u64,
+                pin:vec![events,exhaustion,durable],
+            })),
+        _ => Err(AdmissionCompletionError::EvidenceConflict),
+    }
+}
+
+fn storage_error(error: sqlx::Error) -> AdmissionCompletionError {
+    match error.as_database_error().and_then(|db| db.code()).as_deref() {
+        Some("55000") | Some("23505") => AdmissionCompletionError::EvidenceConflict,
+        Some("23503") => AdmissionCompletionError::ScopeMismatch,
+        Some("23514") => AdmissionCompletionError::InvalidReference,
+        _ => AdmissionCompletionError::Storage,
+    }
 }
 
 fn uuid(bytes: &[u8; 16]) -> String {
