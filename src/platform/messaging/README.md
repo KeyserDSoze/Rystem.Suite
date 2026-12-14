@@ -2375,3 +2375,41 @@ The existing all-missing path without a mixed manifest is unchanged.
 An originally missing or already observed-absent slot becoming retained
 is rejected. The real fixture exercises the interval between a lost
 delete response and its eventual durable absence observation.
+
+
+## Unified reviewed maintenance orchestration (#326–330)
+
+The typed reviewed maintenance command names the exact original reviewed
+rotation and original maintenance hold, including for saturation. Its
+database-only boundary selection accepts only the original generation and
+cursor at the expected pin, or the immediate current successor at an
+explicitly supplied distinct fresh pin. It never interprets a failed query
+as a different generation or discovers a replacement pin automatically.
+
+The read-only planner repeats its observation and delegates to the existing
+pinned readiness and receipt APIs. It distinguishes hold required, pending
+admission, durable blockers, undrained broker, mixed manifest capture,
+separate maintenance cleanup, outstanding durable absence observations,
+seal readiness, preparation of the fresh topology, rotation, activation,
+release and completion. Completion means the named workflow's exact
+release receipt is committed; it does not mean that current admission
+is open, that other holds are absent, or that the external fence has
+been released.
+
+The explicit one-step executor accepts only seal, rotation, activation or
+release, re-observes the requested next action and delegates to the
+existing strict scoped operation. It never opens a hold, creates or
+replaces a topology, deletes advisories or chains subsequent actions.
+The independent operational producer/topology barrier must remain in
+force until the selected mutation commits. Cleanup remains the separate
+maintenance role's responsibility.
+
+A separate release recovery entrypoint recognizes the exact committed
+release from the current pinned database without contacting the broker.
+An uncommitted release retains the strict existing live drain
+requirements. A stale generation, wrong hold or foreign pool cannot
+substitute for the exact release. The original strict release API
+remains unchanged. The real fixtures exercise single-gap one-step
+transitions, mixed range blockers and saturation state before and after
+activation, release, publication and topology replacement. No production
+deployment or external fencing capability is introduced.

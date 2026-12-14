@@ -1598,6 +1598,39 @@ impl ScopedRecovery {
 
     /// An independent operator barrier must remain in force through commit.
     /// The stable broker observation is a prerequisite, not that barrier.
+    /// Recover a named release whose response may have been lost. An
+    /// exact committed release is a database-only observation, even if
+    /// broker publication has resumed or another hold has since opened.
+    /// For an uncommitted release retain the strict live drain checks.
+    pub async fn recover_maintenance_release(&self,repo:&InboxRepository,pool:&PgPool,command:MaintenanceHoldCommand)
+        ->Result<MaintenanceDisposition,RecoveryError>
+    {
+        if repo.consumer()!="identity" { return Err(RecoveryError::InvalidEvidence); }
+        if repo.scope()!=self.scope { return Err(RecoveryError::Inbox(InboxError::ScopeMismatch)); }
+        if command.hold_id==[0;16] || command.generation==0 || command.generation>i64::MAX as u64 {
+            return Err(RecoveryError::Inbox(InboxError::InvalidTerminalDecision));
+        }
+        let current=repo.inspect_maintenance_hold(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?;
+        let generation=match &current {
+            MaintenanceHoldStatus::Clear{generation}|MaintenanceHoldStatus::Held{generation,..}=>*generation,
+        };
+        if generation!=command.generation { return Err(RecoveryError::Inbox(InboxError::TerminalConflict)); }
+        let receipt=repo.inspect_maintenance_receipt(pool,command.hold_id,self.pin.values())
+            .await.map_err(RecoveryError::Inbox)?;
+        if repo.inspect_maintenance_hold(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?!=current
+            || repo.inspect_maintenance_receipt(pool,command.hold_id,self.pin.values()).await.map_err(RecoveryError::Inbox)?!=receipt {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        match receipt {
+            MaintenanceReceipt::Released{released_generation,..} if released_generation==generation=>
+                Ok(MaintenanceDisposition::Duplicate),
+            MaintenanceReceipt::Open{current_generation,..} if current_generation==generation=>
+                self.release_maintenance_hold(repo,pool,command).await,
+            MaintenanceReceipt::Absent=>Err(RecoveryError::Inbox(InboxError::Collision)),
+            _=>Err(RecoveryError::Inbox(InboxError::TerminalConflict)),
+        }
+    }
+
     pub async fn release_maintenance_hold(&self,repo:&InboxRepository,pool:&PgPool,command:MaintenanceHoldCommand)
         ->Result<MaintenanceDisposition,RecoveryError>
     {
