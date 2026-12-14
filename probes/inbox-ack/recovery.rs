@@ -50,6 +50,71 @@ pub enum RelayTickError {
     Publication(FirstPublicationTickError),
 }
 
+/// Scheduling policy has no database, clock or publication capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayStopReason {
+    ScopeMismatch,
+    ReviewRequired,
+    UncertainPublication,
+    CompletionUncertain,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayDecision {
+    AgainAfter { milliseconds:u64 },
+    Stop(RelayStopReason),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidRelaySchedule;
+
+/// A stopped scheduler cannot resume itself. The operator must review the
+/// durable state and explicitly construct a new scheduler to resume work.
+pub struct RelaySchedule {
+    initial_ms:u64,
+    maximum_ms:u64,
+    next_ms:u64,
+    stopped:Option<RelayStopReason>,
+}
+
+impl RelaySchedule {
+    pub fn new(initial_ms:u64,maximum_ms:u64)->Result<Self,InvalidRelaySchedule> {
+        if initial_ms==0 || initial_ms>maximum_ms || maximum_ms>300_000 {
+            return Err(InvalidRelaySchedule);
+        }
+        Ok(Self{initial_ms,maximum_ms,next_ms:initial_ms,stopped:None})
+    }
+
+    pub fn observe(&mut self,result:&Result<RelayTick,RelayTickError>)->RelayDecision {
+        if let Some(reason)=self.stopped {
+            return RelayDecision::Stop(reason);
+        }
+        let reason=match result {
+            Ok(RelayTick::Recovered(_) | RelayTick::Published{..})=>{
+                self.next_ms=self.initial_ms;
+                return RelayDecision::AgainAfter{milliseconds:0};
+            }
+            // Only the verified pre-claim broker read can be retried on
+            // transport unavailability. Claim/commit errors are ambiguous.
+            Ok(RelayTick::Idle) | Err(RelayTickError::Publication(
+                FirstPublicationTickError::Recovery(RecoveryError::Unavailable)))=>{
+                let milliseconds=self.next_ms;
+                self.next_ms=self.next_ms.saturating_mul(2).min(self.maximum_ms);
+                return RelayDecision::AgainAfter{milliseconds};
+            }
+            Err(RelayTickError::ScopeMismatch | RelayTickError::Publication(
+                FirstPublicationTickError::ScopeMismatch))=>RelayStopReason::ScopeMismatch,
+            Err(RelayTickError::Publication(FirstPublicationTickError::Publication(
+                OutboxRelayError::UncertainPublication{..})))=>RelayStopReason::UncertainPublication,
+            Err(RelayTickError::Publication(FirstPublicationTickError::Publication(
+                OutboxRelayError::Completion{..})))=>RelayStopReason::CompletionUncertain,
+            Err(_)=>RelayStopReason::ReviewRequired,
+        };
+        self.stopped=Some(reason);
+        RelayDecision::Stop(reason)
+    }
+}
+
 /// A new committed rotation or observation of the exact prior commit.
 #[derive(Debug)]
 pub enum RotationRecovery {

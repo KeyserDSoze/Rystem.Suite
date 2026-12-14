@@ -2809,3 +2809,14 @@ exact admission evidence. The SQL snapshot validates checkpoint consistency
 and canonical evidence without returning payloads or changing rows. Pages
 are independent snapshots, not a global count, and do not authorize any
 publication or lease action. No production migration or privilege change.
+
+## Bounded relay scheduling policy (#365)
+
+The pure candidate scheduler returns a delay or sticky stop decision; it
+owns no runtime timer, broker or database capability. Idle and pre-claim
+broker unavailability use bounded exponential backoff; successful work
+resets the delay. Claim/storage, reservation and evidence failures require
+review, while uncertain send or completion has an explicit stop reason.
+A stopped scheduler never resumes on later observations. Bounds are
+validated (1–300000 ms); no automatic resend, lease release, loop or
+production runtime enrollment is introduced.
