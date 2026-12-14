@@ -243,6 +243,7 @@ pub struct RelaySupervisor {
     pin:Incarnation,
     config:RelayRunConfig,
     state:RelaySupervisorState,
+    progress:RelayMetrics,
 }
 
 impl RelaySupervisor {
@@ -250,10 +251,14 @@ impl RelaySupervisor {
         if scope.application()!=Application::Identity {
             return Err(RelaySupervisorError::ScopeMismatch);
         }
-        Ok(Self{scope,pin,config,state:RelaySupervisorState::Ready})
+        Ok(Self{scope,pin,config,state:RelaySupervisorState::Ready,progress:RelayMetrics::default()})
     }
 
     pub fn state(&self)->RelaySupervisorState { self.state }
+
+    /// Completed tick observations only, including after an abandoned future.
+    /// No outcome is inferred for an interrupted tick.
+    pub fn progress(&self)->RelayMetrics { self.progress }
 
     pub(crate) async fn run<F>(&mut self,scope:EventScope,pin:&Incarnation,
         stop:RelayStopSignal,tick:F,
@@ -269,7 +274,7 @@ impl RelaySupervisor {
             return Err(RelaySupervisorError::AlreadyStarted);
         }
         self.state=RelaySupervisorState::Started;
-        let report=drive_relay_session(self.config,stop,tick).await;
+        let report=drive_relay_session_with_progress(self.config,stop,tick,&mut self.progress).await;
         self.state=RelaySupervisorState::Finished(report);
         Ok(report)
     }
@@ -299,12 +304,21 @@ async fn wait_relay_delay(stop:&mut RelayStopSignal,milliseconds:u64)->bool {
 /// A caller-owned future, not a spawned task. The signal is cooperative:
 /// never cancel an in-flight tick or convert a lost response into a retry.
 pub(crate) async fn drive_relay_session<F>(
-    config:RelayRunConfig,mut stop:RelayStopSignal,mut tick:F,
+    config:RelayRunConfig,stop:RelayStopSignal,tick:F,
+)->RelayRunReport
+where F:std::ops::AsyncFnMut()->Result<RelayTick,RelayTickError> {
+    let mut metrics=RelayMetrics::default();
+    drive_relay_session_with_progress(config,stop,tick,&mut metrics).await
+}
+
+/// The same driver records each returned tick directly in caller-owned metrics.
+/// Both entry points supply fresh counters; this is not a resumable session.
+async fn drive_relay_session_with_progress<F>(
+    config:RelayRunConfig,mut stop:RelayStopSignal,mut tick:F,metrics:&mut RelayMetrics,
 )->RelayRunReport
 where F:std::ops::AsyncFnMut()->Result<RelayTick,RelayTickError> {
     let mut schedule=RelaySchedule::new(config.initial_ms,config.maximum_ms)
         .expect("validated session configuration");
-    let mut metrics=RelayMetrics::default();
     let exit=loop {
         if shutdown_requested(&stop) {break RelayRunExit::Shutdown;}
         let result=tick().await;
@@ -317,7 +331,7 @@ where F:std::ops::AsyncFnMut()->Result<RelayTick,RelayTickError> {
         if metrics.ticks>=u64::from(config.max_ticks) {break RelayRunExit::TickBudget;}
         if wait_relay_delay(&mut stop,milliseconds).await {break RelayRunExit::Shutdown;}
     };
-    RelayRunReport{exit,metrics}
+    RelayRunReport{exit,metrics:*metrics}
 }
 
 /// A new committed rotation or observation of the exact prior commit.

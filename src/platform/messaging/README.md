@@ -2937,3 +2937,16 @@ remains does not request shutdown. Only inter-tick waits are interrupted;
 an in-flight tick still finishes and a policy error retains precedence.
 This is a cooperative in-process capability, not a hard deadline, distributed
 fence, restart authority or production service integration.
+
+## Retained local relay progress (#376)
+
+The single-use supervisor exposes a read-only `progress()` snapshot of the
+same payload-free counters used by the shared session driver. Each returned
+tick is recorded before the next await. A rejected invocation leaves the
+initial counters empty; a finished session exposes the exact report metrics.
+If the caller drops the session future, already returned tick observations
+remain inspectable while the supervisor remains Started. An interrupted tick
+is not counted and its durable outcome is unknown, even when it may have
+committed before returning. Progress is process-local, not an audit receipt,
+publication proof or restart permission. Recovery still relies on authoritative
+PostgreSQL and broker evidence; no new privilege or automatic restart.
