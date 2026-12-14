@@ -2288,6 +2288,17 @@ async fn real_outbox_admission_completion_recovery() {
         }
         "retired-complete"=>{
             let second=event(a,234);
+            let nats=std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
+            // The configured original incarnation is retired; no live
+            // topology lookup is permitted on this observation path.
+            let offline=recovery::ScopedRecovery::new(connect(nats,"producer-a").await,a,recovery_pin("a")).unwrap();
+            use recovery::RelayFinalizationBoundary as Boundary;
+            assert!(matches!(offline.inspect_relay_confirmation_outcome(&inbox,&owner,&second,Boundary::Retired{generation:1},2).await.unwrap(),
+                repository::AdmissionFinalization::Confirmed));
+            assert!(offline.inspect_relay_confirmation_outcome(&inbox,&owner,&second,Boundary::Current{generation:1},2).await.is_err());
+            let wrong_pin=recovery::Incarnation::new("2020-01-01T00:00:00Z",pin[1],pin[2]).unwrap();
+            let wrong=recovery::ScopedRecovery::new(connect(nats,"producer-a").await,a,wrong_pin).unwrap();
+            assert!(wrong.inspect_relay_confirmation_outcome(&inbox,&owner,&second,Boundary::Retired{generation:1},2).await.is_err());
             let claim=outbox.claim_for_recovery(&owner,300).await.unwrap().unwrap();
             assert_eq!(claim.generation(),2);
             assert_eq!(claim.envelope().encode(),second.encode());
@@ -2488,6 +2499,12 @@ async fn real_outbox_admission_completion_recovery() {
             assert_eq!(seq,4);
             use recovery::{RelayConfirmationReference,RelayPostSessionError as ConfirmationError};
             let reference=RelayConfirmationReference{generation:2,cursor:0,sequence:4};
+            use recovery::RelayFinalizationBoundary as Boundary;
+            use repository::AdmissionFinalization as Finalization;
+            let offline=recovery::ScopedRecovery::new(connect(nats,"producer-a").await,a,recovery_pin("a")).unwrap();
+            let boundary=Boundary::Current{generation:2};
+            assert!(matches!(offline.inspect_relay_confirmation_outcome(&inbox,&owner,&confirmed,boundary,4).await.unwrap(),
+                Finalization::NoReceipt));
             let mut reviewed=recovery::RelaySupervisor::new(a,recovery_pin("a"),
                 recovery::RelayRunConfig::new(30,10,20,1).unwrap()).unwrap();
             assert_eq!(recovery.reconcile_reviewed_relay_publication(&outbox,&inbox,&owner,&reviewed,&confirmed,reference).await.unwrap_err(),
@@ -2514,6 +2531,17 @@ async fn real_outbox_admission_completion_recovery() {
             assert!(outbox.inspect_publication(&owner,&confirmed).await.unwrap().is_none());
             assert_eq!(recovery.reconcile_reviewed_relay_publication(&outbox,&inbox,&owner,&reviewed,&confirmed,reference).await.unwrap(),4);
             assert!(matches!(inspect_admission_evidence(&owner,&confirmed).await.unwrap(),AdmissionEvidence::Current(_)));
+            for _ in 0..2 {
+                assert!(matches!(offline.inspect_relay_confirmation_outcome(&inbox,&owner,&confirmed,boundary,4).await.unwrap(),
+                    Finalization::Confirmed));
+            }
+            assert!(offline.inspect_relay_confirmation_outcome(&inbox,&owner,&changed,boundary,4).await.is_err());
+            assert!(offline.inspect_relay_confirmation_outcome(&inbox,&owner,&confirmed,Boundary::Current{generation:1},4).await.is_err());
+            assert!(offline.inspect_relay_confirmation_outcome(&inbox,&owner,&confirmed,Boundary::Retired{generation:2},4).await.is_err());
+            assert_eq!(offline.inspect_relay_confirmation_outcome(&inbox,&owner,&event(scope(3),228),boundary,4).await.unwrap_err(),
+                recovery::RecoveryError::Inbox(InboxError::ScopeMismatch));
+            assert!(matches!(offline.inspect_relay_confirmation_outcome(&inbox,&owner,&event(a,232),boundary,2).await.unwrap(),
+                Finalization::Cancelled(_)));
             assert!(outbox.inspect_publication(&owner,&confirmed).await.unwrap().is_none());
             assert!(recover_next_confirmed(&outbox,&owner,30).await.unwrap().is_none());
             sqlx::query("UPDATE identity.event_outbox SET lease_until=clock_timestamp()-interval '1 second' WHERE state='leased'")
@@ -2689,6 +2717,54 @@ async fn real_outbox_admission_completion_recovery() {
                 "SELECT uuid_send(event_id),generation,state FROM identity.event_outbox ORDER BY event_id")
                 .fetch_all(&owner).await.unwrap();
             assert_eq!(before,after);
+        }
+        "reviewed-hold-race"=>{
+            // The preceding relay phase leaves sequence 5 reserved but
+            // unallocated. Supply exact retained evidence only in this final
+            // fixture phase, after all preceding stream/backlog assertions.
+            let pending=event(a,229);
+            let nats=std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
+            let recovery=recovery::ScopedRecovery::new(connect(nats,"recovery-a").await,a,recovery_pin("a")).unwrap();
+            let mut producer=ScopedProducer::new(connect(nats,"producer-a").await,a);
+            assert_eq!(inbox.pending_admission(&owner,&pending,pin).await.unwrap(),5);
+            producer.publish_expected(&pending,5).await.unwrap();
+            assert!(matches!(recovery.inspect_pending_terminal(&inbox,&owner).await.unwrap(),
+                recovery::PendingTerminalObservation::Pending{
+                    position:recovery::PendingSequenceStatus::ExactRetainedPublication{sequence:5,..},..}));
+            let worker=PgPoolOptions::new().max_connections(1).acquire_timeout(Duration::from_secs(5))
+                .connect(&format!("postgres://outbox_fixture_owner:fixture-outbox-owner@127.0.0.1:{pg}/outbox_admission_a?sslmode=disable"))
+                .await.unwrap();
+            let pid:i32=sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&worker).await.unwrap();
+            let mut holder=owner.begin().await.unwrap();
+            let held:String=sqlx::query_scalar("SELECT identity.open_maintenance_hold(
+                organization_id,'identity','c7c7c7c7-c7c7-c7c7-c7c7-c7c7c7c7c7c7'::uuid,2,$1,$2,$3)
+                FROM r_suite.organization_identity")
+                .bind(pin[0]).bind(pin[1]).bind(pin[2]).fetch_one(&mut *holder).await.unwrap();
+            assert_eq!(held,"held");
+            let confirmation=inbox.confirm_reviewed_admission(&worker,&pending,2,0,5,pin);
+            let unlock=async {
+                tokio::time::timeout(Duration::from_secs(5),async {
+                    loop {
+                        let waiting:bool=sqlx::query_scalar("SELECT pg_backend_pid()=ANY(pg_blocking_pids($1))")
+                            .bind(pid).fetch_one(&mut *holder).await.unwrap();
+                        if waiting {break;}
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.expect("reviewed confirmation must wait for the maintenance checkpoint");
+                holder.commit().await.unwrap();
+            };
+            let (result,())=tokio::join!(confirmation,unlock);
+            assert_eq!(result.unwrap_err(),InboxError::TerminalConflict);
+            let blockers=inbox.inspect_admission_blockers(&owner,pin).await.unwrap();
+            assert!(blockers.maintenance_held && blockers.pending_reservation);
+            assert_eq!(inbox.pending_admission(&owner,&pending,pin).await.unwrap(),5);
+            assert_eq!(inspect_admission_evidence(&owner,&pending).await.unwrap(),AdmissionEvidence::Pending);
+            assert!(outbox.inspect_publication(&owner,&pending).await.unwrap().is_none());
+            assert!(matches!(recovery.inspect_relay_confirmation_outcome(&inbox,&owner,&pending,
+                recovery::RelayFinalizationBoundary::Current{generation:2},5).await.unwrap(),
+                repository::AdmissionFinalization::NoReceipt));
+            assert_eq!(inbox.inspect_maintenance_receipt(&owner,[199;16],pin).await.unwrap(),
+                repository::MaintenanceReceipt::Open{opened_generation:2,current_generation:2});
         }
         _=>panic!("unknown outbox admission phase"),
     }

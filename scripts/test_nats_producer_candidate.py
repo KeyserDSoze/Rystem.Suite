@@ -779,6 +779,11 @@ def outbox_admission_contract(port, fixture, pg_port, workspace, command):
     assert fixture.sql(database, "SELECT count(*) FROM identity.event_outbox WHERE state='pending' AND generation=0;") == "1"
     with connection(port, "admin-a", "fixture-admin-a") as admin:
         assert admin.api("STREAM.INFO")["state"]["last_seq"] == 4
+    phase("reviewed-hold-race", fresh)
+    assert fixture.sql(database, "SELECT count(*) FROM identity.outbox_admission_completion;") == "4"
+    assert fixture.sql(database, "SELECT count(*) FROM identity.recovery_checkpoint WHERE maintenance_hold_id IS NOT NULL AND admission_sequence=5;") == "1"
+    with connection(port, "admin-a", "fixture-admin-a") as admin:
+        assert admin.api("STREAM.INFO")["state"]["last_seq"] == 5
 
 
 def check_held_attribution_diagnostic(fixture, database, pin):

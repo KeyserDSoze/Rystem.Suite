@@ -283,3 +283,10 @@ class OutboxAdmissionBoundary(unittest.TestCase):
         self.assertLess(method.index("inspect_relay_post_session_evidence("),method.index("repo.confirm_reviewed_admission("))
         self.assertLess(method.index("self.retained("),method.index("repo.confirm_reviewed_admission("))
         self.assertNotRegex(method,r"\b(publish_expected|recover_next_confirmed|relay_tick|cancel_fenced_pending)\b")
+
+    def test_relay_finalization_observation_is_database_only(self):
+        source = (ROOT / "probes/inbox-ack/recovery.rs").read_text(encoding="utf-8")
+        body = source.split("pub async fn inspect_relay_confirmation_outcome(",1)[1].split("\n    }",1)[0]
+        self.assertIn("repo.inspect_admission_finalization(",body)
+        self.assertIn("repo.inspect_retired_admission(",body)
+        self.assertNotRegex(body,r"\b(verify_incarnation|retained|confirm_admission|confirm_reviewed_admission|relay_tick|publish_expected)\b")
