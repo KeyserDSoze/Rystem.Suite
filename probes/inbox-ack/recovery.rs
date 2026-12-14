@@ -40,6 +40,7 @@ pub enum FirstPublicationTickError {
 pub enum RelayTick {
     Recovered(crate::outbox_completion::OutboxAdmissionReceipt),
     Published { sequence:u64 },
+    Blocked(crate::repository::AdmissionBlockers),
     Idle,
 }
 
@@ -47,6 +48,7 @@ pub enum RelayTick {
 pub enum RelayTickError {
     ScopeMismatch,
     Recovery(crate::outbox_completion::RecoveryTickError),
+    Blockers(InboxError),
     Publication(FirstPublicationTickError),
 }
 
@@ -54,6 +56,7 @@ pub enum RelayTickError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayStopReason {
     ScopeMismatch,
+    AdmissionBlocked,
     ReviewRequired,
     UncertainPublication,
     CompletionUncertain,
@@ -102,6 +105,7 @@ impl RelaySchedule {
                 self.next_ms=self.next_ms.saturating_mul(2).min(self.maximum_ms);
                 return RelayDecision::AgainAfter{milliseconds};
             }
+            Ok(RelayTick::Blocked(_))=>RelayStopReason::AdmissionBlocked,
             Err(RelayTickError::ScopeMismatch | RelayTickError::Publication(
                 FirstPublicationTickError::ScopeMismatch))=>RelayStopReason::ScopeMismatch,
             Err(RelayTickError::Publication(FirstPublicationTickError::Publication(
@@ -2180,10 +2184,24 @@ impl ScopedRecovery {
             .map_err(RelayTickError::Recovery)? {
             return Ok(RelayTick::Recovered(receipt));
         }
+        // Database-only pinned observation before any first-send broker
+        // access. It cannot grant admission; the claim and reserve paths
+        // still validate their own authoritative locks and topology.
+        let blockers=repo.inspect_admission_blockers(pool,self.pin.values()).await
+            .map_err(RelayTickError::Blockers)?;
+        if !blockers.is_clear() {
+            return Ok(RelayTick::Blocked(blockers));
+        }
         match self.publish_next_outbox_once(outbox,repo,pool,producer,seconds).await
             .map_err(RelayTickError::Publication)? {
             Some(sequence)=>Ok(RelayTick::Published{sequence}),
-            None=>Ok(RelayTick::Idle),
+            None=>{
+                // A blocker may have appeared since the initial observation.
+                let blockers=repo.inspect_admission_blockers(pool,self.pin.values()).await
+                    .map_err(RelayTickError::Blockers)?;
+                if blockers.is_clear() {Ok(RelayTick::Idle)}
+                else {Ok(RelayTick::Blocked(blockers))}
+            }
         }
     }
 

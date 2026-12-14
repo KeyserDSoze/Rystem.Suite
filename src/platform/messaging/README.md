@@ -2820,3 +2820,14 @@ review, while uncertain send or completion has an explicit stop reason.
 A stopped scheduler never resumes on later observations. Bounds are
 validated (1–300000 ms); no automatic resend, lease release, loop or
 production runtime enrollment is introduced.
+
+## Explicit relay blocker observation (#366)
+
+After attempting non-sending durable recovery, the orchestrator consults the
+existing pinned database admission blocker projection before broker access.
+Sealed, incident or mixed-manifest, activation, maintenance and pending
+reservation states return Blocked rather than Idle. An idle first-send claim
+is followed by a fresh blocker observation. Neither observation grants
+admission; the claim and reservation still enforce their authoritative
+checks. The scheduling policy stops stickily on Blocked and never releases
+a hold or retries a send. No production enrollment or new permissions.
