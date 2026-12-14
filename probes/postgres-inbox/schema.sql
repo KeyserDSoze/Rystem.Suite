@@ -1046,56 +1046,6 @@ CREATE TRIGGER maintenance_hold_append_only
     BEFORE UPDATE OR DELETE OR TRUNCATE ON identity.maintenance_hold
     FOR EACH STATEMENT EXECUTE FUNCTION identity.reject_recovery_review_mutation();
 
-CREATE FUNCTION identity.open_maintenance_hold(
-    p_org uuid,p_consumer text,p_hold uuid,p_generation bigint,
-    p_events text,p_exhaustion text,p_durable text
-) RETURNS text
-LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
-DECLARE
-    c identity.recovery_checkpoint%ROWTYPE;
-    h identity.maintenance_hold%ROWTYPE;
-BEGIN
-    IF current_setting('transaction_isolation') <> 'read committed' THEN
-        RAISE EXCEPTION 'maintenance hold requires read committed' USING ERRCODE='25000';
-    END IF;
-    IF p_hold IS NULL OR p_hold='00000000-0000-0000-0000-000000000000'
-       OR p_generation IS NULL OR p_generation<1 THEN
-        RAISE EXCEPTION 'invalid maintenance reference' USING ERRCODE='23514';
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity
-                   WHERE singleton AND organization_id=p_org) THEN
-        RAISE EXCEPTION 'foreign recovery scope' USING ERRCODE='23503';
-    END IF;
-    SELECT q.* INTO c FROM identity.recovery_checkpoint q
-        WHERE q.organization_id=p_org AND q.consumer=p_consumer FOR UPDATE;
-    IF NOT FOUND OR c.sealed OR c.generation IS DISTINCT FROM p_generation
-       OR c.events_created IS DISTINCT FROM p_events
-       OR c.exhaustion_created IS DISTINCT FROM p_exhaustion
-       OR c.consumer_created IS DISTINCT FROM p_durable THEN
-        RAISE EXCEPTION 'maintenance checkpoint mismatch' USING ERRCODE='55000';
-    END IF;
-    SELECT q.* INTO h FROM identity.maintenance_hold q
-        WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.hold_id=p_hold;
-    IF FOUND THEN
-        IF c.maintenance_hold_id IS DISTINCT FROM p_hold OR h.generation<>p_generation
-           OR h.events_created IS DISTINCT FROM p_events OR h.exhaustion_created IS DISTINCT FROM p_exhaustion
-           OR h.consumer_created IS DISTINCT FROM p_durable THEN
-            RAISE EXCEPTION 'maintenance reference collision' USING ERRCODE='23505';
-        END IF;
-        RETURN 'duplicate';
-    END IF;
-    IF c.maintenance_hold_id IS NOT NULL THEN
-        RAISE EXCEPTION 'another maintenance hold active' USING ERRCODE='23505';
-    END IF;
-    INSERT INTO identity.maintenance_hold(organization_id,consumer,hold_id,generation,
-        events_created,exhaustion_created,consumer_created)
-    VALUES(p_org,p_consumer,p_hold,p_generation,p_events,p_exhaustion,p_durable);
-    UPDATE identity.recovery_checkpoint SET maintenance_hold_id=p_hold
-        WHERE organization_id=p_org AND consumer=p_consumer;
-    RETURN 'held';
-END;
-$body$;
-REVOKE ALL ON FUNCTION identity.open_maintenance_hold(uuid,text,uuid,bigint,text,text,text) FROM PUBLIC;
 
 CREATE TABLE identity.maintenance_release (
     organization_id uuid NOT NULL,
@@ -1148,6 +1098,63 @@ RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog 
 $body$;
 REVOKE ALL ON FUNCTION identity.maintenance_openings_consistent(uuid,text,uuid) FROM PUBLIC;
 
+CREATE FUNCTION identity.open_maintenance_hold(
+    p_org uuid,p_consumer text,p_hold uuid,p_generation bigint,
+    p_events text,p_exhaustion text,p_durable text
+) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    c identity.recovery_checkpoint%ROWTYPE;
+    h identity.maintenance_hold%ROWTYPE;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'maintenance hold requires read committed' USING ERRCODE='25000';
+    END IF;
+    IF p_hold IS NULL OR p_hold='00000000-0000-0000-0000-000000000000'
+       OR p_generation IS NULL OR p_generation<1 THEN
+        RAISE EXCEPTION 'invalid maintenance reference' USING ERRCODE='23514';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity
+                   WHERE singleton AND organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign recovery scope' USING ERRCODE='23503';
+    END IF;
+    SELECT q.* INTO c FROM identity.recovery_checkpoint q
+        WHERE q.organization_id=p_org AND q.consumer=p_consumer FOR UPDATE;
+    IF NOT FOUND OR c.sealed OR c.generation IS DISTINCT FROM p_generation
+       OR c.events_created IS DISTINCT FROM p_events
+       OR c.exhaustion_created IS DISTINCT FROM p_exhaustion
+       OR c.consumer_created IS DISTINCT FROM p_durable THEN
+        RAISE EXCEPTION 'maintenance checkpoint mismatch' USING ERRCODE='55000';
+    END IF;
+    -- A valid-looking pointer alone is insufficient; check the complete
+    -- unreleased opening invariant only after acquiring the checkpoint lock.
+    IF NOT identity.maintenance_openings_consistent(p_org,p_consumer,c.maintenance_hold_id) THEN
+        RAISE EXCEPTION 'inconsistent maintenance opening evidence' USING ERRCODE='55000';
+    END IF;
+    SELECT q.* INTO h FROM identity.maintenance_hold q
+        WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.hold_id=p_hold;
+    IF FOUND THEN
+        IF c.maintenance_hold_id IS DISTINCT FROM p_hold OR h.generation<>p_generation
+           OR h.events_created IS DISTINCT FROM p_events OR h.exhaustion_created IS DISTINCT FROM p_exhaustion
+           OR h.consumer_created IS DISTINCT FROM p_durable THEN
+            RAISE EXCEPTION 'maintenance reference collision' USING ERRCODE='23505';
+        END IF;
+        RETURN 'duplicate';
+    END IF;
+    IF c.maintenance_hold_id IS NOT NULL THEN
+        RAISE EXCEPTION 'another maintenance hold active' USING ERRCODE='23505';
+    END IF;
+    INSERT INTO identity.maintenance_hold(organization_id,consumer,hold_id,generation,
+        events_created,exhaustion_created,consumer_created)
+    VALUES(p_org,p_consumer,p_hold,p_generation,p_events,p_exhaustion,p_durable);
+    UPDATE identity.recovery_checkpoint SET maintenance_hold_id=p_hold
+        WHERE organization_id=p_org AND consumer=p_consumer;
+    RETURN 'held';
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.open_maintenance_hold(uuid,text,uuid,bigint,text,text,text) FROM PUBLIC;
+
+
 -- Owner attests an independent external barrier. Only database admission
 -- is released; no worker credential or broker state is changed.
 CREATE FUNCTION identity.release_maintenance_hold(
@@ -1177,6 +1184,11 @@ BEGIN
        OR c.events_created IS DISTINCT FROM p_events OR c.exhaustion_created IS DISTINCT FROM p_exhaustion
        OR c.consumer_created IS DISTINCT FROM p_durable THEN
         RAISE EXCEPTION 'maintenance checkpoint mismatch' USING ERRCODE='55000';
+    END IF;
+    -- A valid-looking pointer alone is insufficient; check the complete
+    -- unreleased opening invariant only after acquiring the checkpoint lock.
+    IF NOT identity.maintenance_openings_consistent(p_org,p_consumer,c.maintenance_hold_id) THEN
+        RAISE EXCEPTION 'inconsistent maintenance opening evidence' USING ERRCODE='55000';
     END IF;
     SELECT q.* INTO h FROM identity.maintenance_hold q
         WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.hold_id=p_hold;
@@ -1262,6 +1274,11 @@ BEGIN
        OR c.admission_event IS NOT NULL OR c.maintenance_hold_id IS NOT NULL
        OR p_source_high<c.admission_floor THEN
         RAISE EXCEPTION 'admission unavailable or stale observation' USING ERRCODE='55000';
+    END IF;
+    -- A valid-looking pointer alone is insufficient; check the complete
+    -- unreleased opening invariant only after acquiring the checkpoint lock.
+    IF NOT identity.maintenance_openings_consistent(p_org,p_consumer,c.maintenance_hold_id) THEN
+        RAISE EXCEPTION 'inconsistent maintenance opening evidence' USING ERRCODE='55000';
     END IF;
     IF identity.recovery_activation_pending(p_org,p_consumer,c.generation) THEN
         RAISE EXCEPTION 'rotated generation activation pending' USING ERRCODE='55000';

@@ -1976,3 +1976,15 @@ the requested organization in the same statement. Fixture corruption tests
 temporarily remove the pointer and restore it before normal maintenance proceeds.
 No repair, production migration, dependency change or external fence authority
 is introduced.
+
+
+## Authoritative maintenance invariant (#279)
+
+Reservation, opening and release now check the same maintenance opening
+invariant after locking the exact checkpoint, before accepting new work or
+returning an idempotent result. An orphan opening or inconsistent active
+pointer denies the command rather than silently bypassing the barrier.
+Independent PostgreSQL regressions inject pointer loss and an additional
+unreleased opening inside rollback-only transactions. Existing pending
+publication confirmation remains available; this is not automatic repair
+or proof of external worker fencing.
