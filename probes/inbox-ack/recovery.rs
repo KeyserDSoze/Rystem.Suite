@@ -838,6 +838,7 @@ impl ScopedRecovery {
                 let receipt=match command {
                     ReviewedRotation::Saturation(command)=>self.rotate_resolved_generation(fresh,repo,pool,command).await?,
                     ReviewedRotation::Gap(command)=>self.rotate_gap_generation(fresh,repo,pool,command).await?,
+                    ReviewedRotation::GapRange(command)=>self.rotate_gap_range_generation(fresh,repo,pool,command).await?,
                 };
                 Ok(RotationRecovery::Committed(receipt))
             }
@@ -851,6 +852,19 @@ impl ScopedRecovery {
     pub async fn rotate_gap_generation(&self,fresh:&ScopedRecovery,repo:&InboxRepository,pool:&PgPool,
         command:GapSealCommand)->Result<CommittedRotationReceipt,RecoveryError>
     {
+        self.rotate_gap_interval(fresh,repo,pool,command,None).await
+    }
+
+    pub async fn rotate_gap_range_generation(&self,fresh:&ScopedRecovery,repo:&InboxRepository,pool:&PgPool,
+        command:GapRangeSealCommand)->Result<CommittedRotationReceipt,RecoveryError>
+    {
+        validate_gap_range_command(command)?;
+        self.rotate_gap_interval(fresh,repo,pool,command.seal,Some(command)).await
+    }
+
+    async fn rotate_gap_interval(&self,fresh:&ScopedRecovery,repo:&InboxRepository,pool:&PgPool,
+        command:GapSealCommand,range:Option<GapRangeSealCommand>)->Result<CommittedRotationReceipt,RecoveryError>
+    {
         if repo.consumer()!="identity" { return Err(RecoveryError::InvalidEvidence); }
         if repo.scope()!=self.scope || fresh.scope!=self.scope {
             return Err(RecoveryError::Inbox(InboxError::ScopeMismatch));
@@ -860,13 +874,22 @@ impl ScopedRecovery {
         }
         let receipt=repo.inspect_gap_resolution(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?
             .ok_or(RecoveryError::Inbox(InboxError::TerminalConflict))?;
-        if !receipt.matches_command(command) { return Err(RecoveryError::Inbox(InboxError::Collision)); }
+        let expected_high=match range {
+            Some(range)=>range.missing_advisory_high,
+            None=>command.cursor.checked_add(1).ok_or(RecoveryError::InvalidEvidence)?,
+        };
+        if !receipt.matches_command(command) || receipt.missing_advisory_high!=expected_high {
+            return Err(RecoveryError::Inbox(InboxError::Collision));
+        }
         let drain=fresh.inspect_drain().await?;
         if !drain.is_drained() || drain.source_high!=0 || drain.advisory_high!=0
             || fresh.advisory_capacity().await?.saturated() || fresh.inspect_drain().await?!=drain {
             return Err(RecoveryError::InvalidEvidence);
         }
-        repo.rotate_gap_generation(pool,command,self.pin.values(),fresh.pin.values()).await.map_err(RecoveryError::Inbox)
+        match range {
+            Some(range)=>repo.rotate_gap_range_generation(pool,range,self.pin.values(),fresh.pin.values()).await,
+            None=>repo.rotate_gap_generation(pool,command,self.pin.values(),fresh.pin.values()).await,
+        }.map_err(RecoveryError::Inbox)
     }
 
     /// A matching previously committed activation is a database-only
@@ -875,13 +898,35 @@ impl ScopedRecovery {
     pub async fn activate_gap_generation(&self,repo:&InboxRepository,pool:&PgPool,command:GapSealCommand)
         ->Result<ActivationDisposition,RecoveryError>
     {
+        self.activate_gap_interval(repo,pool,command,None).await
+    }
+
+    pub async fn activate_gap_range_generation(&self,repo:&InboxRepository,pool:&PgPool,command:GapRangeSealCommand)
+        ->Result<ActivationDisposition,RecoveryError>
+    {
+        validate_gap_range_command(command)?;
+        self.activate_gap_interval(repo,pool,command.seal,Some(command)).await
+    }
+
+    async fn activate_gap_interval(&self,repo:&InboxRepository,pool:&PgPool,
+        command:GapSealCommand,range:Option<GapRangeSealCommand>)->Result<ActivationDisposition,RecoveryError>
+    {
         if repo.consumer()!="identity" { return Err(RecoveryError::InvalidEvidence); }
         if repo.scope()!=self.scope { return Err(RecoveryError::Inbox(InboxError::ScopeMismatch)); }
         let receipt=repo.inspect_gap_activation(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?
             .ok_or(RecoveryError::Inbox(InboxError::TerminalConflict))?;
-        if !receipt.matches_command(command) { return Err(RecoveryError::Inbox(InboxError::Collision)); }
+        let expected_high=match range {
+            Some(range)=>range.missing_advisory_high,
+            None=>command.cursor.checked_add(1).ok_or(RecoveryError::InvalidEvidence)?,
+        };
+        if !receipt.matches_command(command) || receipt.missing_advisory_high!=expected_high {
+            return Err(RecoveryError::Inbox(InboxError::Collision));
+        }
         if receipt.activated {
-            return repo.activate_gap_generation(pool,command,self.pin.values()).await.map_err(RecoveryError::Inbox);
+            return match range {
+                Some(range)=>repo.activate_gap_range_generation(pool,range,self.pin.values()).await,
+                None=>repo.activate_gap_generation(pool,command,self.pin.values()).await,
+            }.map_err(RecoveryError::Inbox);
         }
         let drain=self.inspect_drain().await?;
         if !drain.is_drained() || drain.source_high!=0 || drain.advisory_high!=0
@@ -889,7 +934,10 @@ impl ScopedRecovery {
             || repo.inspect_gap_activation(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?!=Some(receipt) {
             return Err(RecoveryError::InvalidEvidence);
         }
-        repo.activate_gap_generation(pool,command,self.pin.values()).await.map_err(RecoveryError::Inbox)
+        match range {
+            Some(range)=>repo.activate_gap_range_generation(pool,range,self.pin.values()).await,
+            None=>repo.activate_gap_generation(pool,command,self.pin.values()).await,
+        }.map_err(RecoveryError::Inbox)
     }
 
     /// Persist the exact current bounded terminal evidence. A review does

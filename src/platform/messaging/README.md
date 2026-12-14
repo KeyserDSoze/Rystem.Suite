@@ -2258,3 +2258,24 @@ range seal must preserve cursor zero and an empty journal. Separate
 processes replace and rotate the topology, activate and release the same
 hold, publish once, and inspect the exact retired interval. No synthetic
 ACK floor or production migration is introduced.
+
+
+## Exact interval reference through the full lifecycle (#312–313)
+
+The typed ReviewedRotation::GapRange and explicit range rotation and
+activation methods carry the same inclusive bound as the range seal.
+A single-gap command implicitly expects exactly cursor+1; it cannot
+rotate, activate, or observe a committed multi-position range through
+the reviewed command interface. A mismatched explicit high is a
+reference collision. The repository checks the high under the existing
+rotation row lock and activation transaction. Database-only current
+and historical reviewed rotation projections require the exact bound;
+the activation receipt exposes it as well. The generic low-level
+trusted-owner checkpoint rotation retains its existing shared audit
+gate; it is not an untrusted broker command.
+
+The SQLx fixture rotates the activated successor a second time and
+requires exact original and successor pins plus the original range
+reference. Single-gap and wrong-range references fail in both current
+and historical observations. The real tenant B fixture uses the
+explicit typed range path for its complete lifecycle.
