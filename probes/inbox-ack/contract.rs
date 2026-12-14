@@ -491,6 +491,15 @@ async fn real_advisory_gap_observation() {
     assert_eq!(recovery_a.inspect_incidents(&repo_a, &owner).await.unwrap(), a_snapshot);
     assert_eq!(recovery_b.inspect_incidents(&repo_b, &other).await.unwrap(), latched);
     let review_id = [91; 16];
+    assert_eq!(recovery_a.revalidate_saturation_review(&repo_a, &owner, review_id).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::TerminalConflict));
+    assert_eq!(recovery_a.revalidate_saturation_review(&repo_a, &other, review_id).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::ScopeMismatch));
+    assert_eq!(recovery_b.revalidate_saturation_review(&repo_b, &other, review_id).await.unwrap_err(),
+        RecoveryError::InvalidEvidence);
+    let no_reviews: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.recovery_review")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(no_reviews, 0);
     assert_eq!(recovery_a.record_saturation_review(&repo_a, &other, review_id).await.unwrap_err(),
         RecoveryError::Inbox(InboxError::ScopeMismatch));
     assert_eq!(recovery_b.record_saturation_review(&repo_b, &other, review_id).await.unwrap_err(),
@@ -505,6 +514,12 @@ async fn real_advisory_gap_observation() {
         "SELECT generation,review_cursor,source_high,observed_cursor,observed_high,outcomes FROM identity.recovery_review")
         .fetch_one(&owner).await.unwrap();
     assert_eq!(audit, (1, 2, 2, 1, 1, vec!["quarantined".to_owned(), "quarantined".to_owned()]));
+    for _ in 0..2 {
+        assert_eq!(recovery_a.revalidate_saturation_review(&repo_a, &owner, review_id).await.unwrap(),
+            SaturationReview::EvidenceComplete { generation: 1, cursor: 2, source_high: 2 });
+    }
+    assert_eq!(recovery_a.revalidate_saturation_review(&repo_a, &owner, [92;16]).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::TerminalConflict));
     let frames: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT frame FROM identity.event_quarantine ORDER BY stream_sequence")
         .fetch_all(&owner).await.unwrap();
@@ -512,6 +527,12 @@ async fn real_advisory_gap_observation() {
     let a_pin = [&a_pin[0][..], &a_pin[1][..], &a_pin[2][..]];
     assert_eq!(repo_a.record_saturation_review(&owner, review_id, &a_snapshot, &frames[..1], a_pin).await.unwrap_err(),
         InboxError::Collision);
+    assert_eq!(repo_a.revalidate_saturation_review(&owner, review_id, &a_snapshot, &frames[..1], a_pin).await.unwrap_err(),
+        InboxError::Collision);
+    let mut stale = a_snapshot.clone();
+    stale.current_cursor = 1;
+    assert_eq!(repo_a.revalidate_saturation_review(&owner, review_id, &stale, &frames, a_pin).await.unwrap_err(),
+        InboxError::TerminalConflict);
     assert!(sqlx::query("UPDATE identity.recovery_review SET review_cursor=review_cursor").execute(&owner).await.is_err());
     assert!(sqlx::query("DELETE FROM identity.recovery_review").execute(&owner).await.is_err());
     assert!(sqlx::query("TRUNCATE identity.recovery_review").execute(&owner).await.is_err());
