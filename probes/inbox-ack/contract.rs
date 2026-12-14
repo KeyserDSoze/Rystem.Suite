@@ -1222,6 +1222,12 @@ async fn real_pending_allocated_hole() {
     let missing=recovery.inspect_held_missing_publication(&repo,&owner,&pending,command).await.unwrap();
     assert_eq!(missing.reason,recovery::MissingPublicationReason::AllocatedWithoutTerminalReceipt);
     assert_eq!(missing.source_high,3);
+    let review_id=[241;16];
+    use repository::ReviewDisposition;
+    assert_eq!(recovery.record_held_missing_review(&repo,&owner,&pending,command,review_id,missing).await.unwrap(),ReviewDisposition::Recorded);
+    assert_eq!(recovery.record_held_missing_review(&repo,&owner,&pending,command,review_id,missing).await.unwrap(),ReviewDisposition::Duplicate);
+    assert!(recovery.record_held_missing_review(&repo,&owner,&pending,command,[0;16],missing).await.is_err());
+    assert!(recovery.record_held_missing_review(&repo,&other,&pending,command,[242;16],missing).await.is_err());
     assert!(recovery.inspect_held_missing_publication(&repo,&other,&pending,command).await.is_err());
     assert!(recovery.inspect_held_missing_publication(&repo,&owner,&pending,
         recovery::PendingReplayCommand{sequence:2,..command}).await.is_err());
@@ -1247,6 +1253,17 @@ async fn real_pending_allocated_hole() {
     let applied=recovery.inspect_held_missing_publication(&repo,&owner,&pending,command).await.unwrap();
     assert_eq!(applied.reason,recovery::MissingPublicationReason::AllocatedWithTerminalReceipt);
     assert_eq!(applied.terminal,TerminalOutcome::Applied);
+    assert!(recovery.record_held_missing_review(&repo,&owner,&pending,command,review_id,missing).await.is_err());
+    assert_eq!(recovery.record_held_missing_review(&repo,&owner,&pending,command,review_id,applied).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::Collision));
+    assert_eq!(recovery.record_held_missing_review(&repo,&owner,&pending,command,[242;16],applied).await.unwrap(),ReviewDisposition::Recorded);
+    let receipts:Vec<(i64,bool,String)>=sqlx::query_as("SELECT source_high,replay_intent,terminal
+        FROM identity.held_missing_publication_review ORDER BY review_id").fetch_all(&owner).await.unwrap();
+    assert_eq!(receipts,vec![(3,true,"missing".to_owned()),(3,true,"applied".to_owned())]);
+    for operation in ["UPDATE identity.held_missing_publication_review SET source_high=source_high",
+        "DELETE FROM identity.held_missing_publication_review","TRUNCATE identity.held_missing_publication_review"] {
+        assert!(sqlx::query(operation).execute(&owner).await.is_err());
+    }
     assert!(recovery.confirm_held_pending(&repo,&owner,&pending,command).await.is_err());
     assert!(recovery.cancel_held_pending(&repo,&owner,&pending,command,&event(b,237)).await.is_err());
     assert!(repo.inspect_admission_blockers(&owner,pin).await.unwrap().maintenance_held);
