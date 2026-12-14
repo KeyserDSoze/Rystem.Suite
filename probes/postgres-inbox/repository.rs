@@ -114,6 +114,63 @@ pub enum RetiredResolution {
         review_id: String, fence_id: String },
 }
 
+/// Exact gap-specific seal reference. Neither the fence nor hold UUID
+/// establishes an external broker barrier.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct GapSealCommand {
+    pub hold:MaintenanceHoldCommand,
+    pub review_id:[u8;16],
+    pub fence_id:[u8;16],
+    pub cursor:u64,
+}
+
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct GapResolutionReceipt {
+    pub generation:u64,
+    pub cursor:u64,
+    pub missing_advisory:u64,
+    pub source_high:u64,
+    pub review_id:String,
+    pub fence_id:String,
+    pub hold_id:String,
+}
+
+impl GapResolutionReceipt {
+    pub fn matches_command(&self,command:GapSealCommand)->bool {
+        self.generation==command.hold.generation && self.cursor==command.cursor
+            && self.review_id==uuid(&command.review_id) && self.fence_id==uuid(&command.fence_id)
+            && self.hold_id==uuid(&command.hold.hold_id)
+    }
+}
+
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct GapActivationReceipt {
+    pub generation:u64,
+    pub previous_generation:u64,
+    pub cursor:u64,
+    pub review_id:String,
+    pub fence_id:String,
+    pub hold_id:String,
+    pub activated:bool,
+}
+
+impl GapActivationReceipt {
+    pub fn matches_command(&self,command:GapSealCommand)->bool {
+        self.previous_generation==command.hold.generation && self.cursor==command.cursor
+            && self.review_id==uuid(&command.review_id) && self.fence_id==uuid(&command.fence_id)
+            && self.hold_id==uuid(&command.hold.hold_id)
+    }
+}
+
+fn gap_command_bounds(command:GapSealCommand)->Result<(i64,i64),InboxError> {
+    if command.review_id==[0;16] || command.fence_id==[0;16] || command.hold.hold_id==[0;16]
+        || command.hold.generation==0 || command.hold.generation>=i64::MAX as u64
+        || command.cursor>=i64::MAX as u64 {
+        return Err(InboxError::InvalidTerminalDecision);
+    }
+    Ok((command.hold.generation as i64,command.cursor as i64))
+}
+
 /// Explicit trusted-owner attestation. The fence identifier is not a
 /// broker lock or proof that producer and consumer operations are stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -590,6 +647,198 @@ impl InboxRepository {
             current_cursor: current as u64, incidents })
     }
 
+    /// Trusted owner has independently verified the exact gap drain and
+    /// external barrier. Only the original cursor is sealed.
+    pub async fn resolve_gap_and_seal(&self,pool:&PgPool,command:GapSealCommand,pin:[&str;3])
+        ->Result<SealDisposition,InboxError>
+    {
+        let (generation,cursor)=gap_command_bounds(command)?;
+        let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let status:String=sqlx::query_scalar(
+            "SELECT identity.resolve_gap_and_seal($1::uuid,$2,$3::uuid,$4::uuid,$5::uuid,$6,$7,$8,$9,$10)",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(uuid(&command.review_id))
+            .bind(uuid(&command.fence_id)).bind(uuid(&command.hold.hold_id)).bind(generation).bind(cursor)
+            .bind(pin[0]).bind(pin[1]).bind(pin[2]).fetch_one(&mut *tx).await.map_err(registration_error)?;
+        let result=match status.as_str() {
+            "sealed"=>SealDisposition::Sealed,"duplicate"=>SealDisposition::Duplicate,
+            _=>return Err(InboxError::Storage),
+        };
+        tx.commit().await.map_err(|_|InboxError::Storage)?;
+        Ok(result)
+    }
+
+    /// Exact gap seal observation, including after the incident was removed.
+    pub async fn inspect_gap_resolution(&self,pool:&PgPool,pin:[&str;3])
+        ->Result<Option<GapResolutionReceipt>,InboxError>
+    {
+        self.inspect_gap_resolution_at(pool,None,pin).await
+    }
+
+    /// Exact retired gap seal. No live broker or new authorization.
+    pub async fn inspect_retired_gap_resolution(&self,pool:&PgPool,generation:u64,pin:[&str;3])
+        ->Result<Option<GapResolutionReceipt>,InboxError>
+    {
+        let generation=i64::try_from(generation).ok().filter(|n|*n>0)
+            .ok_or(InboxError::InvalidTerminalDecision)?;
+        self.inspect_gap_resolution_at(pool,Some(generation),pin).await
+    }
+
+    async fn inspect_gap_resolution_at(&self,pool:&PgPool,retired:Option<i64>,pin:[&str;3])
+        ->Result<Option<GapResolutionReceipt>,InboxError>
+    {
+        let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let row:Option<(i64,i64,Option<i64>,Option<i64>,Option<String>,Option<String>,Option<String>,bool)>=sqlx::query_as(
+            "WITH boundary AS (
+                SELECT c.organization_id,c.consumer,c.generation,c.events_created,c.exhaustion_created,
+                    c.consumer_created,c.last_advisory,c.admission_floor,c.sealed,
+                    c.admission_event IS NULL AS no_pending
+                FROM identity.recovery_checkpoint c
+                WHERE $6::bigint IS NULL AND c.organization_id=$1::uuid AND c.consumer=$2
+                UNION ALL
+                SELECT t.organization_id,t.consumer,t.generation,t.events_created,t.exhaustion_created,
+                    t.consumer_created,t.last_advisory,t.admission_floor,true,true
+                FROM identity.recovery_retired t JOIN identity.recovery_checkpoint c
+                    ON c.organization_id=t.organization_id AND c.consumer=t.consumer AND c.generation>t.generation
+                WHERE t.organization_id=$1::uuid AND t.consumer=$2 AND t.generation=$6
+                  AND t.pruned_through=t.last_advisory
+                  AND NOT EXISTS (SELECT 1 FROM identity.recovery_journal j
+                    WHERE j.organization_id=t.organization_id AND j.consumer=t.consumer AND j.generation=t.generation)
+             )
+             SELECT b.generation,b.last_advisory,x.missing_advisory,x.source_high,x.review_id::text,
+                x.fence_id::text,x.hold_id::text,
+                CASE WHEN x.generation IS NULL THEN true ELSE
+                    b.sealed AND b.no_pending
+                    AND NOT EXISTS (SELECT 1 FROM identity.recovery_incident i WHERE i.organization_id=b.organization_id
+                      AND i.consumer=b.consumer AND i.generation=b.generation)
+                    AND identity.gap_resolution_matches(b.organization_id,b.consumer,b.generation,b.last_advisory,
+                       b.admission_floor,b.events_created,b.exhaustion_created,b.consumer_created) END
+             FROM boundary b
+             JOIN r_suite.organization_identity m ON m.singleton AND m.organization_id=b.organization_id
+             LEFT JOIN identity.recovery_gap_resolution x ON x.organization_id=b.organization_id
+                AND x.consumer=b.consumer AND x.generation=b.generation
+             WHERE b.events_created=$3 AND b.exhaustion_created=$4 AND b.consumer_created=$5",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(pin[0]).bind(pin[1]).bind(pin[2])
+            .bind(retired).fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
+        let (generation,cursor,missing,source,review,fence,hold,valid)=row.ok_or(InboxError::TerminalConflict)?;
+        if generation<=0 || cursor<0 || !valid { return Err(InboxError::TerminalConflict); }
+        let result=match (missing,source,review,fence,hold) {
+            (None,None,None,None,None)=>None,
+            (Some(missing),Some(source),Some(review_id),Some(fence_id),Some(hold_id))
+                if missing.checked_sub(1)==Some(cursor) && missing>0 && (1..=32).contains(&source)=>
+                Some(GapResolutionReceipt { generation:generation as u64,cursor:cursor as u64,
+                    missing_advisory:missing as u64,source_high:source as u64,review_id,fence_id,hold_id }),
+            _=>return Err(InboxError::TerminalConflict),
+        };
+        tx.commit().await.map_err(|_|InboxError::Storage)?;
+        Ok(result)
+    }
+
+    /// Caller independently checks a fresh empty broker while keeping the
+    /// same hold. The row lock binds the exact gap receipt before rotation.
+    pub async fn rotate_gap_generation(&self,pool:&PgPool,command:GapSealCommand,old:[&str;3],fresh:[&str;3])
+        ->Result<CommittedRotationReceipt,InboxError>
+    {
+        let (generation,cursor)=gap_command_bounds(command)?;
+        if old.iter().zip(fresh.iter()).any(|(a,b)|a==b)
+            || fresh.iter().any(|value|!(20..=64).contains(&value.len())
+                || !value.is_ascii() || !value.ends_with('Z') || !value.contains('T')) {
+            return Err(InboxError::InvalidTerminalDecision);
+        }
+        let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let row:Option<(String,String,String)>=sqlx::query_as(
+            "SELECT x.review_id::text,x.fence_id::text,x.hold_id::text FROM identity.recovery_checkpoint c
+             JOIN identity.recovery_gap_resolution x ON x.organization_id=c.organization_id
+                AND x.consumer=c.consumer AND x.generation=c.generation
+             WHERE c.organization_id=$1::uuid AND c.consumer=$2 AND c.sealed
+                AND c.generation=$3 AND c.last_advisory=$4
+                AND c.events_created=$5 AND c.exhaustion_created=$6 AND c.consumer_created=$7
+                AND c.maintenance_hold_id=x.hold_id
+                AND identity.gap_resolution_matches(c.organization_id,c.consumer,c.generation,c.last_advisory,
+                    c.admission_floor,c.events_created,c.exhaustion_created,c.consumer_created)
+             FOR UPDATE OF c",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(generation).bind(cursor)
+            .bind(old[0]).bind(old[1]).bind(old[2]).fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
+        let (review,fence,hold)=row.ok_or(InboxError::TerminalConflict)?;
+        if review!=uuid(&command.review_id) || fence!=uuid(&command.fence_id) || hold!=uuid(&command.hold.hold_id) {
+            return Err(InboxError::Collision);
+        }
+        let status:String=sqlx::query_scalar(
+            "SELECT identity.rotate_recovery_checkpoint($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9)",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(cursor)
+            .bind(old[0]).bind(old[1]).bind(old[2]).bind(fresh[0]).bind(fresh[1]).bind(fresh[2])
+            .fetch_one(&mut *tx).await.map_err(registration_error)?;
+        if status!="rotated" { return Err(InboxError::Storage); }
+        tx.commit().await.map_err(|_|InboxError::Storage)?;
+        Ok(CommittedRotationReceipt { scope:self.scope,consumer:self.consumer.as_str().to_owned(),
+            generation:command.hold.generation+1,pin:[fresh[0].to_owned(),fresh[1].to_owned(),fresh[2].to_owned()] })
+    }
+
+    /// Explicit gap activation with the same prior review, fence and hold.
+    pub async fn activate_gap_generation(&self,pool:&PgPool,command:GapSealCommand,fresh:[&str;3])
+        ->Result<ActivationDisposition,InboxError>
+    {
+        let (generation,cursor)=gap_command_bounds(command)?;
+        let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let status:String=sqlx::query_scalar(
+            "SELECT identity.activate_gap_generation($1::uuid,$2,$3::uuid,$4::uuid,$5::uuid,$6,$7,$8,$9,$10)",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(uuid(&command.review_id))
+            .bind(uuid(&command.fence_id)).bind(uuid(&command.hold.hold_id)).bind(generation).bind(cursor)
+            .bind(fresh[0]).bind(fresh[1]).bind(fresh[2]).fetch_one(&mut *tx).await.map_err(registration_error)?;
+        let disposition=match status.as_str() {
+            "activated"=>ActivationDisposition::Activated,"duplicate"=>ActivationDisposition::Duplicate,
+            _=>return Err(InboxError::Storage),
+        };
+        tx.commit().await.map_err(|_|InboxError::Storage)?;
+        Ok(disposition)
+    }
+
+    /// Database-only observation after gap rotation, including after release.
+    pub async fn inspect_gap_activation(&self,pool:&PgPool,pin:[&str;3])
+        ->Result<Option<GapActivationReceipt>,InboxError>
+    {
+        let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let row:Option<(i64,Option<i64>,Option<i64>,Option<String>,Option<String>,Option<String>,bool,bool,bool)>=sqlx::query_as(
+            "SELECT c.generation,x.generation,x.final_cursor,x.review_id::text,x.fence_id::text,x.hold_id::text,
+                a.generation IS NOT NULL,identity.gap_activation_matches(c.organization_id,c.consumer,c.generation),
+                CASE WHEN x.generation IS NULL THEN true ELSE coalesce(
+                    t.pruned_through=t.last_advisory
+                    AND t.events_created<>c.events_created AND t.exhaustion_created<>c.exhaustion_created
+                    AND t.consumer_created<>c.consumer_created
+                    AND identity.gap_resolution_matches(t.organization_id,t.consumer,t.generation,t.last_advisory,
+                        t.admission_floor,t.events_created,t.exhaustion_created,t.consumer_created)
+                    AND (a.generation IS NOT NULL OR (NOT c.sealed AND c.maintenance_hold_id=x.hold_id
+                        AND identity.maintenance_openings_consistent(c.organization_id,c.consumer,c.maintenance_hold_id))),false) END
+             FROM identity.recovery_checkpoint c
+             JOIN r_suite.organization_identity m ON m.singleton AND m.organization_id=c.organization_id
+             LEFT JOIN identity.recovery_gap_resolution x ON x.organization_id=c.organization_id
+                AND x.consumer=c.consumer AND x.generation=c.generation-1
+             LEFT JOIN identity.recovery_retired t ON t.organization_id=x.organization_id
+                AND t.consumer=x.consumer AND t.generation=x.generation
+             LEFT JOIN identity.recovery_gap_activation a ON a.organization_id=c.organization_id
+                AND a.consumer=c.consumer AND a.generation=c.generation
+             WHERE c.organization_id=$1::uuid AND c.consumer=$2
+                AND c.events_created=$3 AND c.exhaustion_created=$4 AND c.consumer_created=$5",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(pin[0]).bind(pin[1]).bind(pin[2])
+            .fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
+        let (generation,previous,cursor,review,fence,hold,present,activated,valid)=row.ok_or(InboxError::TerminalConflict)?;
+        if generation<=0 || !valid || present!=activated { return Err(InboxError::TerminalConflict); }
+        let result=match (previous,cursor,review,fence,hold) {
+            (None,None,None,None,None) if !present=>None,
+            (Some(previous),Some(cursor),Some(review_id),Some(fence_id),Some(hold_id))
+                if previous>0 && previous==generation-1 && cursor>=0=>
+                Some(GapActivationReceipt { generation:generation as u64,previous_generation:previous as u64,
+                    cursor:cursor as u64,review_id,fence_id,hold_id,activated }),
+            _=>return Err(InboxError::TerminalConflict),
+        };
+        tx.commit().await.map_err(|_|InboxError::Storage)?;
+        Ok(result)
+    }
+
     /// Trusted owner must independently fence broker activity and revalidate
     /// current retained evidence and drain. The SQL transaction verifies
     /// the durable review and atomically resolves and seals the generation.
@@ -724,7 +973,9 @@ impl InboxRepository {
                  LEFT JOIN identity.recovery_activation a ON a.organization_id=c.organization_id
                    AND a.consumer=c.consumer AND a.generation=c.generation
                  WHERE c.organization_id=$1::uuid AND c.consumer=$2
-                   AND c.events_created=$3 AND c.exhaustion_created=$4 AND c.consumer_created=$5",
+                   AND c.events_created=$3 AND c.exhaustion_created=$4 AND c.consumer_created=$5
+                   AND NOT EXISTS (SELECT 1 FROM identity.recovery_gap_resolution g
+                       WHERE g.organization_id=c.organization_id AND g.consumer=c.consumer AND g.generation=c.generation-1)",
             ).bind(&self.organization).bind(self.consumer.as_str()).bind(pin[0]).bind(pin[1]).bind(pin[2])
                 .fetch_optional(&mut *tx).await.map_err(|_| InboxError::Storage)?;
         let (generation,sealed,previous,review,fence,valid,present,matches) =
@@ -1007,7 +1258,9 @@ impl InboxRepository {
              LEFT JOIN identity.recovery_review r ON r.organization_id=x.organization_id
                AND r.consumer=x.consumer AND r.review_id=x.review_id
              WHERE c.organization_id=$1::uuid AND c.consumer=$2
-               AND c.events_created=$3 AND c.exhaustion_created=$4 AND c.consumer_created=$5",
+               AND c.events_created=$3 AND c.exhaustion_created=$4 AND c.consumer_created=$5
+               AND NOT EXISTS (SELECT 1 FROM identity.recovery_gap_resolution g
+                   WHERE g.organization_id=c.organization_id AND g.consumer=c.consumer AND g.generation=c.generation)",
         ).bind(&self.organization).bind(self.consumer.as_str())
             .bind(pin[0]).bind(pin[1]).bind(pin[2])
             .fetch_optional(&mut *tx).await.map_err(|_| InboxError::Storage)?;
@@ -1066,7 +1319,9 @@ impl InboxRepository {
                  LEFT JOIN identity.recovery_review r ON r.organization_id=x.organization_id
                    AND r.consumer=x.consumer AND r.review_id=x.review_id
                  WHERE t.organization_id=$1::uuid AND t.consumer=$2 AND t.generation=$3
-                   AND t.events_created=$4 AND t.exhaustion_created=$5 AND t.consumer_created=$6",
+                   AND t.events_created=$4 AND t.exhaustion_created=$5 AND t.consumer_created=$6
+                   AND NOT EXISTS (SELECT 1 FROM identity.recovery_gap_resolution g
+                       WHERE g.organization_id=t.organization_id AND g.consumer=t.consumer AND g.generation=t.generation)",
             ).bind(&self.organization).bind(self.consumer.as_str()).bind(expected)
                 .bind(pin[0]).bind(pin[1]).bind(pin[2])
                 .fetch_optional(&mut *tx).await.map_err(|_| InboxError::Storage)?;
