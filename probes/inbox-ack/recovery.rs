@@ -231,6 +231,13 @@ pub enum RelaySupervisorState {
     Finished(RelayRunReport),
 }
 
+/// Local classification of an abandoned invocation, never durable evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayInterruption {
+    BetweenTicks,
+    TickOutcomeUnknown,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelaySupervisorError {
     ScopeMismatch,
@@ -244,6 +251,7 @@ pub struct RelaySupervisor {
     config:RelayRunConfig,
     state:RelaySupervisorState,
     progress:RelayMetrics,
+    phase:RelayInterruption,
 }
 
 impl RelaySupervisor {
@@ -251,7 +259,8 @@ impl RelaySupervisor {
         if scope.application()!=Application::Identity {
             return Err(RelaySupervisorError::ScopeMismatch);
         }
-        Ok(Self{scope,pin,config,state:RelaySupervisorState::Ready,progress:RelayMetrics::default()})
+        Ok(Self{scope,pin,config,state:RelaySupervisorState::Ready,
+            progress:RelayMetrics::default(),phase:RelayInterruption::BetweenTicks})
     }
 
     pub fn state(&self)->RelaySupervisorState { self.state }
@@ -259,6 +268,13 @@ impl RelaySupervisor {
     /// Completed tick observations only, including after an abandoned future.
     /// No outcome is inferred for an interrupted tick.
     pub fn progress(&self)->RelayMetrics { self.progress }
+
+    /// Available after an invocation has been abandoned, not during the
+    /// exclusive mutable borrow of a running session. Neither outcome
+    /// authorizes a restart or proves that a publication did not occur.
+    pub fn interruption(&self)->Option<RelayInterruption> {
+        if self.state==RelaySupervisorState::Started {Some(self.phase)} else {None}
+    }
 
     pub(crate) async fn run<F>(&mut self,scope:EventScope,pin:&Incarnation,
         stop:RelayStopSignal,tick:F,
@@ -274,7 +290,7 @@ impl RelaySupervisor {
             return Err(RelaySupervisorError::AlreadyStarted);
         }
         self.state=RelaySupervisorState::Started;
-        let report=drive_relay_session_with_progress(self.config,stop,tick,&mut self.progress).await;
+        let report=drive_relay_session_with_progress(self.config,stop,tick,&mut self.progress,&mut self.phase).await;
         self.state=RelaySupervisorState::Finished(report);
         Ok(report)
     }
@@ -308,21 +324,25 @@ pub(crate) async fn drive_relay_session<F>(
 )->RelayRunReport
 where F:std::ops::AsyncFnMut()->Result<RelayTick,RelayTickError> {
     let mut metrics=RelayMetrics::default();
-    drive_relay_session_with_progress(config,stop,tick,&mut metrics).await
+    let mut phase=RelayInterruption::BetweenTicks;
+    drive_relay_session_with_progress(config,stop,tick,&mut metrics,&mut phase).await
 }
 
 /// The same driver records each returned tick directly in caller-owned metrics.
 /// Both entry points supply fresh counters; this is not a resumable session.
 async fn drive_relay_session_with_progress<F>(
     config:RelayRunConfig,mut stop:RelayStopSignal,mut tick:F,metrics:&mut RelayMetrics,
+    phase:&mut RelayInterruption,
 )->RelayRunReport
 where F:std::ops::AsyncFnMut()->Result<RelayTick,RelayTickError> {
     let mut schedule=RelaySchedule::new(config.initial_ms,config.maximum_ms)
         .expect("validated session configuration");
     let exit=loop {
         if shutdown_requested(&stop) {break RelayRunExit::Shutdown;}
+        *phase=RelayInterruption::TickOutcomeUnknown;
         let result=tick().await;
         metrics.record(&result);
+        *phase=RelayInterruption::BetweenTicks;
         let milliseconds=match schedule.observe(&result) {
             RelayDecision::Stop(reason)=>break RelayRunExit::Policy(reason),
             RelayDecision::AgainAfter{milliseconds}=>milliseconds,

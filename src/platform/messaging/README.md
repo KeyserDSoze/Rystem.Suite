@@ -2950,3 +2950,18 @@ is not counted and its durable outcome is unknown, even when it may have
 committed before returning. Progress is process-local, not an audit receipt,
 publication proof or restart permission. Recovery still relies on authoritative
 PostgreSQL and broker evidence; no new privilege or automatic restart.
+
+## Local relay interruption classification (#377)
+
+After an abandoned invocation, a Started supervisor now exposes a read-only
+`interruption()` classification. TickOutcomeUnknown means a tick was entered
+but did not return to the driver; its durable outcome must be reconciled.
+BetweenTicks means the driver was between returned tick observations, not
+that the database or broker is free of unresolved work. The phase changes
+before awaiting a tick and after recording its result, with no intervening
+await between the result and the counter/phase update. Ready (including an
+unpolled or rejected invocation) and Finished have no interruption value.
+Both abandoned cases remain single-use. The classification is process-local,
+not proof of non-publication, a distributed fence or restart authority.
+Independent fencing and authoritative reconciliation remain mandatory.
+No runtime enrollment, automatic resend or new privilege is introduced.
