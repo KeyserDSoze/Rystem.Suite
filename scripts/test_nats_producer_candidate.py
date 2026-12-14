@@ -755,9 +755,18 @@ def outbox_admission_contract(port, fixture, pg_port, workspace, command):
         assert admin.api("STREAM.INFO")["state"]["messages"] == 0
     phase("ordinary", fresh)
     phase("cancelled", fresh)
+    occupied = ("SELECT e.status FROM identity.admission_cancellation k CROSS JOIN LATERAL "
+                "identity.inspect_outbox_admission_evidence(k.organization_id,k.occupied_event,k.occupied_frame) e")
+    assert fixture.sql(database, occupied + ";") == "occupied"
+    fixture.sql(database, "BEGIN; UPDATE identity.recovery_checkpoint c SET admission_event=k.occupied_event,"
+                "admission_frame=k.occupied_frame,admission_sequence=k.source_sequence+1 "
+                "FROM identity.admission_cancellation k WHERE k.organization_id=c.organization_id; "
+                + occupied + "; ROLLBACK;", fail="55000")
+    fixture.sql(database, "BEGIN; UPDATE identity.recovery_checkpoint SET admission_floor=1; "
+                + occupied + "; ROLLBACK;", fail="55000")
     phase("relay", fresh)
     assert fixture.sql(database, "SELECT count(*) FROM identity.outbox_admission_completion;") == "4"
-    assert fixture.sql(database, "SELECT count(*) FROM identity.event_outbox WHERE state='leased' AND generation=1;") == "2"
+    assert fixture.sql(database, "SELECT count(*) FROM identity.event_outbox WHERE state='leased' AND generation=1;") == "3"
     assert fixture.sql(database, "SELECT count(*) FROM identity.event_outbox WHERE state='pending' AND generation=0;") == "1"
     with connection(port, "admin-a", "fixture-admin-a") as admin:
         assert admin.api("STREAM.INFO")["state"]["last_seq"] == 4

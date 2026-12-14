@@ -2321,6 +2321,21 @@ async fn real_outbox_admission_completion_recovery() {
             assert_eq!(complete_discovered_admission(&owner,&claim,&observed).await.unwrap_err(),AdmissionCompletionError::NotConfirmed);
             assert_eq!(complete_confirmed_admission(&owner,&claim,2,seq,pin).await.unwrap_err(),AdmissionCompletionError::EvidenceConflict);
             assert!(outbox.inspect_publication(&owner,&cancelled).await.unwrap().is_none());
+            // The actually retained occupant is not a new event merely
+            // because it lacks an admission confirmation of its own.
+            let mut tx=owner.begin().await.unwrap();
+            outbox.enqueue(&mut tx,&occupant).await.unwrap();
+            tx.commit().await.unwrap();
+            let occupied_claim=outbox.claim(&owner,300).await.unwrap().unwrap();
+            assert_eq!(occupied_claim.envelope().encode(),occupant.encode());
+            let occupied=inspect_admission_evidence(&owner,&occupant).await.unwrap();
+            assert_eq!(occupied,AdmissionEvidence::Occupied);
+            assert_eq!(recover_claimed_admission(&owner,&occupied_claim).await.unwrap(),ClaimRecovery::Occupied);
+            assert_eq!(complete_discovered_admission(&owner,&occupied_claim,&occupied).await.unwrap_err(),AdmissionCompletionError::NotConfirmed);
+            assert!(recovery.reserve_outbox_publication(&inbox,&owner,&occupied_claim).await.is_err());
+            let altered=EventEnvelope::new(occupant.id(),a,occupant.kind().clone(),occupant.version(),101,b"changed").unwrap();
+            assert_eq!(inspect_admission_evidence(&owner,&altered).await.unwrap_err(),AdmissionCompletionError::EvidenceConflict);
+            assert!(outbox.claim_for_recovery(&owner,30).await.unwrap().is_none());
         }
         "relay"=>{
             use recovery::OutboxRelayError;

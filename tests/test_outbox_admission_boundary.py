@@ -70,3 +70,12 @@ class OutboxAdmissionBoundary(unittest.TestCase):
         self.assertIn("identity.inspect_outbox_admission_evidence", body)
         self.assertLess(body.index("FROM identity.recovery_checkpoint"), body.index("FROM identity.event_outbox"))
         self.assertIn("generation=o.generation+1", body)
+
+    def test_discovery_distinguishes_occupied_event(self):
+        source = SQL.read_text(encoding="utf-8")
+        body = source.split("CREATE FUNCTION identity.inspect_outbox_admission_evidence(", 1)[1]
+        body = body.split("REVOKE ALL ON FUNCTION", 1)[0]
+        self.assertIn("q.occupied_event=p_id", body)
+        self.assertIn("k.occupied_frame IS DISTINCT FROM p_frame", body)
+        self.assertIn("boundary := 'occupied'", body)
+        self.assertIn("outbox_admission_position_matches", body)
