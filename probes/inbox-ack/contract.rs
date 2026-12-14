@@ -948,7 +948,7 @@ async fn real_maintenance_lifecycle() {
     let status = repo.inspect_resolution(&owner, pin).await.unwrap();
     assert!(matches!(status, ResolutionStatus::Resolved { generation: 1, cursor: 0, source_high: 2, .. }));
     assert_eq!(repo.inspect_admission_blockers(&owner,pin).await.unwrap(),
-        AdmissionBlockers { maintenance_held:true,sealed:true,..initial_blockers });
+        AdmissionBlockers { maintenance_held:true,sealed:true,incident_latched:false,..initial_blockers });
     assert!(matches!(recovery.resolve_reviewed_saturation(&repo, &owner, command).await.unwrap(),
         MaintenanceSeal::AlreadyCommitted { source_high: 2 }));
     assert_eq!(recovery.resolve_reviewed_saturation(&repo, &owner,

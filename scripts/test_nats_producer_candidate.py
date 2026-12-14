@@ -829,6 +829,13 @@ def run(workspace, bundle, evidence):
             status = admission_status(maintenance, fixture, ORG_A, pin_a)
             assert status.capacity.admission_allowed and status.maintenance_held
             assert not status.admission_allowed and not status.pending_reservation
+            # Owner-only disposable corruption: the durable opening still exists.
+            fixture.sql("outbox_a", "UPDATE identity.recovery_checkpoint SET maintenance_hold_id=NULL;")
+            try:
+                expect_invalid(admission_status, maintenance, fixture, ORG_A, pin_a)
+            finally:
+                fixture.sql("outbox_a", "UPDATE identity.recovery_checkpoint SET maintenance_hold_id=:'hold'::uuid;",
+                            variables=hold_variables)
             assert fixture.sql("outbox_a", """SELECT identity.release_maintenance_hold(
                 :'org'::uuid,'identity',:'hold'::uuid,1,:'events',:'exhaustion',:'durable');""",
                 variables=hold_variables) == "released"
