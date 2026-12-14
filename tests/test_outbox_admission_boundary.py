@@ -79,3 +79,17 @@ class OutboxAdmissionBoundary(unittest.TestCase):
         self.assertIn("k.occupied_frame IS DISTINCT FROM p_frame", body)
         self.assertIn("boundary := 'occupied'", body)
         self.assertIn("outbox_admission_position_matches", body)
+
+    def test_first_publication_claim_excludes_prior_history_and_blockers(self):
+        source = SQL.read_text(encoding="utf-8")
+        body = source.split("CREATE FUNCTION identity.claim_unproven_outbox(", 1)[1]
+        body = body.split("REVOKE ALL ON FUNCTION", 1)[0]
+        for check in ("c.admission_event IS NOT NULL", "c.maintenance_hold_id IS NOT NULL",
+                      "identity.recovery_activation_pending", "identity.recovery_incident",
+                      "identity.mixed_gap_manifest_present", "a.event_id=o.event_id",
+                      "k.pending_event=o.event_id", "k.occupied_event=o.event_id",
+                      "LIMIT 1 FOR UPDATE OF o SKIP LOCKED",
+                      "identity.inspect_outbox_admission_evidence"):
+            self.assertIn(check, body)
+        self.assertIn("evidence IS DISTINCT FROM 'unproven'", body)
+        self.assertLess(body.index("FROM identity.recovery_checkpoint"), body.index("FROM identity.event_outbox"))

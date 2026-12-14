@@ -2338,7 +2338,7 @@ async fn real_outbox_admission_completion_recovery() {
             assert!(outbox.claim_for_recovery(&owner,30).await.unwrap().is_none());
         }
         "relay"=>{
-            use recovery::OutboxRelayError;
+            use recovery::{OutboxRelayError,FirstPublicationTickError};
             let fresh_event=event(a,230);
             let uncertain=event(a,229);
             let confirmed=event(a,228);
@@ -2349,27 +2349,42 @@ async fn real_outbox_admission_completion_recovery() {
             let mut tx=owner.begin().await.unwrap();
             outbox.enqueue(&mut tx,&fresh_event).await.unwrap();
             tx.commit().await.unwrap();
-            let claim=outbox.claim(&owner,300).await.unwrap().unwrap();
-            assert_eq!(claim.envelope().encode(),fresh_event.encode());
-            assert_eq!(recovery.publish_outbox_once(&inbox,&owner,&mut producer,&claim).await.unwrap(),3);
+            // Older cancelled and occupied rows must not monopolize new
+            // work after their leases expire.
+            sqlx::query("UPDATE identity.event_outbox SET lease_until=clock_timestamp()-interval '1 second'
+                WHERE state='leased'").execute(&owner).await.unwrap();
+            let foreign=OutboxRepository::new(scope(3)).unwrap();
+            assert_eq!(recovery.publish_next_outbox_once(&foreign,&inbox,&owner,&mut producer,30).await.unwrap_err(),
+                FirstPublicationTickError::ScopeMismatch);
+            // Maintenance is a no-claim observation, not an expired lease.
+            let mut hold=owner.begin().await.unwrap();
+            sqlx::query("UPDATE identity.recovery_checkpoint SET sealed=true")
+                .execute(&mut *hold).await.unwrap();
+            let count:i64=sqlx::query_scalar("SELECT count(*) FROM identity.claim_unproven_outbox(
+                (SELECT organization_id FROM r_suite.organization_identity),30,$1,$2,$3)")
+                .bind(pin[0]).bind(pin[1]).bind(pin[2]).fetch_one(&mut *hold).await.unwrap();
+            assert_eq!(count,0);
+            hold.rollback().await.unwrap();
+            assert_eq!(recovery.publish_next_outbox_once(&outbox,&inbox,&owner,&mut producer,300).await.unwrap(),Some(3));
             let link=inspect_admission_completion(&owner,&fresh_event).await.unwrap().unwrap();
             assert_eq!((link.lease_generation,link.admission_generation,link.source_sequence),(1,2,3));
-            assert!(matches!(recovery.publish_outbox_once(&inbox,&owner,&mut producer,&claim).await,
-                Err(OutboxRelayError::Reservation(_))));
+            assert!(recovery.publish_next_outbox_once(&outbox,&inbox,&owner,&mut producer,30).await.unwrap().is_none());
             let mut tx=owner.begin().await.unwrap();
             outbox.enqueue(&mut tx,&confirmed).await.unwrap();
             tx.commit().await.unwrap();
-            let confirmed_claim=outbox.claim(&owner,300).await.unwrap().unwrap();
+            let confirmed_claim=outbox.claim_for_first_publication(&owner,300,pin).await.unwrap().unwrap();
             assert_eq!(confirmed_claim.envelope().encode(),confirmed.encode());
             let seq=recovery.reserve_outbox_publication(&inbox,&owner,&confirmed_claim).await.unwrap();
             assert_eq!(seq,4);
             producer.publish_expected(confirmed_claim.envelope(),seq).await.unwrap();
             recovery.reconcile_publication(&inbox,&owner,confirmed_claim.envelope()).await.unwrap();
             assert!(recover_next_confirmed(&outbox,&owner,30).await.unwrap().is_none());
+            sqlx::query("UPDATE identity.event_outbox SET lease_until=clock_timestamp()-interval '1 second' WHERE state='leased'")
+                .execute(&owner).await.unwrap();
             let mut tx=owner.begin().await.unwrap();
             outbox.enqueue(&mut tx,&uncertain).await.unwrap();
             tx.commit().await.unwrap();
-            let claim=outbox.claim(&owner,300).await.unwrap().unwrap();
+            let claim=outbox.claim_for_first_publication(&owner,300,pin).await.unwrap().unwrap();
             assert_eq!(claim.envelope().encode(),uncertain.encode());
             // Wrong-scope producer denies the send. Even a failed transport
             // result must not clear the committed reservation or retry.
@@ -2384,6 +2399,8 @@ async fn real_outbox_admission_completion_recovery() {
             let mut tx=owner.begin().await.unwrap();
             outbox.enqueue(&mut tx,&unproven).await.unwrap();
             tx.commit().await.unwrap();
+            assert!(outbox.claim_for_first_publication(&owner,30,pin).await.unwrap().is_none());
+            assert!(recovery.publish_next_outbox_once(&outbox,&inbox,&owner,&mut producer,30).await.unwrap().is_none());
             // The older cancelled lease, the uncertain reservation and an
             // untouched row are all ineligible for a recovery-only claim.
             sqlx::query("UPDATE identity.event_outbox SET lease_until=clock_timestamp()-interval '1 second'
