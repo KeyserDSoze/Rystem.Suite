@@ -1155,6 +1155,11 @@ async fn real_pending_allocated_hole() {
     let pending = event(b, 236);
     use recovery::PendingTerminalObservation;
     use repository::TerminalOutcome;
+    use recovery::ReplayRecoveryStatus;
+    let hold=repository::MaintenanceHoldCommand { hold_id:[239;16],generation:1 };
+    let command=recovery::PendingReplayCommand { hold,sequence:3,event_id:[236;16] };
+    let pins:Vec<String>=serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_B").unwrap()).unwrap();
+    let pin=[&pins[0][..],&pins[1][..],&pins[2][..]];
     if phase == "reserve" {
         assert_eq!(recovery.inspect_pending_terminal(&repo,&owner).await.unwrap(),PendingTerminalObservation::Idle);
         assert_eq!(recovery.inspect_pending_sequence(&repo, &owner).await.unwrap(), PendingSequenceStatus::Idle);
@@ -1169,9 +1174,16 @@ async fn real_pending_allocated_hole() {
             PendingTerminalObservation::Pending { position:PendingSequenceStatus::Unallocated { sequence:3,source_high:2 },
                 terminal:TerminalOutcome::Missing });
         // Reserve stays intact across this phase. A held retry is not authorized by absence alone.
-        let hold=repository::MaintenanceHoldCommand { hold_id:[239;16],generation:1 };
-        let command=recovery::PendingReplayCommand { hold,sequence:3,event_id:[236;16] };
         assert!(recovery.preflight_pending_replay(&repo,&owner,command).await.is_err());
+        assert_eq!(recovery.inspect_interrupted_replay(&repo,&owner,&pending,command).await.unwrap(),ReplayRecoveryStatus::NoIntent);
+        recovery.open_maintenance_hold(&repo,&owner,hold).await.unwrap();
+        // Simulate process loss after the intent committed, before the send.
+        repo.authorize_pending_replay(&owner,&pending,hold,0,3,pin).await.unwrap();
+        assert_eq!(recovery.inspect_interrupted_replay(&repo,&owner,&pending,command).await.unwrap(),
+            ReplayRecoveryStatus::Pending(PendingTerminalObservation::Pending {
+                position:PendingSequenceStatus::Unallocated { sequence:3,source_high:2 },terminal:TerminalOutcome::Missing }));
+        assert!(recovery.preflight_pending_replay(&repo,&owner,command).await.is_err());
+        assert_eq!(recovery.reconcile_interrupted_replay(&repo,&owner,&pending,command).await.unwrap_err(),RecoveryError::InvalidEvidence);
         return;
     }
     assert_eq!(phase, "hole");
@@ -1191,9 +1203,11 @@ async fn real_pending_allocated_hole() {
             terminal:TerminalOutcome::Applied });
     assert_eq!(recovery.reconcile_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Unavailable);
     assert_eq!(recovery.cancel_fenced_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Unavailable);
-    let hold=repository::MaintenanceHoldCommand { hold_id:[239;16],generation:1 };
-    recovery.open_maintenance_hold(&repo,&owner,hold).await.unwrap();
-    let command=recovery::PendingReplayCommand { hold,sequence:3,event_id:[236;16] };
+    assert_eq!(recovery.inspect_interrupted_replay(&repo,&other,&pending,command).await.unwrap_err(),RecoveryError::Inbox(InboxError::ScopeMismatch));
+    assert_eq!(recovery.inspect_interrupted_replay(&repo,&owner,&pending,command).await.unwrap(),
+        ReplayRecoveryStatus::Pending(PendingTerminalObservation::Pending {
+            position:PendingSequenceStatus::AllocatedMissing { sequence:3,source_high:3 },terminal:TerminalOutcome::Applied }));
+    assert_eq!(recovery.reconcile_interrupted_replay(&repo,&owner,&pending,command).await.unwrap_err(),RecoveryError::InvalidEvidence);
     assert_eq!(recovery.preflight_pending_replay(&repo,&owner,command).await.unwrap_err(),RecoveryError::InvalidEvidence);
     let retained: (i64, Vec<u8>) = sqlx::query_as("SELECT admission_sequence,admission_frame FROM identity.recovery_checkpoint")
         .fetch_one(&owner).await.unwrap();
