@@ -222,8 +222,15 @@ class OutboxAdmissionBoundary(unittest.TestCase):
     def test_supervisor_retains_progress_in_shared_driver(self):
         source = (ROOT / "probes/inbox-ack/recovery.rs").read_text(encoding="utf-8")
         supervisor = source.split("impl RelaySupervisor {",1)[1].split("\n}",1)[0]
-        self.assertIn("drive_relay_session_with_progress(self.config,stop,tick,&mut self.progress)",supervisor)
+        self.assertIn("drive_relay_session_with_progress(self.config,stop,tick,&mut self.progress,&mut self.phase)",supervisor)
         driver = source.split("async fn drive_relay_session_with_progress",1)[1].split("\n}",1)[0]
         self.assertLess(driver.index("let result=tick().await"),driver.index("metrics.record(&result)"))
         self.assertLess(driver.index("metrics.record(&result)"),driver.index("wait_relay_delay("))
         self.assertNotIn("RelayMetrics::default()",driver)
+
+    def test_interruption_phase_brackets_tick_await_and_record(self):
+        source = (ROOT / "probes/inbox-ack/recovery.rs").read_text(encoding="utf-8")
+        driver = source.split("async fn drive_relay_session_with_progress",1)[1].split("\n}",1)[0]
+        self.assertLess(driver.index("*phase=RelayInterruption::TickOutcomeUnknown"),driver.index("let result=tick().await"))
+        self.assertLess(driver.index("metrics.record(&result)"),driver.index("*phase=RelayInterruption::BetweenTicks"))
+        self.assertLess(driver.index("*phase=RelayInterruption::BetweenTicks"),driver.index("wait_relay_delay("))
