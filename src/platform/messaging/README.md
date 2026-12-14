@@ -1634,3 +1634,81 @@ broker drain remain prerequisites for a subsequent trusted resolution.
 The real NATS/SQLx and independent SQL tests cover missing and stale
 reviews, changed ranges, wrong scope, gap refusal and repeatability.
 No production migrations, ACL or dependencies are changed.
+
+## Stable pinned broker drain (#251)
+
+ScopedRecovery::inspect_drain compares two consecutive pinned stream and
+durable consumer observations. The finite non-expiring discard-new
+topology, source/advisory counts and watermarks, pending deliveries,
+unacknowledged deliveries, waiting pulls, delivered source sequence and
+ACK floor must be valid and stable. The conservative drained predicate
+requires the contiguous retained source range, zero retained advisories
+and pending/waiting work, and both delivered and ACK floor equal to the
+source high. It deliberately refuses exhausted but not fully acknowledged
+source ranges; those need a separate reviewed reconciliation procedure.
+The diagnostic neither ACKs nor deletes evidence and is not a fence.
+
+## Trusted reviewed seal orchestration (#252)
+
+ScopedRecovery::resolve_reviewed_saturation accepts an explicit trusted
+operator command, checks the exact active generation/cursor and stable
+drain, revalidates the already persisted review against fresh source
+evidence, repeats drain observation, and calls the atomic SQL seal.
+A matching previously committed resolution is returned as a read-only
+AlreadyCommitted observation, without retrying the mutation or
+consulting a broker that may no longer exist. Conflicting references and
+stale generations fail closed. No implicit review, topology mutation
+or independent external fence assertion.
+
+## Fresh pinned topology rotation (#253)
+
+ScopedRecovery::rotate_resolved_generation uses the exact old resolution
+and fence references and an independently replaced broker with all
+three creation pins fresh. The new broker must be empty, stable, drained
+and have healthy advisory capacity. The repository locks the exact
+audited seal and invokes the existing rotation routine; its private
+CommittedRotationReceipt binds the new generation and pin only after
+commit. The old broker need not be available. The trusted administrator,
+not the adapter, performs the broker replacement. The receipt is not
+authority to publish; see the durable activation hold below.
+
+## Historical resolution inspection (#254)
+
+InboxRepository::inspect_retired_resolution reads one explicitly
+requested retired generation and its exact old pin. It verifies the
+retirement boundary, absence of retired journal/incident rows and
+consistency of the linked original review and resolution. A normal
+retirement without a resolution is distinct from an audited saturation
+resolution. No older receipt is silently substituted for current
+state and no historical observation authorizes mutation or release.
+
+## Durable post-rotation activation hold (#255)
+
+After an audited saturation seal is rotated, the new checkpoint is
+unsealed but database admission remains held. The prior generation's
+immutable resolution requires an exact matching activation audit for the
+new generation. Admission, ordinary seal and rotation check that hold
+under the checkpoint lock. This prevents a second rotation from
+bypassing the unactivated generation. Ordinary rotations without an
+audited saturation resolution retain their existing contract.
+
+The owner-only activation routine rechecks the exact retired
+resolution/review/fence, fresh generation/pins and empty durable
+checkpoint, with no pending admission, journal or incident. It records
+a generation-scoped append-only activation and lifts the database hold
+in one transaction. Rollback preserves the hold; exact repeated
+activation is idempotent and conflicting references fail closed.
+ScopedRecovery::activate_rotated_generation independently repeats fresh
+empty/drained healthy broker observations before invoking this routine.
+Both Rust and Python diagnostic admission status expose the hold; absence
+of a hold is not a reservation or independent authorization to publish.
+
+The full isolated real fixture exercises confirmed ACK drain, exact
+reviewed seal, refusal of nonempty replacement, fresh rotation,
+persistent admission denial, explicit activation and first admitted
+publication at sequence one. Historical receipts remain stored.
+The trusted operator must independently establish and maintain the
+external producer/consumer/topology fence throughout these steps and
+release that fence separately only after reviewing the committed
+activation. The code does not change broker ACLs or establish that
+external fence. No production migration, ACL or dependencies changed.
