@@ -1448,3 +1448,25 @@ advisory, quarantine, ACK, cursor advance or incident clearance is
 authorized by this operation. The broker observation and SQL transaction
 are not atomic across systems; trusted topology serialization remains
 required. No production dependencies, migrations or ACL changes.
+
+## Active-generation incident snapshot (#243)
+
+ScopedRecovery::inspect_incidents reads the active enrolled generation,
+current advisory cursor and first recorded cursor/high for each of the
+two supported incident reasons (Gap and Saturated). It checks the
+trusted broker incarnation before and after the database observation.
+The repository uses one scoped LEFT JOIN, binding the exact active
+pin, so an empty enrolled generation is distinct from an absent or
+sealed checkpoint. It rejects malformed or duplicate evidence and
+bounds the result to two incident rows. No history is deleted or
+updated by inspection.
+
+Current Idle does not erase a recorded saturation or gap. The
+snapshot is diagnostic only: it is not an authorization to admit,
+clear an incident, certify drain or rotate. It is not a distributed
+atomic snapshot, and current broker state may change. The first
+observation timestamp remains in PostgreSQL; this typed projection
+does not expose it. The isolated test checks empty enrollment, both
+reason types across tenants, repeated observations, stale pin and
+missing enrollment refusal. No production dependencies, migration
+or ACL changes.
