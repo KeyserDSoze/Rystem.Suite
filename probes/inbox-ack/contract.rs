@@ -438,6 +438,7 @@ async fn real_advisory_gap_observation() {
     let initial: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.recovery_incident")
         .fetch_one(&other).await.unwrap();
     assert_eq!(initial, 0);
+    assert_eq!(recovery_b.review_gap(&repo_b, &other).await.unwrap(), recovery::GapReview::NoGapIncident);
     let empty = recovery_b.inspect_incidents(&repo_b, &other).await.unwrap();
     assert_eq!((empty.generation, empty.current_cursor), (1, 1));
     assert!(empty.incidents.is_empty());
@@ -488,6 +489,10 @@ async fn real_advisory_gap_observation() {
         SaturationReview::EvidenceComplete { generation: 1, cursor: 2, source_high: 2 });
     assert_eq!(recovery_b.review_saturation(&repo_b, &other).await.unwrap(),
         SaturationReview::GapPresent);
+    assert_eq!(recovery_b.review_gap(&repo_b, &other).await.unwrap(),
+        recovery::GapReview::SourceNotTerminal { sequence: 2 });
+    assert_eq!(recovery_b.review_gap(&repo_b, &owner).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::ScopeMismatch));
     assert_eq!(recovery_a.inspect_incidents(&repo_a, &owner).await.unwrap(), a_snapshot);
     assert_eq!(recovery_b.inspect_incidents(&repo_b, &other).await.unwrap(), latched);
     let review_id = [91; 16];
@@ -1005,4 +1010,42 @@ async fn real_pending_allocated_hole() {
     let retained: (i64, Vec<u8>) = sqlx::query_as("SELECT admission_sequence,admission_frame FROM identity.recovery_checkpoint")
         .fetch_one(&owner).await.unwrap();
     assert_eq!(retained, (3, pending.encode()));
+}
+
+
+#[tokio::test]
+async fn real_gap_review_complete_and_missing_source() {
+    use recovery::{ScopedRecovery, GapReview};
+    let nats = std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
+    let pg = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
+    let phase = std::env::var("RSUITE_GAP_REVIEW_PHASE").unwrap();
+    let b = scope(3);
+    let owner = pool(pg, "outbox_b").await;
+    let repo = InboxRepository::new(b, "identity").unwrap();
+    let recovery = ScopedRecovery::new(connect(nats, "recovery-b").await, b, recovery_pin("b")).unwrap();
+    let snapshot = recovery.inspect_incidents(&repo, &owner).await.unwrap();
+    let journal: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.recovery_journal")
+        .fetch_one(&owner).await.unwrap();
+    if phase == "complete" {
+        // Fixture simulates a separately authorized committed handler for
+        // the exact retained source. No advisory is manufactured or ACKed.
+        let exact = EventEnvelope::new(EventId::new([75;16]).unwrap(), b,
+            EventKind::new("organization-updated").unwrap(), EventVersion::new(1).unwrap(),
+            1_700_000_000, b"gap").unwrap();
+        repo.process(&owner, &exact.subject(), &exact.encode(), effect).await.unwrap();
+        for _ in 0..2 {
+            assert_eq!(recovery.review_gap(&repo, &owner).await.unwrap(),
+                GapReview::TerminalEvidenceComplete { generation: 1, missing_advisory: 2,
+                    advisory_high: 2, source_high: 2 });
+        }
+    } else {
+        assert_eq!(phase, "missing");
+        assert_eq!(recovery.review_gap(&repo, &owner).await.unwrap(),
+            GapReview::SourceMissing { sequence: 2 });
+    }
+    assert_eq!(recovery.inspect_incidents(&repo, &owner).await.unwrap(), snapshot);
+    assert_eq!(recovery.next_advisory(&repo, &owner).await.unwrap(), 2);
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.recovery_journal")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(after, journal);
 }

@@ -658,6 +658,16 @@ def run(workspace, bundle, evidence):
                            env={**os.environ, **pins, "RSUITE_NATS_FIXTURE_PORT": str(recovery_port),
                                 "RSUITE_INBOX_FIXTURE_PORT": pg_port})
         cleanup_contract(fixture, recovery_port, pins, inspect_gap)
+        # Separate fault-injection phase after the original gap contract.
+        for phase in ("complete", "missing"):
+            if phase == "missing":
+                with connection(recovery_port, "admin-b", "fixture-admin-b") as admin:
+                    assert admin.request("$JS.API.STREAM.MSG.DELETE.EVENTS", b'{"seq":2}')["success"]
+            subprocess.run([*inbox_command, "real_gap_review_complete_and_missing_source"],
+                           cwd=workspace, check=True, timeout=60,
+                           env={**os.environ, **pins, "RSUITE_GAP_REVIEW_PHASE": phase,
+                                "RSUITE_NATS_FIXTURE_PORT": str(recovery_port),
+                                "RSUITE_INBOX_FIXTURE_PORT": pg_port})
         def reject_stale_pin():
             subprocess.run([*inbox_command, "real_recovery_rejects_recreated_topology"],
                            cwd=workspace, check=True, timeout=30,
