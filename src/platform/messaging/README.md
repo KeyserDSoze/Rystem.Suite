@@ -2924,3 +2924,16 @@ single-use. Matching configured pins is not a live topology observation,
 credential proof or durable process fence. Authoritative database and broker
 checks and standalone database-only recovery retain their existing semantics.
 No runtime enrollment, automatic restart or privilege change.
+
+## Irreversible cooperative relay shutdown (#375)
+
+Create a fresh `relay_shutdown_channel()` for an explicit local session. The
+cloneable `RelayShutdownHandle` exposes only `request_stop()`; the unique
+`RelayStopSignal` is consumed by the session. Raw watch sender/receiver
+access and reset are not exposed. A requested stop stays latched even when
+multiple handles request it or are dropped before the session observes it.
+Dropping all handles is also a stop request; dropping only one while another
+remains does not request shutdown. Only inter-tick waits are interrupted;
+an in-flight tick still finishes and a policy error retains precedence.
+This is a cooperative in-process capability, not a hard deadline, distributed
+fence, restart authority or production service integration.

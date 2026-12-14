@@ -203,6 +203,24 @@ pub struct RelayRunReport {
     pub metrics:RelayMetrics,
 }
 
+/// Cloneable one-way local shutdown capability. No reset or raw sender access.
+#[derive(Clone)]
+pub struct RelayShutdownHandle(tokio::sync::watch::Sender<bool>);
+
+/// Unique session signal. Dropping every handle also requests shutdown.
+pub struct RelayStopSignal(tokio::sync::watch::Receiver<bool>);
+
+pub fn relay_shutdown_channel()->(RelayShutdownHandle,RelayStopSignal) {
+    let (sender,receiver)=tokio::sync::watch::channel(false);
+    (RelayShutdownHandle(sender),RelayStopSignal(receiver))
+}
+
+impl RelayShutdownHandle {
+    pub fn request_stop(&self) {
+        self.0.send_replace(true);
+    }
+}
+
 /// Single-use local supervision bound to a reviewed broker incarnation.
 /// Started without a report means the invocation may have been abandoned;
 /// it cannot be automatically rearmed.
@@ -238,7 +256,7 @@ impl RelaySupervisor {
     pub fn state(&self)->RelaySupervisorState { self.state }
 
     pub(crate) async fn run<F>(&mut self,scope:EventScope,pin:&Incarnation,
-        stop:tokio::sync::watch::Receiver<bool>,tick:F,
+        stop:RelayStopSignal,tick:F,
     )->Result<RelayRunReport,RelaySupervisorError>
     where F:std::ops::AsyncFnMut()->Result<RelayTick,RelayTickError> {
         if scope!=self.scope {
@@ -257,20 +275,20 @@ impl RelaySupervisor {
     }
 }
 
-fn shutdown_requested(stop:&tokio::sync::watch::Receiver<bool>)->bool {
-    *stop.borrow() || stop.has_changed().is_err()
+fn shutdown_requested(stop:&RelayStopSignal)->bool {
+    *stop.0.borrow() || stop.0.has_changed().is_err()
 }
 
-/// Interrupt inter-tick waits only. A true signal or closed channel stops
-/// the session; a repeated false notification does not shorten the delay.
-async fn wait_relay_delay(stop:&mut tokio::sync::watch::Receiver<bool>,milliseconds:u64)->bool {
+/// Interrupt inter-tick waits only. A latched signal or closed channel
+/// stops the session; no caller can clear a requested stop.
+async fn wait_relay_delay(stop:&mut RelayStopSignal,milliseconds:u64)->bool {
     let delay=tokio::time::sleep(Duration::from_millis(milliseconds));
     tokio::pin!(delay);
     loop {
         if shutdown_requested(stop) {return true;}
         tokio::select! {
             biased;
-            changed=stop.changed()=>{
+            changed=stop.0.changed()=>{
                 if changed.is_err() || shutdown_requested(stop) {return true;}
             }
             _=&mut delay=>return shutdown_requested(stop),
@@ -281,7 +299,7 @@ async fn wait_relay_delay(stop:&mut tokio::sync::watch::Receiver<bool>,milliseco
 /// A caller-owned future, not a spawned task. The signal is cooperative:
 /// never cancel an in-flight tick or convert a lost response into a retry.
 pub(crate) async fn drive_relay_session<F>(
-    config:RelayRunConfig,mut stop:tokio::sync::watch::Receiver<bool>,mut tick:F,
+    config:RelayRunConfig,mut stop:RelayStopSignal,mut tick:F,
 )->RelayRunReport
 where F:std::ops::AsyncFnMut()->Result<RelayTick,RelayTickError> {
     let mut schedule=RelaySchedule::new(config.initial_ms,config.maximum_ms)
@@ -2424,7 +2442,7 @@ impl ScopedRecovery {
     /// Dropping the outer future is not a graceful shutdown; use the signal.
     pub async fn run_relay_session(&self,
         outbox:&crate::outbox_repository::OutboxRepository,repo:&InboxRepository,pool:&PgPool,
-        producer:&mut ScopedProducer,config:RelayRunConfig,stop:tokio::sync::watch::Receiver<bool>,
+        producer:&mut ScopedProducer,config:RelayRunConfig,stop:RelayStopSignal,
     )->RelayRunReport {
         drive_relay_session(config,stop,async || {
             self.relay_tick(outbox,repo,pool,producer,config.lease_seconds).await
@@ -2436,7 +2454,7 @@ impl ScopedRecovery {
     pub async fn run_supervised_relay(&self,
         outbox:&crate::outbox_repository::OutboxRepository,repo:&InboxRepository,pool:&PgPool,
         producer:&mut ScopedProducer,supervisor:&mut RelaySupervisor,
-        stop:tokio::sync::watch::Receiver<bool>,
+        stop:RelayStopSignal,
     )->Result<RelayRunReport,RelaySupervisorError> {
         if producer.scope()!=self.scope || outbox.scope()!=self.scope || repo.scope()!=self.scope || repo.consumer()!="identity" {
             return Err(RelaySupervisorError::ScopeMismatch);
