@@ -1,6 +1,6 @@
 //! Isolated read-only broker recovery; fixed reviewed stream incarnation.
 use crate::producer::ScopedProducer;
-use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason};
+use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason, ReviewDisposition};
 use async_nats::{Client, Request};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use r_suite_messaging::{Application, EventEnvelope, EventScope};
@@ -401,6 +401,37 @@ impl ScopedRecovery {
         Ok(SaturationReview::EvidenceComplete {
             generation: incident.generation, cursor: incident.current_cursor, source_high: scan.high,
         })
+    }
+
+    /// Record a fresh evidence receipt, retaining the incident latch.
+    pub async fn record_saturation_review(&self, repo: &InboxRepository, pool: &PgPool,
+        review_id: [u8;16]) -> Result<ReviewDisposition, RecoveryError>
+    {
+        let snapshot = self.inspect_incidents(repo, pool).await?;
+        let review = self.review_saturation(repo, pool).await?;
+        let SaturationReview::EvidenceComplete { generation, cursor, source_high } = review else {
+            return Err(RecoveryError::InvalidEvidence);
+        };
+        if generation != snapshot.generation || cursor != snapshot.current_cursor {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        let mut frames = Vec::with_capacity(source_high as usize);
+        for sequence in 1..=source_high {
+            let (subject, frame) = self.retained("EVENTS", sequence, 65636).await?;
+            let event = EventEnvelope::decode_for_subject(&subject, &frame)
+                .map_err(|_| RecoveryError::InvalidEvidence)?;
+            if event.scope() != self.scope || event.encode() != frame {
+                return Err(RecoveryError::InvalidEvidence);
+            }
+            frames.push(frame);
+        }
+        if self.review_saturation(repo, pool).await? != review
+            || self.inspect_incidents(repo, pool).await? != snapshot
+        {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        repo.record_saturation_review(pool, review_id, &snapshot, &frames, self.pin.values())
+            .await.map_err(RecoveryError::Inbox)
     }
 
     async fn advisory_capacity(&self) -> Result<AdvisoryCapacity, RecoveryError> {

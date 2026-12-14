@@ -78,6 +78,12 @@ pub struct IncidentSnapshot {
     pub incidents: Vec<IncidentObservation>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewDisposition {
+    Recorded,
+    Duplicate,
+}
+
 pub type EffectFuture<'a> = Pin<Box<dyn Future<Output = Result<(), InboxError>> + Send + 'a>>;
 
 /// A trusted caller supplies a DB-local handler and authenticated pool.
@@ -400,6 +406,47 @@ impl InboxRepository {
         tx.commit().await.map_err(|_| InboxError::Storage)?;
         Ok(IncidentSnapshot { generation: generation as u64,
             current_cursor: current as u64, incidents })
+    }
+
+    /// Persist exact ordered terminal frame evidence; no clearance or admission.
+    pub async fn record_saturation_review(&self, pool: &PgPool, review_id: [u8;16],
+        snapshot: &IncidentSnapshot, frames: &[Vec<u8>], pin: [&str;3])
+        -> Result<ReviewDisposition, InboxError>
+    {
+        if review_id == [0;16] || frames.is_empty() || frames.len() > 32
+            || snapshot.incidents.len() != 1
+            || snapshot.incidents[0].reason != IncidentReason::Saturated
+        {
+            return Err(InboxError::InvalidTerminalDecision);
+        }
+        let bounded = |n: u64| i64::try_from(n).map_err(|_| InboxError::InvalidTerminalDecision);
+        let incident = snapshot.incidents[0];
+        let mut ids = Vec::with_capacity(frames.len());
+        let mut encoded = Vec::with_capacity(frames.len());
+        for frame in frames {
+            let event = EventEnvelope::decode(frame).map_err(|_| InboxError::InvalidEnvelope)?;
+            self.validate_frame(&event.subject(), frame)?;
+            ids.push(uuid(event.id().as_bytes()));
+            let mut hex = String::with_capacity(frame.len()*2);
+            for byte in frame { write!(&mut hex, "{byte:02x}").expect("String write"); }
+            encoded.push(hex);
+        }
+        let mut tx = pool.begin().await.map_err(|_| InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let status: String = sqlx::query_scalar(
+            "SELECT identity.record_saturation_review($1::uuid,$2,$3::uuid,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(uuid(&review_id))
+            .bind(bounded(snapshot.generation)?).bind(bounded(snapshot.current_cursor)?)
+            .bind(bounded(incident.observed_cursor)?).bind(bounded(incident.observed_high)?)
+            .bind(pin[0]).bind(pin[1]).bind(pin[2]).bind(&ids).bind(&encoded)
+            .fetch_one(&mut *tx).await.map_err(registration_error)?;
+        let result = match status.as_str() {
+            "recorded" => ReviewDisposition::Recorded,
+            "duplicate" => ReviewDisposition::Duplicate,
+            _ => return Err(InboxError::Storage),
+        };
+        tx.commit().await.map_err(|_| InboxError::Storage)?;
+        Ok(result)
     }
 
     /// Trusted observed allocated gap; the SQL routine locks the active
