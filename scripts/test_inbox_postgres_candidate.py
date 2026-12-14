@@ -976,6 +976,57 @@ def cancellation_contract(f):
 
 
 
+def maintenance_hold_contract(f):
+    a = "outbox_a"
+    consumer = "maintenance-hold-projection"
+    key = f"'{ORG_A}','{consumer}'"
+    old = ",".join(f"'{v}'" for v in PIN)
+    new = ",".join(f"'{v}'" for v in NEW_PIN)
+    hold_id = event_id(247)
+    f.sql(a, f"INSERT INTO identity.recovery_checkpoint(organization_id,consumer,events_created,exhaustion_created,consumer_created) VALUES ({key},{old});")
+
+    def opening(id=hold_id, generation=1, pin=PIN, org=ORG_A):
+        pins = ",".join(f"'{v}'" for v in pin)
+        return f"SELECT identity.open_maintenance_hold('{org}','{consumer}','{id}',{generation},{pins});"
+
+    def held():
+        return f.sql(a,f"SELECT coalesce(maintenance_hold_id::text,'none') FROM identity.recovery_checkpoint WHERE consumer='{consumer}';")
+
+    def reserve(pin=PIN, high=0):
+        pins = ",".join(f"'{v}'" for v in pin)
+        return (f"SELECT identity.reserve_recovery_admission({key},0,{high},{high},2,8,'{event_id(248)}',"
+                f"decode('{envelope(ORG_A,248).hex()}','hex'),{pins});")
+
+    assert held()=="none"
+    f.sql(a,opening(id=event_id(0)),fail="23514")
+    f.sql(a,opening(generation=2),fail="55000")
+    f.sql(a,opening(pin=NEW_PIN),fail="55000")
+    f.sql(a,opening(org=ORG_B),fail="23503")
+    f.sql(a,"BEGIN ISOLATION LEVEL REPEATABLE READ; "+opening(),fail="25000")
+    for role in ("outbox_a_writer","outbox_a_relay"):
+        f.sql(a,opening(),role=role,fail="42501")
+        f.sql(a,"SELECT * FROM identity.maintenance_hold;",role=role,fail="42501")
+    assert f.sql(a,"BEGIN; "+opening()+" ROLLBACK;")=="held"
+    assert held()=="none"
+    assert f.sql(a,reserve())=="1"
+    assert f.sql(a,opening())=="held"
+    assert held()==hold_id
+    assert f.sql(a,opening())=="duplicate"
+    f.sql(a,opening(id=event_id(249)),fail="23505")
+    # Previously reserved publication may still be reconciled, but no
+    # new reservation can enter while the hold is active.
+    assert f.sql(a,f"SELECT identity.confirm_recovery_admission({key},'{event_id(248)}',decode('{envelope(ORG_A,248).hex()}','hex'),1,{old});")=="confirmed"
+    f.sql(a,reserve(high=1),fail="55000")
+    assert f.sql(a,f"SELECT identity.seal_recovery_checkpoint({key},0,{old});")=="sealed"
+    assert f.sql(a,f"SELECT identity.rotate_recovery_checkpoint({key},0,{old},{new});")=="rotated"
+    assert held()==hold_id
+    f.sql(a,reserve(pin=NEW_PIN),fail="55000")
+    assert f.sql(a,f"SELECT generation,hold_id FROM identity.maintenance_hold WHERE consumer='{consumer}';")=="1|"+hold_id
+    for operation in ("UPDATE identity.maintenance_hold SET generation=generation","DELETE FROM identity.maintenance_hold","TRUNCATE identity.maintenance_hold CASCADE"):
+        f.sql(a,operation+";",fail="55000")
+    print("Cross-generation maintenance admission hold verified.")
+
+
 def rust_contract(f):
     with tempfile.TemporaryDirectory(prefix="rsuite-inbox-repository-") as directory:
         workspace = Path(directory)
@@ -1037,6 +1088,7 @@ def main():
         saturation_resolution_contract(f)
         admission_contract(f)
         cancellation_contract(f)
+        maintenance_hold_contract(f)
         rust_contract(f)
     finally:
         subprocess.run(["docker", "rm", "-f", "-v", cid], check=False,
