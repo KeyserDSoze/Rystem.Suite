@@ -2075,3 +2075,15 @@ fixture adds refusal checks where the independent broker evidence is
 missing. A full real-broker positive gap rotation lifecycle still needs
 its own controlled drained fixture. These remain isolated candidate
 contracts: no production migrations, ACL changes or dependency adoption.
+
+
+## Retired gap boundary drift (#290)
+
+The exact retired gap predicate additionally requires absence of old
+journal entries and active incidents. The activation command, activation
+receipt projection and shared admission gate use that same predicate:
+even a previously committed activation no longer permits admission or
+maintenance release if its retired boundary becomes inconsistent.
+A current sealed gap receipt also requires its exact active hold.
+The isolated regression injects stale rows inside rollback and restores
+fixture-only pointer corruption. No automatic repair is performed.

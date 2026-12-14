@@ -693,12 +693,12 @@ impl InboxRepository {
             "WITH boundary AS (
                 SELECT c.organization_id,c.consumer,c.generation,c.events_created,c.exhaustion_created,
                     c.consumer_created,c.last_advisory,c.admission_floor,c.sealed,
-                    c.admission_event IS NULL AS no_pending
+                    c.admission_event IS NULL AS no_pending,c.maintenance_hold_id
                 FROM identity.recovery_checkpoint c
                 WHERE $6::bigint IS NULL AND c.organization_id=$1::uuid AND c.consumer=$2
                 UNION ALL
                 SELECT t.organization_id,t.consumer,t.generation,t.events_created,t.exhaustion_created,
-                    t.consumer_created,t.last_advisory,t.admission_floor,true,true
+                    t.consumer_created,t.last_advisory,t.admission_floor,true,true,NULL::uuid
                 FROM identity.recovery_retired t JOIN identity.recovery_checkpoint c
                     ON c.organization_id=t.organization_id AND c.consumer=t.consumer AND c.generation>t.generation
                 WHERE t.organization_id=$1::uuid AND t.consumer=$2 AND t.generation=$6
@@ -712,8 +712,12 @@ impl InboxRepository {
                     b.sealed AND b.no_pending
                     AND NOT EXISTS (SELECT 1 FROM identity.recovery_incident i WHERE i.organization_id=b.organization_id
                       AND i.consumer=b.consumer AND i.generation=b.generation)
-                    AND identity.gap_resolution_matches(b.organization_id,b.consumer,b.generation,b.last_advisory,
-                       b.admission_floor,b.events_created,b.exhaustion_created,b.consumer_created) END
+                    AND (CASE WHEN $6::bigint IS NULL THEN coalesce(
+                        b.maintenance_hold_id=x.hold_id
+                        AND identity.maintenance_openings_consistent(b.organization_id,b.consumer,b.maintenance_hold_id)
+                        AND identity.gap_resolution_matches(b.organization_id,b.consumer,b.generation,b.last_advisory,
+                            b.admission_floor,b.events_created,b.exhaustion_created,b.consumer_created),false)
+                      ELSE identity.gap_retired_resolution_matches(b.organization_id,b.consumer,b.generation) END) END
              FROM boundary b
              JOIN r_suite.organization_identity m ON m.singleton AND m.organization_id=b.organization_id
              LEFT JOIN identity.recovery_gap_resolution x ON x.organization_id=b.organization_id
@@ -809,8 +813,7 @@ impl InboxRepository {
                     t.pruned_through=t.last_advisory
                     AND t.events_created<>c.events_created AND t.exhaustion_created<>c.exhaustion_created
                     AND t.consumer_created<>c.consumer_created
-                    AND identity.gap_resolution_matches(t.organization_id,t.consumer,t.generation,t.last_advisory,
-                        t.admission_floor,t.events_created,t.exhaustion_created,t.consumer_created)
+                    AND identity.gap_retired_resolution_matches(t.organization_id,t.consumer,t.generation)
                     AND (a.generation IS NOT NULL OR (NOT c.sealed AND c.maintenance_hold_id=x.hold_id
                         AND identity.maintenance_openings_consistent(c.organization_id,c.consumer,c.maintenance_hold_id))),false) END
              FROM identity.recovery_checkpoint c

@@ -1732,6 +1732,25 @@ CREATE TRIGGER recovery_gap_activation_append_only
     BEFORE UPDATE OR DELETE OR TRUNCATE ON identity.recovery_gap_activation
     FOR EACH STATEMENT EXECUTE FUNCTION identity.reject_recovery_review_mutation();
 
+-- A retired gap must still have no journal suffix or live incident. Share
+-- this boundary between activation, admission and historical projections.
+CREATE FUNCTION identity.gap_retired_resolution_matches(p_org uuid,p_consumer text,p_generation bigint)
+RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+    SELECT EXISTS (
+        SELECT 1 FROM identity.recovery_retired t
+        JOIN identity.recovery_checkpoint c ON c.organization_id=t.organization_id
+          AND c.consumer=t.consumer AND c.generation>t.generation
+        WHERE t.organization_id=p_org AND t.consumer=p_consumer AND t.generation=p_generation
+          AND t.pruned_through=t.last_advisory
+          AND NOT EXISTS (SELECT 1 FROM identity.recovery_journal j
+              WHERE j.organization_id=t.organization_id AND j.consumer=t.consumer AND j.generation=t.generation)
+          AND NOT EXISTS (SELECT 1 FROM identity.recovery_incident i
+              WHERE i.organization_id=t.organization_id AND i.consumer=t.consumer AND i.generation=t.generation)
+          AND identity.gap_resolution_matches(t.organization_id,t.consumer,t.generation,t.last_advisory,
+              t.admission_floor,t.events_created,t.exhaustion_created,t.consumer_created))
+$body$;
+REVOKE ALL ON FUNCTION identity.gap_retired_resolution_matches(uuid,text,bigint) FROM PUBLIC;
+
 -- Exact activation remains observable after the maintenance hold is released.
 CREATE FUNCTION identity.gap_activation_matches(p_org uuid,p_consumer text,p_generation bigint)
 RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $body$
@@ -1750,8 +1769,7 @@ RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog 
           AND a.consumer_created=c.consumer_created
           AND t.events_created<>c.events_created AND t.exhaustion_created<>c.exhaustion_created
           AND t.consumer_created<>c.consumer_created AND t.pruned_through=t.last_advisory
-          AND identity.gap_resolution_matches(t.organization_id,t.consumer,t.generation,t.last_advisory,
-              t.admission_floor,t.events_created,t.exhaustion_created,t.consumer_created)
+          AND identity.gap_retired_resolution_matches(t.organization_id,t.consumer,t.generation)
           AND NOT EXISTS (SELECT 1 FROM identity.recovery_activation z
               WHERE z.organization_id=c.organization_id AND z.consumer=c.consumer AND z.generation=c.generation))
 $body$;
@@ -1819,8 +1837,7 @@ BEGIN
         AND t.pruned_through=t.last_advisory
         AND t.events_created<>c.events_created AND t.exhaustion_created<>c.exhaustion_created
         AND t.consumer_created<>c.consumer_created
-        AND identity.gap_resolution_matches(t.organization_id,t.consumer,t.generation,t.last_advisory,
-            t.admission_floor,t.events_created,t.exhaustion_created,t.consumer_created);
+        AND identity.gap_retired_resolution_matches(t.organization_id,t.consumer,t.generation);
     IF NOT FOUND OR x.final_cursor IS DISTINCT FROM p_final THEN
         RAISE EXCEPTION 'gap activation resolution mismatch' USING ERRCODE='55000';
     END IF;
