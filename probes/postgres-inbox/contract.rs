@@ -309,6 +309,8 @@ async fn real_sealed_checkpoint_refuses_rust_cursor_and_old_evidence() {
     let retired: (i64, i64, i64) = sqlx::query_as("SELECT generation,last_advisory,pruned_through
         FROM identity.recovery_retired WHERE consumer='rotation-projection'").fetch_one(&owner).await.unwrap();
     assert_eq!(retired, (1, 1, 1));
+    assert_eq!(repo.inspect_retired_resolution(&owner, 1, old).await.unwrap(),
+        repository::RetiredResolution::WithoutResolution { generation: 1, cursor: 1 });
     let terminal: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.event_quarantine WHERE consumer='rotation-projection'")
         .fetch_one(&owner).await.unwrap();
     assert_eq!(terminal, 2);
@@ -383,6 +385,8 @@ async fn real_resolution_receipt_inspection_after_commit_and_rotation() {
         fence_id: "dededede-dede-dede-dede-dededededede".to_owned() };
     assert_eq!(repo.inspect_resolution(&owner, old).await.unwrap(), receipt);
     assert_eq!(repo.inspect_resolution(&owner, old).await.unwrap(), receipt);
+    assert_eq!(repo.inspect_retired_resolution(&owner, 1, old).await.unwrap_err(),
+        InboxError::TerminalConflict);
     // Deliberate trusted fixture corruption, restored before rotation.
     sqlx::query("UPDATE identity.recovery_checkpoint SET sealed=false WHERE consumer='rust-resolution-projection'")
         .execute(&owner).await.unwrap();
@@ -398,6 +402,23 @@ async fn real_resolution_receipt_inspection_after_commit_and_rotation() {
         ResolutionStatus::Unsealed { generation: 2, cursor: 0 });
     assert_eq!(repo.resolve_saturation_and_seal(&owner, command, old).await.unwrap_err(),
         InboxError::TerminalConflict);
+    use repository::RetiredResolution;
+    let historical = RetiredResolution::Resolved { generation: 1, cursor: 1, source_high: 1,
+        review_id: "dddddddd-dddd-dddd-dddd-dddddddddddd".to_owned(),
+        fence_id: "dededede-dede-dede-dede-dededededede".to_owned() };
+    assert_eq!(repo.inspect_retired_resolution(&owner, 1, old).await.unwrap(), historical);
+    assert_eq!(repo.inspect_retired_resolution(&owner, 1, old).await.unwrap(), historical);
+    assert_eq!(repo.inspect_retired_resolution(&owner, 1, fresh).await.unwrap_err(), InboxError::TerminalConflict);
+    assert_eq!(repo.inspect_retired_resolution(&owner, 2, fresh).await.unwrap_err(), InboxError::TerminalConflict);
+    assert_eq!(repo.inspect_retired_resolution(&other, 1, old).await.unwrap_err(), InboxError::ScopeMismatch);
+    assert_eq!(repo.inspect_retired_resolution(&owner, 0, old).await.unwrap_err(), InboxError::InvalidTerminalDecision);
+    assert_eq!(repo.inspect_retired_resolution(&owner, u64::MAX, old).await.unwrap_err(), InboxError::InvalidTerminalDecision);
+    sqlx::query("UPDATE identity.recovery_retired SET last_advisory=2,pruned_through=2
+        WHERE consumer='rust-resolution-projection'").execute(&owner).await.unwrap();
+    assert_eq!(repo.inspect_retired_resolution(&owner, 1, old).await.unwrap_err(), InboxError::TerminalConflict);
+    sqlx::query("UPDATE identity.recovery_retired SET last_advisory=1,pruned_through=1
+        WHERE consumer='rust-resolution-projection'").execute(&owner).await.unwrap();
+    assert_eq!(repo.inspect_retired_resolution(&owner, 1, old).await.unwrap(), historical);
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.recovery_resolution WHERE consumer='rust-resolution-projection'")
         .fetch_one(&owner).await.unwrap();
     assert_eq!(count, 1);
