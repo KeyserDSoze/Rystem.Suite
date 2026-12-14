@@ -2343,9 +2343,37 @@ async fn real_outbox_admission_completion_recovery() {
             let uncertain=event(a,229);
             let confirmed=event(a,228);
             let unproven=event(a,227);
+            let terminal=event(a,226);
+            let quarantined=event(a,225);
             let nats=std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
             let recovery=recovery::ScopedRecovery::new(connect(nats,"recovery-a").await,a,recovery_pin("a")).unwrap();
             let mut producer=ScopedProducer::new(connect(nats,"producer-a").await,a);
+            // Owner-only fixture injection: terminal history without an
+            // admission receipt must never become fresh send permission.
+            for (event,is_quarantine) in [(&terminal,false),(&quarantined,true)] {
+                let mut tx=owner.begin().await.unwrap();
+                outbox.enqueue(&mut tx,event).await.unwrap();
+                let statement=if is_quarantine {
+                    "SELECT identity.register_quarantine(o.organization_id,'identity',o.event_id,o.frame,1,1,'permanent')
+                     FROM identity.event_outbox o WHERE o.frame=$1"
+                } else {
+                    "SELECT identity.register_inbox(o.organization_id,'identity',o.event_id,o.frame)
+                     FROM identity.event_outbox o WHERE o.frame=$1"
+                };
+                let result:String=sqlx::query_scalar(statement).bind(event.encode()).fetch_one(&mut *tx).await.unwrap();
+                assert_eq!(result,"new");
+                tx.commit().await.unwrap();
+                let claim=outbox.claim(&owner,300).await.unwrap().unwrap();
+                assert_eq!(claim.envelope().encode(),event.encode());
+                let evidence=inspect_admission_evidence(&owner,event).await.unwrap();
+                assert_eq!(evidence,AdmissionEvidence::TerminalOnly);
+                assert_eq!(recover_claimed_admission(&owner,&claim).await.unwrap(),ClaimRecovery::TerminalOnly);
+                assert_eq!(complete_discovered_admission(&owner,&claim,&evidence).await.unwrap_err(),AdmissionCompletionError::NotConfirmed);
+                assert!(recovery.reserve_outbox_publication(&inbox,&owner,&claim).await.is_err());
+                assert!(outbox.inspect_publication(&owner,event).await.unwrap().is_none());
+                let altered=EventEnvelope::new(event.id(),a,event.kind().clone(),event.version(),101,b"changed").unwrap();
+                assert_eq!(inspect_admission_evidence(&owner,&altered).await.unwrap_err(),AdmissionCompletionError::EvidenceConflict);
+            }
             let mut tx=owner.begin().await.unwrap();
             outbox.enqueue(&mut tx,&fresh_event).await.unwrap();
             tx.commit().await.unwrap();

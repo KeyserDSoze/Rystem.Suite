@@ -93,3 +93,17 @@ class OutboxAdmissionBoundary(unittest.TestCase):
             self.assertIn(check, body)
         self.assertIn("evidence IS DISTINCT FROM 'unproven'", body)
         self.assertLess(body.index("FROM identity.recovery_checkpoint"), body.index("FROM identity.event_outbox"))
+
+    def test_terminal_history_blocks_first_publication(self):
+        source = SQL.read_text(encoding="utf-8")
+        discovery = source.split("CREATE FUNCTION identity.inspect_outbox_admission_evidence(", 1)[1]
+        discovery = discovery.split("REVOKE ALL ON FUNCTION", 1)[0]
+        self.assertIn("identity.event_inbox", discovery)
+        self.assertIn("identity.event_quarantine", discovery)
+        self.assertIn("boundary := 'terminal-only'", discovery)
+        reserve = source.split("CREATE FUNCTION identity.reserve_outbox_admission(", 1)[1]
+        reserve = reserve.split("REVOKE ALL ON FUNCTION", 1)[0]
+        self.assertLess(reserve.index("identity.lock_inbox_key("), reserve.index("identity.inspect_outbox_admission_evidence("))
+        claim = source.split("CREATE FUNCTION identity.claim_unproven_outbox(", 1)[1]
+        self.assertIn("identity.event_inbox", claim)
+        self.assertIn("identity.event_quarantine", claim)

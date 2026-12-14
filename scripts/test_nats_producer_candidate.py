@@ -766,7 +766,13 @@ def outbox_admission_contract(port, fixture, pg_port, workspace, command):
                 + occupied + "; ROLLBACK;", fail="55000")
     phase("relay", fresh)
     assert fixture.sql(database, "SELECT count(*) FROM identity.outbox_admission_completion;") == "4"
-    assert fixture.sql(database, "SELECT count(*) FROM identity.event_outbox WHERE state='leased' AND generation=1;") == "3"
+    assert fixture.sql(database, "SELECT count(*) FROM identity.event_outbox WHERE state='leased' AND generation=1;") == "5"
+    inspect_terminal = ("SELECT e.status FROM identity.event_quarantine q CROSS JOIN LATERAL "
+                        "identity.inspect_outbox_admission_evidence(q.organization_id,q.event_id,q.frame) e")
+    assert fixture.sql(database, inspect_terminal + ";") == "terminal-only"
+    fixture.sql(database, "BEGIN; INSERT INTO identity.event_inbox(organization_id,consumer,event_id,frame) "
+                "SELECT organization_id,consumer,event_id,frame FROM identity.event_quarantine; "
+                + inspect_terminal + "; ROLLBACK;", fail="55000")
     assert fixture.sql(database, "SELECT count(*) FROM identity.event_outbox WHERE state='pending' AND generation=0;") == "1"
     with connection(port, "admin-a", "fixture-admin-a") as admin:
         assert admin.api("STREAM.INFO")["state"]["last_seq"] == 4
