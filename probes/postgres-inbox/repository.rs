@@ -191,6 +191,26 @@ pub enum ActivationStatus {
     Activated { generation: u64, previous_generation: u64, review_id: String, fence_id: String },
 }
 
+/// Exact occupied-sequence cancellation evidence. Not a terminal receipt
+/// or authority to discard the original event.
+pub struct AdmissionCancellationReceipt {
+    generation:u64,
+    sequence:u64,
+    occupant:EventEnvelope,
+}
+
+impl fmt::Debug for AdmissionCancellationReceipt {
+    fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result {
+        f.debug_struct("AdmissionCancellationReceipt").field("generation",&self.generation)
+            .field("sequence",&self.sequence).finish_non_exhaustive()
+    }
+}
+impl AdmissionCancellationReceipt {
+    pub fn generation(&self)->u64 { self.generation }
+    pub fn sequence(&self)->u64 { self.sequence }
+    pub fn occupant(&self)->&EventEnvelope { &self.occupant }
+}
+
 pub type EffectFuture<'a> = Pin<Box<dyn Future<Output = Result<(), InboxError>> + Send + 'a>>;
 
 /// A trusted caller supplies a DB-local handler and authenticated pool.
@@ -1221,6 +1241,49 @@ impl InboxRepository {
         }
         tx.commit().await.map_err(|_| InboxError::Storage)?;
         Ok(())
+    }
+
+    /// Recover exact current-generation occupied-sequence cancellation.
+    /// No broker request, mutation or implicit release is performed.
+    pub async fn inspect_admission_cancellation(&self,pool:&PgPool,pending:&EventEnvelope,
+        generation:u64,sequence:u64,pin:[&str;3])->Result<Option<AdmissionCancellationReceipt>,InboxError>
+    {
+        let g=i64::try_from(generation).ok().filter(|n|*n>0).ok_or(InboxError::InvalidTerminalDecision)?;
+        let seq=i64::try_from(sequence).ok().filter(|n|*n>0).ok_or(InboxError::InvalidTerminalDecision)?;
+        let frame=pending.encode();
+        self.validate_frame(&pending.subject(),&frame)?;
+        let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let row:Option<(Option<String>,Option<Vec<u8>>,Option<String>,Option<Vec<u8>>,bool)>=sqlx::query_as(
+            "SELECT a.pending_event::text,a.pending_frame,a.occupied_event::text,a.occupied_frame,
+                CASE WHEN a.pending_event IS NULL THEN true ELSE
+                    a.events_created=c.events_created AND a.exhaustion_created=c.exhaustion_created
+                    AND a.consumer_created=c.consumer_created AND a.source_sequence<=c.admission_floor
+                    AND (c.admission_sequence IS NULL OR c.admission_sequence>a.source_sequence) END
+             FROM identity.recovery_checkpoint c
+             LEFT JOIN identity.admission_cancellation a ON a.organization_id=c.organization_id
+                AND a.consumer=c.consumer AND a.generation=c.generation AND a.source_sequence=$4
+             WHERE c.organization_id=$1::uuid AND c.consumer=$2 AND c.generation=$3
+                AND c.events_created=$5 AND c.exhaustion_created=$6 AND c.consumer_created=$7",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(g).bind(seq)
+            .bind(pin[0]).bind(pin[1]).bind(pin[2]).fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
+        let (id,stored,occupant_id,occupant_frame,valid)=row.ok_or(InboxError::TerminalConflict)?;
+        if !valid { return Err(InboxError::TerminalConflict); }
+        let receipt=match (id,stored,occupant_id,occupant_frame) {
+            (None,None,None,None)=>None,
+            (Some(id),Some(stored),Some(occupant_id),Some(occupant_frame))=>{
+                if id!=uuid(pending.id().as_bytes()) || stored!=frame { return Err(InboxError::Collision); }
+                let occupant=EventEnvelope::decode(&occupant_frame).map_err(|_|InboxError::InvalidEnvelope)?;
+                self.validate_frame(&occupant.subject(),&occupant_frame)?;
+                if occupant_id!=uuid(occupant.id().as_bytes()) || occupant.id()==pending.id() {
+                    return Err(InboxError::Collision);
+                }
+                Some(AdmissionCancellationReceipt{generation,sequence,occupant})
+            }
+            _=>return Err(InboxError::Storage),
+        };
+        tx.commit().await.map_err(|_|InboxError::Storage)?;
+        Ok(receipt)
     }
 
     /// Record cancellation only with trusted occupied-sequence evidence.

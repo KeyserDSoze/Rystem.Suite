@@ -1163,12 +1163,18 @@ CREATE TABLE identity.admission_cancellation (
     pending_frame bytea NOT NULL CHECK (octet_length(pending_frame) BETWEEN 53 AND 65636),
     occupied_event uuid NOT NULL CHECK (occupied_event <> pending_event),
     occupied_frame bytea NOT NULL CHECK (octet_length(occupied_frame) BETWEEN 53 AND 65636),
+    events_created text NOT NULL,
+    exhaustion_created text NOT NULL,
+    consumer_created text NOT NULL,
     cancelled_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (organization_id,consumer,generation,source_sequence),
     FOREIGN KEY (organization_id,consumer)
         REFERENCES identity.recovery_checkpoint(organization_id,consumer)
 );
 REVOKE ALL ON identity.admission_cancellation FROM PUBLIC;
+CREATE TRIGGER admission_cancellation_append_only
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON identity.admission_cancellation
+    FOR EACH STATEMENT EXECUTE FUNCTION identity.reject_recovery_review_mutation();
 
 -- Trusted caller verifies the exact occupied source sequence under the
 -- pinned broker topology. Every original publish must have used the
@@ -1215,8 +1221,9 @@ BEGIN
     END IF;
     INSERT INTO identity.admission_cancellation(
         organization_id,consumer,generation,source_sequence,pending_event,pending_frame,
-        occupied_event,occupied_frame)
-        VALUES(p_org,p_consumer,c.generation,p_sequence,p_event,p_frame,p_occupied,p_occupied_frame);
+        occupied_event,occupied_frame,events_created,exhaustion_created,consumer_created)
+        VALUES(p_org,p_consumer,c.generation,p_sequence,p_event,p_frame,p_occupied,p_occupied_frame,
+            p_events,p_exhaustion,p_durable);
     UPDATE identity.recovery_checkpoint SET admission_floor=p_sequence,
         admission_event=NULL,admission_frame=NULL,admission_sequence=NULL
         WHERE organization_id=p_org AND consumer=p_consumer;
