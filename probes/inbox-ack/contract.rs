@@ -1195,9 +1195,14 @@ async fn real_pending_allocated_hole() {
         // Reserve stays intact across this phase. A held retry is not authorized by absence alone.
         assert!(recovery.preflight_pending_replay(&repo,&owner,command).await.is_err());
         assert_eq!(recovery.inspect_interrupted_replay(&repo,&owner,&pending,command).await.unwrap(),ReplayRecoveryStatus::NoIntent);
+        assert!(recovery.inspect_held_missing_publication(&repo,&owner,&pending,command).await.is_err());
         recovery.open_maintenance_hold(&repo,&owner,hold).await.unwrap();
+        assert_eq!(recovery.inspect_held_missing_publication(&repo,&owner,&pending,command).await.unwrap().reason,
+            recovery::MissingPublicationReason::UnallocatedWithoutIntent);
         // Simulate process loss after the intent committed, before the send.
         repo.authorize_pending_replay(&owner,&pending,hold,0,3,pin).await.unwrap();
+        assert_eq!(recovery.inspect_held_missing_publication(&repo,&owner,&pending,command).await.unwrap().reason,
+            recovery::MissingPublicationReason::UnallocatedWithIntent);
         assert_eq!(recovery.inspect_interrupted_replay(&repo,&owner,&pending,command).await.unwrap(),
             ReplayRecoveryStatus::Pending(PendingTerminalObservation::Pending {
                 position:PendingSequenceStatus::Unallocated { sequence:3,source_high:2 },terminal:TerminalOutcome::Missing }));
@@ -1214,6 +1219,14 @@ async fn real_pending_allocated_hole() {
     assert_eq!(recovery.inspect_pending_terminal(&repo,&owner).await.unwrap(),
         PendingTerminalObservation::Pending { position:PendingSequenceStatus::AllocatedMissing { sequence:3,source_high:3 },
             terminal:TerminalOutcome::Missing });
+    let missing=recovery.inspect_held_missing_publication(&repo,&owner,&pending,command).await.unwrap();
+    assert_eq!(missing.reason,recovery::MissingPublicationReason::AllocatedWithoutTerminalReceipt);
+    assert_eq!(missing.source_high,3);
+    assert!(recovery.inspect_held_missing_publication(&repo,&other,&pending,command).await.is_err());
+    assert!(recovery.inspect_held_missing_publication(&repo,&owner,&pending,
+        recovery::PendingReplayCommand{sequence:2,..command}).await.is_err());
+    assert!(recovery.inspect_held_missing_publication(&repo,&owner,&pending,
+        recovery::PendingReplayCommand{hold:repository::MaintenanceHoldCommand{hold_id:[240;16],..hold},..command}).await.is_err());
     // Separately authorized fixture handler supplies durable evidence;
     // even Applied does not establish a retained publication or cancellation.
     repo.process(&owner,&pending.subject(),&pending.encode(),effect).await.unwrap();
@@ -1231,6 +1244,12 @@ async fn real_pending_allocated_hole() {
     let retained: (i64, Vec<u8>) = sqlx::query_as("SELECT admission_sequence,admission_frame FROM identity.recovery_checkpoint")
         .fetch_one(&owner).await.unwrap();
     assert_eq!(retained, (3, pending.encode()));
+    let applied=recovery.inspect_held_missing_publication(&repo,&owner,&pending,command).await.unwrap();
+    assert_eq!(applied.reason,recovery::MissingPublicationReason::AllocatedWithTerminalReceipt);
+    assert_eq!(applied.terminal,TerminalOutcome::Applied);
+    assert!(recovery.confirm_held_pending(&repo,&owner,&pending,command).await.is_err());
+    assert!(recovery.cancel_held_pending(&repo,&owner,&pending,command,&event(b,237)).await.is_err());
+    assert!(repo.inspect_admission_blockers(&owner,pin).await.unwrap().maintenance_held);
 }
 
 
@@ -1945,6 +1964,36 @@ async fn real_saturation_activation_after_broker_loss() {
     assert_eq!(counts,(1,1));
 }
 
+
+#[test]
+fn held_missing_publication_diagnostic_is_conservative() {
+    use recovery::{classify_missing_publication,MissingPublicationReason as Reason,PendingSequenceStatus as Position,
+        PendingTerminalObservation as Observation};
+    use repository::{ReplayIntentStatus as Intent,TerminalOutcome as Terminal};
+    let unallocated=Position::Unallocated{sequence:2,source_high:1};
+    let allocated=Position::AllocatedMissing{sequence:2,source_high:2};
+    for (intent,position,terminal,reason) in [
+        (Intent::Absent,unallocated,Terminal::Missing,Reason::UnallocatedWithoutIntent),
+        (Intent::Pending,unallocated,Terminal::Missing,Reason::UnallocatedWithIntent),
+        (Intent::Absent,unallocated,Terminal::Applied,Reason::ConflictingTerminalEvidence),
+        (Intent::Pending,allocated,Terminal::Missing,Reason::AllocatedWithoutTerminalReceipt),
+        (Intent::Absent,allocated,Terminal::Applied,Reason::AllocatedWithTerminalReceipt),
+        (Intent::Pending,allocated,Terminal::Quarantined,Reason::AllocatedWithTerminalReceipt),
+    ] {
+        let diagnostic=classify_missing_publication(intent,Observation::Pending{position,terminal}).unwrap();
+        assert_eq!(diagnostic.reason,reason);
+        assert_eq!(diagnostic.sequence,2);
+        assert_eq!(diagnostic.intent,intent);
+        assert_eq!(diagnostic.terminal,terminal);
+    }
+    for position in [Position::Idle,Position::Unallocated{sequence:0,source_high:0},
+        Position::AllocatedMissing{sequence:2,source_high:1},
+        Position::ExactRetainedPublication{sequence:2,source_high:2},
+        Position::DistinctRetainedOccupant{sequence:2,source_high:2}] {
+        assert!(classify_missing_publication(Intent::Absent,Observation::Pending{position,terminal:Terminal::Missing}).is_err());
+    }
+    assert!(classify_missing_publication(Intent::Confirmed,Observation::Pending{position:allocated,terminal:Terminal::Missing}).is_err());
+}
 
 #[test]
 fn held_pending_plan_policy_is_conservative() {
