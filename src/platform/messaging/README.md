@@ -2227,3 +2227,34 @@ The saturation lifecycle fixture replaces the actual source stream and
 consumer after activation and publication, without repinning the database.
 Exact activation and rotation duplicates remain database-only observations;
 wrong cursor or fence references still fail, and no new audit is inserted.
+
+
+## Explicit all-missing interval retirement (#308–311)
+
+The single-gap command retains its previous signature and single-position
+policy. The new GapRangeSealCommand explicitly binds an inclusive missing
+high watermark to the original reviewed seal command. The new SQL owner
+operation accepts 2..32 missing positions only; the original cursor never
+advances. The immutable gap resolution receipt records both the first and
+last missing advisory number. Its review, original incident observation,
+source floor, hold, fence and generation must match under the existing
+checkpoint/event locks. No missing identity, terminal event or journal row
+is synthesized. Exact range duplicates are separate from single-gap
+duplicates. Rotation, activation and historical receipt checks reuse the
+same immutable gap audit with its exact bound.
+
+The scoped adapter requires a single gap incident, exact active hold,
+no pending reservation or activation, complete existing terminal source
+review, stable pinned suffix scans showing every allocated position
+absent, and a real drained broker. Retained suffixes are explicitly
+refused even if their source events are already terminal. The external
+producer/topology fence remains the caller's independent responsibility.
+
+The tenant B disposable fixture retains three actual source events,
+causes two real max-delivery advisories, and ACKs the third after durable
+terminal evidence. It verifies retained-suffix refusal, then deletes the
+remaining advisory only through the fixture administrator. The explicit
+range seal must preserve cursor zero and an empty journal. Separate
+processes replace and rotate the topology, activate and release the same
+hold, publish once, and inspect the exact retired interval. No synthetic
+ACK floor or production migration is introduced.

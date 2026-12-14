@@ -1,6 +1,6 @@
 //! Isolated read-only broker recovery; fixed reviewed stream incarnation.
 use crate::producer::ScopedProducer;
-use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason, ReviewDisposition, SaturationResolutionCommand, CommittedSealReceipt, CommittedRotationReceipt, ResolutionStatus, ActivationDisposition, MaintenanceHoldCommand, MaintenanceHoldStatus, MaintenanceDisposition, GapSealCommand, SealDisposition, ReplayIntentStatus, ReviewedRotation, RotationRecoveryStatus, ActivationStatus};
+use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason, ReviewDisposition, SaturationResolutionCommand, CommittedSealReceipt, CommittedRotationReceipt, ResolutionStatus, ActivationDisposition, MaintenanceHoldCommand, MaintenanceHoldStatus, MaintenanceDisposition, GapSealCommand, GapRangeSealCommand, SealDisposition, ReplayIntentStatus, ReviewedRotation, RotationRecoveryStatus, ActivationStatus};
 use async_nats::{Client, Request};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use r_suite_messaging::{Application, EventEnvelope, EventScope};
@@ -203,6 +203,28 @@ pub enum GapRetirementReadiness {
     DurableBlocker,
     BrokerNotDrained,
     EvidenceReady { generation:u64,cursor:u64,source_high:u64,missing_advisory:u64 },
+}
+
+/// Read-only readiness for a separate, explicitly bounded range seal.
+/// A retained suffix is never eligible for all-missing retirement.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum GapRangeRetirementReadiness {
+    HoldRequired,
+    DurableBlocker,
+    RetainedAdvisories,
+    BrokerNotDrained,
+    EvidenceReady { generation:u64,cursor:u64,source_high:u64,missing_advisory_high:u64 },
+}
+
+fn validate_gap_range_command(command:GapRangeSealCommand)->Result<(),RecoveryError> {
+    let seal=command.seal;
+    if seal.review_id==[0;16] || seal.fence_id==[0;16] || seal.hold.hold_id==[0;16]
+        || seal.hold.generation==0 || seal.hold.generation>=i64::MAX as u64
+        || command.missing_advisory_high>i64::MAX as u64
+        || !matches!(command.missing_advisory_high.checked_sub(seal.cursor),Some(2..=32)) {
+        return Err(RecoveryError::Inbox(InboxError::InvalidTerminalDecision));
+    }
+    Ok(())
 }
 
 /// A new committed seal or a read-only observation of the exact prior commit.
@@ -675,6 +697,86 @@ impl ScopedRecovery {
         Ok(GapRetirementReadiness::EvidenceReady{generation,cursor:blockers.cursor,source_high,missing_advisory})
     }
 
+    /// Observe an exact explicitly requested interval under the current
+    /// active maintenance hold. Every allocated position must be absent.
+    /// No scan result is accepted as caller-supplied authorization.
+    pub async fn inspect_gap_range_retirement(&self,repo:&InboxRepository,pool:&PgPool,
+        command:GapRangeSealCommand)->Result<GapRangeRetirementReadiness,RecoveryError>
+    {
+        if repo.consumer()!="identity" { return Err(RecoveryError::InvalidEvidence); }
+        if repo.scope()!=self.scope { return Err(RecoveryError::Inbox(InboxError::ScopeMismatch)); }
+        validate_gap_range_command(command)?;
+        let seal=command.seal;
+        let blockers=repo.inspect_admission_blockers(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?;
+        if blockers.generation!=seal.hold.generation || blockers.cursor!=seal.cursor {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        let hold=repo.inspect_maintenance_hold(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?;
+        if !matches!(&hold,MaintenanceHoldStatus::Held{generation,hold_id,..}
+            if *generation==seal.hold.generation && *hold_id==command_uuid(&seal.hold.hold_id)) {
+            return Ok(GapRangeRetirementReadiness::HoldRequired);
+        }
+        if blockers.sealed || blockers.activation_pending || blockers.pending_reservation || !blockers.incident_latched {
+            return Ok(GapRangeRetirementReadiness::DurableBlocker);
+        }
+        let incident=self.inspect_incidents(repo,pool).await?;
+        if incident.generation!=blockers.generation || incident.current_cursor!=blockers.cursor
+            || incident.incidents.len()!=1 || incident.incidents[0].reason!=IncidentReason::Gap {
+            return Ok(GapRangeRetirementReadiness::DurableBlocker);
+        }
+        let suffix=self.inspect_gap_suffix(repo,pool).await?;
+        if suffix.generation!=blockers.generation || suffix.cursor!=blockers.cursor
+            || suffix.high!=command.missing_advisory_high {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        if suffix.entries.iter().any(|entry|matches!(entry,GapSuffixEntry::Retained{..})) {
+            return Ok(GapRangeRetirementReadiness::RetainedAdvisories);
+        }
+        let review=self.revalidate_gap_review(repo,pool,seal.review_id).await?;
+        let GapReview::TerminalEvidenceComplete{generation,missing_advisory,advisory_high,source_high}=review else {
+            return Err(RecoveryError::InvalidEvidence);
+        };
+        let drain=self.inspect_drain().await?;
+        if generation!=blockers.generation || missing_advisory.checked_sub(1)!=Some(blockers.cursor)
+            || advisory_high!=suffix.high || drain.advisory_high!=suffix.high || drain.source_high!=source_high {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        if self.inspect_gap_suffix(repo,pool).await?!=suffix
+            || self.revalidate_gap_review(repo,pool,seal.review_id).await?!=review
+            || self.inspect_drain().await?!=drain
+            || self.inspect_incidents(repo,pool).await?!=incident
+            || repo.inspect_admission_blockers(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?!=blockers
+            || repo.inspect_maintenance_hold(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?!=hold {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        if !drain.is_drained() { return Ok(GapRangeRetirementReadiness::BrokerNotDrained); }
+        Ok(GapRangeRetirementReadiness::EvidenceReady{generation,cursor:blockers.cursor,source_high,
+            missing_advisory_high:suffix.high})
+    }
+
+    /// Explicit range-only seal. A new mutation requires independent
+    /// external producer/topology fencing through commit and repeated
+    /// fresh broker observations. An exact duplicate is database-only.
+    pub async fn resolve_reviewed_gap_range(&self,repo:&InboxRepository,pool:&PgPool,
+        command:GapRangeSealCommand)->Result<SealDisposition,RecoveryError>
+    {
+        if repo.consumer()!="identity" { return Err(RecoveryError::InvalidEvidence); }
+        if repo.scope()!=self.scope { return Err(RecoveryError::Inbox(InboxError::ScopeMismatch)); }
+        validate_gap_range_command(command)?;
+        if let Some(receipt)=repo.inspect_gap_resolution(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)? {
+            if !receipt.matches_command(command.seal) || receipt.missing_advisory_high!=command.missing_advisory_high {
+                return Err(RecoveryError::Inbox(InboxError::Collision));
+            }
+            return repo.resolve_gap_range_and_seal(pool,command,self.pin.values()).await.map_err(RecoveryError::Inbox);
+        }
+        let observed=self.inspect_gap_range_retirement(repo,pool,command).await?;
+        if !matches!(observed,GapRangeRetirementReadiness::EvidenceReady{..})
+            || self.inspect_gap_range_retirement(repo,pool,command).await?!=observed {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        repo.resolve_gap_range_and_seal(pool,command,self.pin.values()).await.map_err(RecoveryError::Inbox)
+    }
+
     /// Seal only the exact existing gap review under independent fencing.
     /// No missing advisory identity or synthetic journal entry is created.
     pub async fn resolve_reviewed_gap(&self,repo:&InboxRepository,pool:&PgPool,command:GapSealCommand)
@@ -688,7 +790,9 @@ impl ScopedRecovery {
             return Err(RecoveryError::Inbox(InboxError::InvalidTerminalDecision));
         }
         if let Some(receipt)=repo.inspect_gap_resolution(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)? {
-            if !receipt.matches_command(command) { return Err(RecoveryError::Inbox(InboxError::Collision)); }
+            if !receipt.matches_command(command) || receipt.missing_advisory_high!=receipt.missing_advisory {
+                return Err(RecoveryError::Inbox(InboxError::Collision));
+            }
             return repo.resolve_gap_and_seal(pool,command,self.pin.values()).await.map_err(RecoveryError::Inbox);
         }
         let request=GapRetirementCommand { hold:command.hold,review_id:command.review_id };
