@@ -1956,3 +1956,23 @@ migrations, dependencies or ACL changes are introduced. A safe policy for
 an unallocated reservation without exact retained evidence and a complete
 audited gap-resolution/retirement policy remain open. No absence-based
 cancellation or synthetic advisory is introduced.
+
+
+## Typed durable admission blockers and maintenance consistency (#276–278)
+
+InboxRepository::inspect_admission_blockers projects the generation, advisory
+cursor, sealed state, incident latch, activation hold, operator hold and pending
+reservation in one pinned database statement. A clear snapshot is not a broker
+capacity check, a reservation or authorization. Sealed generations remain
+observable; foreign pools and stale pins are refused.
+
+The candidate-only owner-readable maintenance consistency predicate requires
+every unreleased opening to match the checkpoint pointer and a non-null pointer
+to identify an unreleased opening bound to the exact current or retired
+generation. Exact named receipts (even unrelated or absent references), current
+hold inspection and Rust/Python admission diagnostics refuse contradictory
+openings instead of reporting a false clear. The Python blocker query also binds
+the requested organization in the same statement. Fixture corruption tests
+temporarily remove the pointer and restore it before normal maintenance proceeds.
+No repair, production migration, dependency change or external fence authority
+is introduced.

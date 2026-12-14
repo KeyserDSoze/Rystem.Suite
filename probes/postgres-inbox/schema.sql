@@ -1115,6 +1115,39 @@ CREATE TRIGGER maintenance_release_append_only
     BEFORE UPDATE OR DELETE OR TRUNCATE ON identity.maintenance_release
     FOR EACH STATEMENT EXECUTE FUNCTION identity.reject_recovery_review_mutation();
 
+-- One statement snapshot: every unreleased opening must be the current
+-- pointer, and a non-null pointer must have an exact unreleased opening
+-- bound to the current or a fully retired generation. No repair or grant.
+CREATE FUNCTION identity.maintenance_openings_consistent(p_org uuid,p_consumer text,p_active uuid)
+RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+    SELECT EXISTS (
+        SELECT 1 FROM identity.recovery_checkpoint c
+        JOIN r_suite.organization_identity m ON m.singleton AND m.organization_id=c.organization_id
+        WHERE c.organization_id=p_org AND c.consumer=p_consumer
+          AND c.maintenance_hold_id IS NOT DISTINCT FROM p_active
+          AND NOT EXISTS (
+            SELECT 1 FROM identity.maintenance_hold h
+            WHERE h.organization_id=c.organization_id AND h.consumer=c.consumer
+              AND h.hold_id IS DISTINCT FROM p_active
+              AND NOT EXISTS (SELECT 1 FROM identity.maintenance_release r
+                WHERE r.organization_id=h.organization_id AND r.consumer=h.consumer AND r.hold_id=h.hold_id))
+          AND (p_active IS NULL OR EXISTS (
+            SELECT 1 FROM identity.maintenance_hold h
+            WHERE h.organization_id=c.organization_id AND h.consumer=c.consumer AND h.hold_id=p_active
+              AND h.generation>0 AND h.generation<=c.generation
+              AND NOT EXISTS (SELECT 1 FROM identity.maintenance_release r
+                WHERE r.organization_id=h.organization_id AND r.consumer=h.consumer AND r.hold_id=h.hold_id)
+              AND ((h.generation=c.generation AND h.events_created=c.events_created
+                    AND h.exhaustion_created=c.exhaustion_created AND h.consumer_created=c.consumer_created)
+                OR EXISTS (SELECT 1 FROM identity.recovery_retired t
+                  WHERE t.organization_id=c.organization_id AND t.consumer=c.consumer
+                    AND t.generation=h.generation AND t.generation<c.generation
+                    AND t.events_created=h.events_created AND t.exhaustion_created=h.exhaustion_created
+                    AND t.consumer_created=h.consumer_created AND t.pruned_through=t.last_advisory))))
+    )
+$body$;
+REVOKE ALL ON FUNCTION identity.maintenance_openings_consistent(uuid,text,uuid) FROM PUBLIC;
+
 -- Owner attests an independent external barrier. Only database admission
 -- is released; no worker credential or broker state is changed.
 CREATE FUNCTION identity.release_maintenance_hold(

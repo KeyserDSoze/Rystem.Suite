@@ -221,6 +221,26 @@ pub enum AdmissionFinalization {
 
 pub type RetiredAdmission = AdmissionFinalization;
 
+/// Durable database blockers observed together for one pinned generation.
+/// Clear means only that these database flags were absent in that snapshot.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct AdmissionBlockers {
+    pub generation:u64,
+    pub cursor:u64,
+    pub sealed:bool,
+    pub incident_latched:bool,
+    pub activation_pending:bool,
+    pub maintenance_held:bool,
+    pub pending_reservation:bool,
+}
+
+impl AdmissionBlockers {
+    pub fn is_clear(&self)->bool {
+        !(self.sealed || self.incident_latched || self.activation_pending
+            || self.maintenance_held || self.pending_reservation)
+    }
+}
+
 /// Explicit operator admission hold. This identifier is not a broker fence.
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct MaintenanceHoldCommand {
@@ -726,6 +746,34 @@ impl InboxRepository {
         Ok(status)
     }
 
+    /// One pinned database snapshot, including sealed generations.
+    /// No broker observation, reservation, mutation or release authority.
+    pub async fn inspect_admission_blockers(&self,pool:&PgPool,pin:[&str;3])
+        ->Result<AdmissionBlockers,InboxError>
+    {
+        let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let row:Option<(i64,i64,bool,bool,bool,bool,bool)>=sqlx::query_as(
+            "SELECT c.generation,c.last_advisory,c.sealed,
+                EXISTS (SELECT 1 FROM identity.recovery_incident i
+                    WHERE i.organization_id=c.organization_id AND i.consumer=c.consumer AND i.generation=c.generation),
+                identity.recovery_activation_pending(c.organization_id,c.consumer,c.generation),
+                c.maintenance_hold_id IS NOT NULL,c.admission_event IS NOT NULL
+             FROM identity.recovery_checkpoint c
+             JOIN r_suite.organization_identity m ON m.singleton AND m.organization_id=c.organization_id
+             WHERE c.organization_id=$1::uuid AND c.consumer=$2
+                AND c.events_created=$3 AND c.exhaustion_created=$4 AND c.consumer_created=$5
+                AND identity.maintenance_openings_consistent(c.organization_id,c.consumer,c.maintenance_hold_id)",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(pin[0]).bind(pin[1]).bind(pin[2])
+            .fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
+        let (generation,cursor,sealed,incident_latched,activation_pending,maintenance_held,pending_reservation)=
+            row.ok_or(InboxError::TerminalConflict)?;
+        if generation<=0 || cursor<0 { return Err(InboxError::TerminalConflict); }
+        tx.commit().await.map_err(|_|InboxError::Storage)?;
+        Ok(AdmissionBlockers { generation:generation as u64,cursor:cursor as u64,sealed,
+            incident_latched,activation_pending,maintenance_held,pending_reservation })
+    }
+
     /// Database-only reconciliation of an explicit hold reference. Both
     /// opening and release must match their current or retired boundaries.
     pub async fn inspect_maintenance_receipt(&self,pool:&PgPool,hold_id:[u8;16],pin:[&str;3])
@@ -763,7 +811,8 @@ impl InboxRepository {
              LEFT JOIN identity.maintenance_release r ON r.organization_id=c.organization_id
                 AND r.consumer=c.consumer AND r.hold_id=$6::uuid
              WHERE c.organization_id=$1::uuid AND c.consumer=$2
-                AND c.events_created=$3 AND c.exhaustion_created=$4 AND c.consumer_created=$5",
+                AND c.events_created=$3 AND c.exhaustion_created=$4 AND c.consumer_created=$5
+                AND identity.maintenance_openings_consistent(c.organization_id,c.consumer,c.maintenance_hold_id)",
         ).bind(&self.organization).bind(self.consumer.as_str()).bind(pin[0]).bind(pin[1]).bind(pin[2])
             .bind(uuid(&hold_id)).fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
         let (generation,opened,released,active,opening_valid,release_valid)=row.ok_or(InboxError::TerminalConflict)?;
@@ -806,7 +855,8 @@ impl InboxRepository {
              LEFT JOIN identity.maintenance_release r ON r.organization_id=h.organization_id
                 AND r.consumer=h.consumer AND r.hold_id=h.hold_id
              WHERE c.organization_id=$1::uuid AND c.consumer=$2
-                AND c.events_created=$3 AND c.exhaustion_created=$4 AND c.consumer_created=$5",
+                AND c.events_created=$3 AND c.exhaustion_created=$4 AND c.consumer_created=$5
+                AND identity.maintenance_openings_consistent(c.organization_id,c.consumer,c.maintenance_hold_id)",
         ).bind(&self.organization).bind(self.consumer.as_str()).bind(pin[0]).bind(pin[1]).bind(pin[2])
             .fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
         let (generation,id,opened,valid)=row.ok_or(InboxError::TerminalConflict)?;
