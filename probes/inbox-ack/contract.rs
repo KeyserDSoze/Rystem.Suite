@@ -370,7 +370,7 @@ async fn real_exhaustion_discovery_to_resolution() {
 // Invoked by the real fixture across finite byte/count pressure and recovery.
 #[tokio::test]
 async fn real_advisory_saturation_latch() {
-    use recovery::{ScopedRecovery, SaturationLatch, RecoveryError};
+    use recovery::{ScopedRecovery, SaturationLatch, RecoveryError, SaturationReview};
     use repository::{IncidentDisposition, IncidentReason, IncidentObservation};
     let nats = std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
     let pg: u16 = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
@@ -393,6 +393,15 @@ async fn real_advisory_saturation_latch() {
             high_watermark: 1, disposition: IncidentDisposition::Existing }),
         _ => panic!("unexpected saturation fixture phase"),
     }
+    let review = recovery.review_saturation(&repo, &owner).await.unwrap();
+    match phase.as_str() {
+        "healthy" => assert_eq!(review, SaturationReview::NoIncident),
+        "bytes" | "count" => assert_eq!(review, SaturationReview::StillSaturated),
+        "restored" => assert_eq!(review, SaturationReview::AdvisoryNotDrained),
+        _ => unreachable!(),
+    }
+    assert_eq!(recovery.review_saturation(&repo, &other).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::ScopeMismatch));
     let final_snapshot = recovery.inspect_incidents(&repo, &owner).await.unwrap();
     assert_eq!((final_snapshot.generation, final_snapshot.current_cursor), (1, 1));
     if phase == "healthy" {
@@ -413,7 +422,7 @@ async fn real_advisory_saturation_latch() {
 // Invoked after the existing cleanup fixture has deleted a real unprocessed advisory.
 #[tokio::test]
 async fn real_advisory_gap_observation() {
-    use recovery::{ScopedRecovery, AdvisoryObservation, SourceObservation, RecoveryError, GapLatch};
+    use recovery::{ScopedRecovery, AdvisoryObservation, SourceObservation, RecoveryError, GapLatch, SaturationReview};
     use repository::{IncidentDisposition, IncidentReason, IncidentObservation};
     let nats = std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
     let pg: u16 = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
@@ -475,6 +484,12 @@ async fn real_advisory_gap_observation() {
     }]);
     assert_eq!(recovery_b.inspect_incidents(&repo_b, &other).await.unwrap(), latched);
     assert_eq!(recovery_a.inspect_incidents(&repo_a, &owner).await.unwrap(), a_snapshot);
+    assert_eq!(recovery_a.review_saturation(&repo_a, &owner).await.unwrap(),
+        SaturationReview::EvidenceComplete { generation: 1, cursor: 2, source_high: 2 });
+    assert_eq!(recovery_b.review_saturation(&repo_b, &other).await.unwrap(),
+        SaturationReview::GapPresent);
+    assert_eq!(recovery_a.inspect_incidents(&repo_a, &owner).await.unwrap(), a_snapshot);
+    assert_eq!(recovery_b.inspect_incidents(&repo_b, &other).await.unwrap(), latched);
     let pin: Vec<String> = serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_B").unwrap()).unwrap();
     let pin = [&pin[0][..], &pin[1][..], &pin[2][..]];
     assert_eq!(repo_b.incident_snapshot(&other, [pin[0], pin[1], "2026-01-01T00:00:00Z"]).await.unwrap_err(),
@@ -668,6 +683,26 @@ async fn real_admitted_producer_and_uncertain_publication_reconciliation() {
     assert_eq!(restarted.next_advisory(&repo, &owner).await.unwrap(), 1);
     let journal: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.recovery_journal").fetch_one(&owner).await.unwrap();
     assert_eq!(journal, 0);
+    assert_eq!(state(&owner).await, (0, 0));
+    // Fixture-only trusted observation: the review must never equate a
+    // healthy broker with terminal receipts for every retained event.
+    let values: Vec<String> = serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_A").unwrap()).unwrap();
+    let pin = [&values[0][..], &values[1][..], &values[2][..]];
+    repo.record_saturation_incident(&owner, 0, 0, pin).await.unwrap();
+    assert_eq!(restarted.review_saturation(&repo, &owner).await.unwrap(),
+        recovery::SaturationReview::SourceNotTerminal { sequence: 1 });
+    let incident = restarted.inspect_incidents(&repo, &owner).await.unwrap();
+    assert_eq!(incident.incidents.len(), 1);
+    // Inject a valid pending tuple only as the trusted fixture owner.
+    let third = event(a, 172);
+    sqlx::query("UPDATE identity.recovery_checkpoint SET admission_event='acacacac-acac-acac-acac-acacacacacac', admission_frame=$1, admission_sequence=3")
+        .bind(third.encode()).execute(&owner).await.unwrap();
+    assert_eq!(restarted.review_saturation(&repo, &owner).await.unwrap(),
+        recovery::SaturationReview::PendingAdmission);
+    sqlx::query("UPDATE identity.recovery_checkpoint SET admission_event=NULL, admission_frame=NULL, admission_sequence=NULL")
+        .execute(&owner).await.unwrap();
+    assert_eq!(restarted.inspect_incidents(&repo, &owner).await.unwrap(), incident);
+    assert_eq!(restarted.next_advisory(&repo, &owner).await.unwrap(), 1);
     assert_eq!(state(&owner).await, (0, 0));
 }
 
