@@ -171,6 +171,15 @@ pub enum ActivationDisposition {
     Duplicate,
 }
 
+/// Current-generation activation observation, independent of broker access.
+/// A committed audit does not establish or release an external fence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivationStatus {
+    Ordinary { generation: u64 },
+    Held { generation: u64, previous_generation: u64, review_id: String, fence_id: String },
+    Activated { generation: u64, previous_generation: u64, review_id: String, fence_id: String },
+}
+
 pub type EffectFuture<'a> = Pin<Box<dyn Future<Output = Result<(), InboxError>> + Send + 'a>>;
 
 /// A trusted caller supplies a DB-local handler and authenticated pool.
@@ -595,6 +604,60 @@ impl InboxRepository {
             generation: command.generation + 1,
             pin: [fresh[0].to_owned(), fresh[1].to_owned(), fresh[2].to_owned()],
         })
+    }
+
+    /// Inspect exact activation evidence even after publication has resumed.
+    /// No implicit mutation or broker emptiness requirement on this read.
+    pub async fn inspect_activation(&self, pool: &PgPool, pin: [&str;3])
+        -> Result<ActivationStatus, InboxError>
+    {
+        let mut tx = pool.begin().await.map_err(|_| InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let row: Option<(i64, bool, Option<i64>, Option<String>, Option<String>, bool, bool, bool)> =
+            sqlx::query_as(
+                "SELECT c.generation,c.sealed,x.generation,x.review_id::text,x.fence_id::text,
+                    coalesce(t.last_advisory=x.final_cursor AND t.pruned_through=t.last_advisory
+                      AND r.generation=t.generation AND r.review_cursor=t.last_advisory
+                      AND r.events_created=t.events_created AND r.exhaustion_created=t.exhaustion_created
+                      AND r.consumer_created=t.consumer_created
+                      AND t.events_created<>c.events_created AND t.exhaustion_created<>c.exhaustion_created
+                      AND t.consumer_created<>c.consumer_created
+                      AND x.review_id<>'00000000-0000-0000-0000-000000000000'::uuid
+                      AND x.fence_id<>'00000000-0000-0000-0000-000000000000'::uuid,false),
+                    a.generation IS NOT NULL,
+                    coalesce(a.previous_generation=x.generation AND a.review_id=x.review_id
+                      AND a.fence_id=x.fence_id AND a.events_created=c.events_created
+                      AND a.exhaustion_created=c.exhaustion_created AND a.consumer_created=c.consumer_created,false)
+                 FROM identity.recovery_checkpoint c
+                 LEFT JOIN identity.recovery_resolution x ON x.organization_id=c.organization_id
+                   AND x.consumer=c.consumer AND x.generation=c.generation-1
+                 LEFT JOIN identity.recovery_retired t ON t.organization_id=x.organization_id
+                   AND t.consumer=x.consumer AND t.generation=x.generation
+                 LEFT JOIN identity.recovery_review r ON r.organization_id=x.organization_id
+                   AND r.consumer=x.consumer AND r.review_id=x.review_id
+                 LEFT JOIN identity.recovery_activation a ON a.organization_id=c.organization_id
+                   AND a.consumer=c.consumer AND a.generation=c.generation
+                 WHERE c.organization_id=$1::uuid AND c.consumer=$2
+                   AND c.events_created=$3 AND c.exhaustion_created=$4 AND c.consumer_created=$5",
+            ).bind(&self.organization).bind(self.consumer.as_str()).bind(pin[0]).bind(pin[1]).bind(pin[2])
+                .fetch_optional(&mut *tx).await.map_err(|_| InboxError::Storage)?;
+        let (generation,sealed,previous,review,fence,valid,present,matches) =
+            row.ok_or(InboxError::TerminalConflict)?;
+        if generation <= 0 { return Err(InboxError::TerminalConflict); }
+        let status = match (previous,review,fence,present,matches) {
+            (None,None,None,false,false) => ActivationStatus::Ordinary { generation: generation as u64 },
+            (Some(previous),Some(review_id),Some(fence_id),false,false)
+                if valid && !sealed && previous > 0 && previous == generation-1 =>
+                ActivationStatus::Held { generation: generation as u64, previous_generation: previous as u64,
+                    review_id, fence_id },
+            (Some(previous),Some(review_id),Some(fence_id),true,true)
+                if valid && previous > 0 && previous == generation-1 =>
+                ActivationStatus::Activated { generation: generation as u64, previous_generation: previous as u64,
+                    review_id, fence_id },
+            _ => return Err(InboxError::TerminalConflict),
+        };
+        tx.commit().await.map_err(|_| InboxError::Storage)?;
+        Ok(status)
     }
 
     /// Scoped database-only observation; the reservation routine rechecks
