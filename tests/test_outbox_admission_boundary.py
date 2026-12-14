@@ -39,3 +39,15 @@ class OutboxAdmissionBoundary(unittest.TestCase):
         for check in checks:
             offset = body.index(check, offset) + len(check)
         self.assertIn("'unproven'", body)
+
+    def test_one_shot_relay_never_retries_or_releases(self):
+        source = (ROOT / "probes/inbox-ack/recovery.rs").read_text(encoding="utf-8")
+        body = source.split("pub async fn publish_outbox_once(", 1)[1]
+        body = body.split("\n    }", 1)[0]
+        checks = ("self.reserve_outbox_publication(", "self.verify_incarnation()",
+                  "producer.publish_expected(", "self.reconcile_publication(",
+                  "inspect_admission_evidence(", "complete_discovered_admission(")
+        offsets = [body.index(check) for check in checks]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertEqual(body.count("producer.publish_expected("), 1)
+        self.assertNotRegex(body, r"\b(loop|while|release|cancel_fenced_pending)\b")

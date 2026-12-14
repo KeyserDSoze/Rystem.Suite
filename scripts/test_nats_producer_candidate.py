@@ -751,10 +751,11 @@ def outbox_admission_contract(port, fixture, pg_port, workspace, command):
         assert admin.api("STREAM.INFO")["state"]["messages"] == 0
     phase("ordinary", fresh)
     phase("cancelled", fresh)
-    assert fixture.sql(database, "SELECT count(*) FROM identity.outbox_admission_completion;") == "2"
-    assert fixture.sql(database, "SELECT count(*) FROM identity.event_outbox WHERE state='leased';") == "1"
+    phase("relay", fresh)
+    assert fixture.sql(database, "SELECT count(*) FROM identity.outbox_admission_completion;") == "3"
+    assert fixture.sql(database, "SELECT count(*) FROM identity.event_outbox WHERE state='leased';") == "2"
     with connection(port, "admin-a", "fixture-admin-a") as admin:
-        assert admin.api("STREAM.INFO")["state"]["last_seq"] == 2
+        assert admin.api("STREAM.INFO")["state"]["last_seq"] == 3
 
 
 def check_held_attribution_diagnostic(fixture, database, pin):

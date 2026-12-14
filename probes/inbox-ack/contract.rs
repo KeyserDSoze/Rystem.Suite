@@ -2309,6 +2309,38 @@ async fn real_outbox_admission_completion_recovery() {
             assert_eq!(complete_confirmed_admission(&owner,&claim,2,seq,pin).await.unwrap_err(),AdmissionCompletionError::EvidenceConflict);
             assert!(outbox.inspect_publication(&owner,&cancelled).await.unwrap().is_none());
         }
+        "relay"=>{
+            use recovery::OutboxRelayError;
+            let fresh_event=event(a,230);
+            let uncertain=event(a,229);
+            let nats=std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
+            let recovery=recovery::ScopedRecovery::new(connect(nats,"recovery-a").await,a,recovery_pin("a")).unwrap();
+            let mut producer=ScopedProducer::new(connect(nats,"producer-a").await,a);
+            let mut tx=owner.begin().await.unwrap();
+            outbox.enqueue(&mut tx,&fresh_event).await.unwrap();
+            tx.commit().await.unwrap();
+            let claim=outbox.claim(&owner,300).await.unwrap().unwrap();
+            assert_eq!(claim.envelope().encode(),fresh_event.encode());
+            assert_eq!(recovery.publish_outbox_once(&inbox,&owner,&mut producer,&claim).await.unwrap(),3);
+            let link=inspect_admission_completion(&owner,&fresh_event).await.unwrap().unwrap();
+            assert_eq!((link.lease_generation,link.admission_generation,link.source_sequence),(1,2,3));
+            assert!(matches!(recovery.publish_outbox_once(&inbox,&owner,&mut producer,&claim).await,
+                Err(OutboxRelayError::Reservation(_))));
+            let mut tx=owner.begin().await.unwrap();
+            outbox.enqueue(&mut tx,&uncertain).await.unwrap();
+            tx.commit().await.unwrap();
+            let claim=outbox.claim(&owner,300).await.unwrap().unwrap();
+            assert_eq!(claim.envelope().encode(),uncertain.encode());
+            // Wrong-scope producer denies the send. Even a failed transport
+            // result must not clear the committed reservation or retry.
+            let mut wrong=ScopedProducer::new(connect(nats,"producer-a").await,scope(3));
+            assert!(matches!(recovery.publish_outbox_once(&inbox,&owner,&mut wrong,&claim).await,
+                Err(OutboxRelayError::UncertainPublication{sequence:4,..})));
+            assert_eq!(inspect_admission_evidence(&owner,&uncertain).await.unwrap(),AdmissionEvidence::Pending);
+            assert!(outbox.inspect_publication(&owner,&uncertain).await.unwrap().is_none());
+            assert!(matches!(recovery.publish_outbox_once(&inbox,&owner,&mut producer,&claim).await,
+                Err(OutboxRelayError::Reservation(_))));
+        }
         _=>panic!("unknown outbox admission phase"),
     }
 }
