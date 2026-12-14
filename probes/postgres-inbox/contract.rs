@@ -292,6 +292,8 @@ async fn real_sealed_checkpoint_refuses_rust_cursor_and_old_evidence() {
     assert_eq!(repo.resolve_checkpointed(&owner, &original.subject(), &original.encode(), 1, 1, old).await.unwrap(), CheckpointResolution::Stored);
     sqlx::query("SELECT identity.seal_recovery_checkpoint(organization_id,'rotation-projection',1,$1,$2,$3) FROM r_suite.organization_identity")
         .bind(old[0]).bind(old[1]).bind(old[2]).execute(&owner).await.unwrap();
+    assert_eq!(repo.inspect_resolution(&owner, old).await.unwrap(),
+        repository::ResolutionStatus::SealedWithoutResolution { generation: 1, cursor: 1 });
     assert_eq!(repo.next_advisory(&owner, old).await.unwrap_err(), InboxError::TerminalConflict);
     assert_eq!(repo.resolve_checkpointed(&owner, &original.subject(), &original.encode(), 1, 1, old).await.unwrap_err(), InboxError::TerminalConflict);
     sqlx::query("SELECT identity.rotate_recovery_checkpoint(organization_id,'rotation-projection',1,$1,$2,$3,$4,$5,$6) FROM r_suite.organization_identity")
@@ -310,4 +312,61 @@ async fn real_sealed_checkpoint_refuses_rust_cursor_and_old_evidence() {
     let terminal: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.event_quarantine WHERE consumer='rotation-projection'")
         .fetch_one(&owner).await.unwrap();
     assert_eq!(terminal, 2);
+}
+
+
+#[tokio::test]
+async fn real_resolution_receipt_inspection_after_commit_and_rotation() {
+    use repository::{ResolutionStatus, CheckpointResolution, IncidentDisposition, ReviewDisposition};
+    let port = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
+    let owner = pool(port, "outbox_a", "outbox_fixture_owner", "fixture-outbox-owner").await;
+    let other = pool(port, "outbox_b", "outbox_fixture_owner", "fixture-outbox-owner").await;
+    let a = scope(2, Application::Identity);
+    let repo = InboxRepository::new(a, "rust-resolution-projection").unwrap();
+    let old = ["2026-06-01T00:00:00Z", "2026-06-01T00:00:01Z", "2026-06-01T00:00:02Z"];
+    let fresh = ["2026-07-01T00:00:00Z", "2026-07-01T00:00:01Z", "2026-07-01T00:00:02Z"];
+    assert_eq!(repo.inspect_resolution(&owner, old).await.unwrap_err(), InboxError::TerminalConflict);
+    sqlx::query("INSERT INTO identity.recovery_checkpoint(organization_id,consumer,events_created,exhaustion_created,consumer_created)
+        SELECT organization_id,'rust-resolution-projection',$1,$2,$3 FROM r_suite.organization_identity")
+        .bind(old[0]).bind(old[1]).bind(old[2]).execute(&owner).await.unwrap();
+    assert_eq!(repo.inspect_resolution(&owner, old).await.unwrap(),
+        ResolutionStatus::Unsealed { generation: 1, cursor: 0 });
+    assert_eq!(repo.inspect_resolution(&other, old).await.unwrap_err(), InboxError::ScopeMismatch);
+    assert_eq!(repo.inspect_resolution(&owner, fresh).await.unwrap_err(), InboxError::TerminalConflict);
+    let original = event(a, 220, b"reviewed");
+    assert_eq!(repo.resolve_checkpointed(&owner, &original.subject(), &original.encode(), 1, 1, old).await.unwrap(),
+        CheckpointResolution::Stored);
+    assert_eq!(repo.record_saturation_incident(&owner, 1, 1, old).await.unwrap(), IncidentDisposition::Recorded);
+    let snapshot = repo.incident_snapshot(&owner, old).await.unwrap();
+    assert_eq!(repo.record_saturation_review(&owner, [221;16], &snapshot, &[original.encode()], old).await.unwrap(),
+        ReviewDisposition::Recorded);
+    assert_eq!(repo.inspect_resolution(&owner, old).await.unwrap(),
+        ResolutionStatus::Unsealed { generation: 1, cursor: 1 });
+    // Trusted fixture owner asserts external fencing. Inspection itself
+    // neither invokes this mutation nor authorizes operational release.
+    sqlx::query("SELECT identity.resolve_saturation_and_seal(organization_id,'rust-resolution-projection',
+        'dddddddd-dddd-dddd-dddd-dddddddddddd','dededede-dede-dede-dede-dededededede',1,1,$1,$2,$3)
+        FROM r_suite.organization_identity")
+        .bind(old[0]).bind(old[1]).bind(old[2]).execute(&owner).await.unwrap();
+    let receipt = ResolutionStatus::Resolved { generation: 1, cursor: 1, source_high: 1,
+        review_id: "dddddddd-dddd-dddd-dddd-dddddddddddd".to_owned(),
+        fence_id: "dededede-dede-dede-dede-dededededede".to_owned() };
+    assert_eq!(repo.inspect_resolution(&owner, old).await.unwrap(), receipt);
+    assert_eq!(repo.inspect_resolution(&owner, old).await.unwrap(), receipt);
+    // Deliberate trusted fixture corruption, restored before rotation.
+    sqlx::query("UPDATE identity.recovery_checkpoint SET sealed=false WHERE consumer='rust-resolution-projection'")
+        .execute(&owner).await.unwrap();
+    assert_eq!(repo.inspect_resolution(&owner, old).await.unwrap_err(), InboxError::TerminalConflict);
+    sqlx::query("UPDATE identity.recovery_checkpoint SET sealed=true WHERE consumer='rust-resolution-projection'")
+        .execute(&owner).await.unwrap();
+    sqlx::query("SELECT identity.rotate_recovery_checkpoint(organization_id,'rust-resolution-projection',1,$1,$2,$3,$4,$5,$6)
+        FROM r_suite.organization_identity")
+        .bind(old[0]).bind(old[1]).bind(old[2]).bind(fresh[0]).bind(fresh[1]).bind(fresh[2])
+        .execute(&owner).await.unwrap();
+    assert_eq!(repo.inspect_resolution(&owner, old).await.unwrap_err(), InboxError::TerminalConflict);
+    assert_eq!(repo.inspect_resolution(&owner, fresh).await.unwrap(),
+        ResolutionStatus::Unsealed { generation: 2, cursor: 0 });
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.recovery_resolution WHERE consumer='rust-resolution-projection'")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(count, 1);
 }
