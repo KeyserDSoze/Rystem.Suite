@@ -794,6 +794,10 @@ async fn real_admission_cancellation_fences_late_publish() {
     let pending = event(b, 181);
     let occupied = event(b, 182);
     let next = event(b, 183);
+    let raw: Vec<String> = serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_B").unwrap()).unwrap();
+    let pin = [&raw[0][..],&raw[1][..],&raw[2][..]];
+    assert_eq!(repo.inspect_admission_cancellation(&owner,&pending,1,1,pin).await.unwrap(),None);
+    assert_eq!(repo.inspect_admission_cancellation(&other,&pending,1,1,pin).await.unwrap_err(),InboxError::ScopeMismatch);
     assert_eq!(recovery.cancel_fenced_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::TerminalConflict));
     assert_eq!(recovery.reserve_publication(&repo, &owner, &pending).await.unwrap(), 1);
     assert_eq!(recovery.cancel_fenced_pending(&repo, &other).await.unwrap_err(), RecoveryError::Inbox(InboxError::ScopeMismatch));
@@ -819,12 +823,24 @@ async fn real_admission_cancellation_fences_late_publish() {
         "SELECT source_sequence,pending_frame,occupied_frame FROM identity.admission_cancellation")
         .fetch_one(&owner).await.unwrap();
     assert_eq!(audit, (1, pending.encode(), occupied.encode()));
+    let receipt=repo.inspect_admission_cancellation(&owner,&pending,1,1,pin).await.unwrap().unwrap();
+    assert_eq!(receipt.generation(),1);
+    assert_eq!(receipt.sequence(),1);
+    assert_eq!(receipt.occupant().encode(),occupied.encode());
+    assert_eq!(repo.inspect_admission_cancellation(&owner,&occupied,1,1,pin).await.unwrap_err(),InboxError::Collision);
+    assert_eq!(repo.inspect_admission_cancellation(&owner,&pending,2,1,pin).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.inspect_admission_cancellation(&owner,&pending,1,1,[pin[0],pin[1],"2026-01-01T00:00:00Z"]).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.inspect_admission_cancellation(&owner,&pending,1,0,pin).await.unwrap_err(),InboxError::InvalidTerminalDecision);
+    assert!(!repo.inspect_admission_confirmation(&owner,&pending,1,1,pin).await.unwrap());
     assert_eq!(recovery.cancel_fenced_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::TerminalConflict));
     assert_eq!(recovery.publish_admitted(&repo, &owner, &mut producer, &next).await.unwrap(), 2);
     assert!(producer.publish_expected(&pending, 1).await.is_err());
     let durable: (i64, bool) = sqlx::query_as("SELECT admission_floor, admission_event IS NULL FROM identity.recovery_checkpoint")
         .fetch_one(&owner).await.unwrap();
     assert_eq!(durable, (2, true));
+    assert!(repo.inspect_admission_confirmation(&owner,&next,1,2,pin).await.unwrap());
+    assert!(repo.inspect_admission_cancellation(&owner,&next,1,2,pin).await.unwrap().is_none());
+    assert_eq!(repo.inspect_admission_cancellation(&owner,&pending,1,1,pin).await.unwrap().unwrap().occupant().encode(),occupied.encode());
     assert_eq!(state(&owner).await, (0, 0));
 }
 
