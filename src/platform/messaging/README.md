@@ -1543,3 +1543,32 @@ rotate or synthesize an advisory. PostgreSQL cannot independently attest
 the broker range or external maintenance fence. A later explicit
 resolution must revalidate both the receipt and independently fenced
 broker state; no production schema, ACL or dependencies are changed.
+
+## Audited saturation resolution and atomic generation seal (#247)
+
+The isolated owner-only SQL routine identity.resolve_saturation_and_seal
+accepts an exact recorded review UUID and a nonzero external maintenance
+fence reference. The trusted operator must independently establish and
+maintain producer/consumer and topology fencing, verify current retained
+broker evidence and drain, and keep that fence through the transaction.
+The UUID is only an attestation reference, not proof of those conditions.
+No Rust release adapter or automatic operational workflow is exposed.
+
+Under the checkpoint row lock, the routine rechecks generation, pin,
+cursor, absence of pending admission and gap, exact original saturation
+observation (including timestamp), the reviewed source range against
+the admission floor, and each persisted terminal outcome. It appends a
+resolution audit linked to the immutable review, removes only the
+active saturation latch and calls the existing journal-checked seal in
+the same transaction. Failure rolls back all three operations. Admission
+cannot reopen between latch removal and sealing; an explicit fresh
+topology rotation remains a separate trusted operation.
+
+Identical retries against the same sealed generation return Duplicate;
+conflicting review/fence references or stale generation are refused.
+Original review and terminal receipts survive rotation. The audit
+rejects ordinary UPDATE, DELETE and TRUNCATE under the trusted owner
+boundary, not administrator schema changes. The independent SQL contract
+covers rollback, drift, privilege, gap/pending denial, replay, producer
+fence and explicit rotation. No production migration, ACL or dependency
+changes.
