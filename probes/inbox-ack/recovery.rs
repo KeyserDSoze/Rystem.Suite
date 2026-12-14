@@ -202,6 +202,20 @@ pub enum HeldPendingAction {
     FinalizedWithoutIntent,
 }
 
+/// The dispatcher deliberately has no send, release, or diagnostic action.
+pub enum HeldFinalizationStep<'a> {
+    Confirm,
+    Cancel { occupied:&'a EventEnvelope },
+}
+
+/// Exact attributed finalization observed after an explicitly selected step.
+/// This does not claim that a concurrent trusted operation did not commit it.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum HeldFinalizationOutcome {
+    Confirmed { sequence:u64 },
+    Cancelled { sequence:u64 },
+}
+
 /// Historical evidence only; none of these states authorizes an action.
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum RetiredHeldOutcome {
@@ -2330,6 +2344,41 @@ impl ScopedRecovery {
             _=>confirmed,
         };
         Ok((receipt,intent,attributed))
+    }
+
+    /// Execute only the selected non-sending action while its current plan
+    /// matches. External producer/topology serialization is still required.
+    /// Finalized plans are observations, not executable steps.
+    pub async fn execute_held_finalization_step(&self,repo:&InboxRepository,pool:&PgPool,
+        event:&EventEnvelope,command:PendingReplayCommand,step:HeldFinalizationStep<'_>)
+        ->Result<HeldFinalizationOutcome,RecoveryError>
+    {
+        let expected=match &step {
+            HeldFinalizationStep::Confirm=>HeldPendingAction::ConfirmRetained,
+            HeldFinalizationStep::Cancel{..}=>HeldPendingAction::DistinctOccupantReviewRequired,
+        };
+        if self.inspect_held_pending_plan(repo,pool,event,command).await?!=expected {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        let pin=self.pin.values();
+        match step {
+            HeldFinalizationStep::Confirm=>{
+                let sequence=self.confirm_held_pending(repo,pool,event,command).await?;
+                if sequence!=command.sequence || !repo.inspect_held_admission_confirmation(
+                    pool,event,command.hold,sequence,pin).await.map_err(RecoveryError::Inbox)? {
+                    return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+                }
+                Ok(HeldFinalizationOutcome::Confirmed{sequence})
+            }
+            HeldFinalizationStep::Cancel{occupied}=>{
+                let sequence=self.cancel_held_pending(repo,pool,event,command,occupied).await?;
+                if sequence!=command.sequence || !repo.inspect_held_admission_cancellation(
+                    pool,event,command.hold,sequence,occupied,pin).await.map_err(RecoveryError::Inbox)? {
+                    return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+                }
+                Ok(HeldFinalizationOutcome::Cancelled{sequence})
+            }
+        }
     }
 
     /// Confirmation-only explicit recovery under the named hold. The

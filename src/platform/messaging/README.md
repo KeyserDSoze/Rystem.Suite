@@ -2597,3 +2597,14 @@ two bounded live held diagnostics and a final receipt reread. Missing or
 stale evidence, a now-retained message, a retired generation or an invalid
 reference cannot pass. It never writes a replacement audit or authorizes
 an action; a matching observation is not an external broker fence.
+
+## Explicit held finalization dispatcher (#345)
+
+The closed step type supports only confirmation of an exact retained event
+or cancellation against an independently reviewed exact occupant. The
+current planner must match the selected step before delegating the strict
+operation; the returned sequence and durable explicit attribution are
+then verified. Already-finalized plans are not executable steps, although
+separate exact read-only recovery remains available. No producer capability,
+retry, implicit release or action chaining is introduced. External
+producer/topology serialization remains required through the commit.
