@@ -203,8 +203,9 @@ pub struct RelayRunReport {
     pub metrics:RelayMetrics,
 }
 
-/// Single-use local supervision. Started without a report means the
-/// invocation may have been abandoned; it cannot be automatically rearmed.
+/// Single-use local supervision bound to a reviewed broker incarnation.
+/// Started without a report means the invocation may have been abandoned;
+/// it cannot be automatically rearmed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelaySupervisorState {
     Ready,
@@ -215,31 +216,36 @@ pub enum RelaySupervisorState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelaySupervisorError {
     ScopeMismatch,
+    IncarnationMismatch,
     AlreadyStarted,
 }
 
 pub struct RelaySupervisor {
     scope:EventScope,
+    pin:Incarnation,
     config:RelayRunConfig,
     state:RelaySupervisorState,
 }
 
 impl RelaySupervisor {
-    pub fn new(scope:EventScope,config:RelayRunConfig)->Result<Self,RelaySupervisorError> {
+    pub fn new(scope:EventScope,pin:Incarnation,config:RelayRunConfig)->Result<Self,RelaySupervisorError> {
         if scope.application()!=Application::Identity {
             return Err(RelaySupervisorError::ScopeMismatch);
         }
-        Ok(Self{scope,config,state:RelaySupervisorState::Ready})
+        Ok(Self{scope,pin,config,state:RelaySupervisorState::Ready})
     }
 
     pub fn state(&self)->RelaySupervisorState { self.state }
 
-    pub(crate) async fn run<F>(&mut self,scope:EventScope,
+    pub(crate) async fn run<F>(&mut self,scope:EventScope,pin:&Incarnation,
         stop:tokio::sync::watch::Receiver<bool>,tick:F,
     )->Result<RelayRunReport,RelaySupervisorError>
     where F:std::ops::AsyncFnMut()->Result<RelayTick,RelayTickError> {
         if scope!=self.scope {
             return Err(RelaySupervisorError::ScopeMismatch);
+        }
+        if pin!=&self.pin {
+            return Err(RelaySupervisorError::IncarnationMismatch);
         }
         if self.state!=RelaySupervisorState::Ready {
             return Err(RelaySupervisorError::AlreadyStarted);
@@ -2436,7 +2442,7 @@ impl ScopedRecovery {
             return Err(RelaySupervisorError::ScopeMismatch);
         }
         let seconds=supervisor.config.lease_seconds;
-        supervisor.run(self.scope,stop,async || {
+        supervisor.run(self.scope,&self.pin,stop,async || {
             self.relay_tick(outbox,repo,pool,producer,seconds).await
         }).await
     }

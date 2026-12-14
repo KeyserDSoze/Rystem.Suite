@@ -2910,3 +2910,17 @@ error must not create durable uncertainty. A matching configured scope is not
 proof of broker credentials, connection health or authorization: a genuinely
 unconfirmed send after reservation still leaves the pending reservation intact.
 No automatic release, retry, production enrollment or privilege change.
+
+## Pinned relay supervisor (#374)
+
+The local single-use supervisor now owns the explicitly reviewed incarnation
+of the source stream, advisory stream and consumer, in addition to the Identity
+scope and run configuration. All three components must match the recovery
+adapter before the supervisor enters Started or invokes any tick, including
+when database-only recovery would otherwise be eligible. A mismatch returns
+IncarnationMismatch without consuming the Ready state. Correcting a wiring
+error before starting is not a restart. Finished and abandoned sessions remain
+single-use. Matching configured pins is not a live topology observation,
+credential proof or durable process fence. Authoritative database and broker
+checks and standalone database-only recovery retain their existing semantics.
+No runtime enrollment, automatic restart or privilege change.
