@@ -2983,3 +2983,20 @@ not payloads. Treat the result as restricted diagnostic data, not a restart
 capability, audit receipt or proof that pending sends cannot occur. Explicit
 fencing and authoritative reconciliation are still required. No runtime
 integration, grants or schema changes.
+
+## Explicit post-session pending evidence (#379)
+
+`inspect_relay_post_session_evidence` optionally enriches the existing
+read-only database review. When the pinned blockers show no pending
+reservation, it returns `pending: None` without inspecting the broker;
+this is not evidence that a previous publication never occurred. When a
+reservation exists, the method uses the pinned pending terminal inspection
+to observe the reserved sequence, retained source position and durable
+terminal outcome. It compares the reserved frame and sequence and the
+bounded database review before and after the broker observation. A detected
+change or inconsistent idle observation fails closed; broker/evidence
+failure is reported explicitly as PendingEvidence. The original database-only
+review remains available even when NATS cannot be queried. The result is
+restricted diagnostic data, not an atomic snapshot, fencing proof, confirmation
+receipt or permission to restart, resend, cancel or complete an event. No
+schema, privilege, deployment or runtime integration changes.

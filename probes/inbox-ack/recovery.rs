@@ -254,6 +254,14 @@ pub struct RelayPostSessionReview {
     pub backlog:crate::outbox_completion::BacklogPage,
 }
 
+/// Explicit enrichment of the database review. None means the pinned
+/// database showed no pending reservation; the broker was not consulted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayPostSessionEvidence {
+    pub database:RelayPostSessionReview,
+    pub pending:Option<PendingTerminalObservation>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayPostSessionError {
     ScopeMismatch,
@@ -262,6 +270,7 @@ pub enum RelayPostSessionError {
     InvalidLimit,
     Database(InboxError),
     Backlog(crate::outbox_completion::AdmissionCompletionError),
+    PendingEvidence(RecoveryError),
     ObservationChanged,
 }
 
@@ -2532,6 +2541,43 @@ impl ScopedRecovery {
             return Err(RelayPostSessionError::ObservationChanged);
         }
         Ok(RelayPostSessionReview{outcome,blockers:second,backlog})
+    }
+
+    /// Explicitly enrich a post-session review with retained broker and
+    /// terminal evidence only when the pinned database reports a reservation.
+    /// No atomic cross-system snapshot or authority to act follows.
+    pub async fn inspect_relay_post_session_evidence(&self,
+        outbox:&crate::outbox_repository::OutboxRepository,repo:&InboxRepository,pool:&PgPool,
+        supervisor:&RelaySupervisor,limit:i32,
+    )->Result<RelayPostSessionEvidence,RelayPostSessionError> {
+        let first=self.inspect_relay_post_session(outbox,repo,pool,supervisor,limit).await?;
+        if !first.blockers.pending_reservation {
+            return Ok(RelayPostSessionEvidence{database:first,pending:None});
+        }
+        let Some((frame,sequence))=repo.load_pending_admission(pool,self.pin.values()).await
+            .map_err(RelayPostSessionError::Database)? else {
+                return Err(RelayPostSessionError::ObservationChanged);
+            };
+        let pending=self.inspect_pending_terminal(repo,pool).await
+            .map_err(RelayPostSessionError::PendingEvidence)?;
+        let observed=match pending {
+            PendingTerminalObservation::Pending{position,..}=>match position {
+                PendingSequenceStatus::Unallocated{sequence,..} |
+                PendingSequenceStatus::AllocatedMissing{sequence,..} |
+                PendingSequenceStatus::ExactRetainedPublication{sequence,..} |
+                PendingSequenceStatus::DistinctRetainedOccupant{sequence,..}=>sequence,
+                PendingSequenceStatus::Idle=>return Err(RelayPostSessionError::ObservationChanged),
+            },
+            PendingTerminalObservation::Idle=>return Err(RelayPostSessionError::ObservationChanged),
+        };
+        let second=self.inspect_relay_post_session(outbox,repo,pool,supervisor,limit).await?;
+        let after=repo.load_pending_admission(pool,self.pin.values()).await
+            .map_err(RelayPostSessionError::Database)?;
+        if first!=second || observed!=sequence ||
+            !matches!(after,Some((ref current,seq)) if seq==sequence && current.encode()==frame.encode()) {
+            return Err(RelayPostSessionError::ObservationChanged);
+        }
+        Ok(RelayPostSessionEvidence{database:second,pending:Some(pending)})
     }
 
     /// Run one explicitly bounded session for this scoped candidate.
