@@ -116,6 +116,34 @@ pub enum GapReview {
     },
 }
 
+/// Exact operator replay reference; no caller-supplied replacement frame.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct PendingReplayCommand {
+    pub hold:MaintenanceHoldCommand,
+    pub sequence:u64,
+    pub event_id:[u8;16],
+}
+
+/// Diagnostic only. The independently enforced producer/topology barrier
+/// remains required before an explicit replay.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct PendingReplayReady { pub generation:u64,pub sequence:u64 }
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct GapRetirementCommand {
+    pub hold:MaintenanceHoldCommand,
+    pub review_id:[u8;16],
+}
+
+/// Conservative readiness only; no seal, synthetic advisory or clearance.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum GapRetirementReadiness {
+    HoldRequired,
+    DurableBlocker,
+    BrokerNotDrained,
+    EvidenceReady { generation:u64,cursor:u64,source_high:u64,missing_advisory:u64 },
+}
+
 /// A new committed seal or a read-only observation of the exact prior commit.
 /// Neither variant is an operational rotation or publication authorization.
 #[derive(Debug)]
@@ -155,6 +183,12 @@ impl DrainSnapshot {
         self.source_messages == self.source_high && self.advisory_messages == 0
             && self.pending == 0 && self.ack_pending == 0 && self.waiting == 0
             && self.delivered == self.source_high && self.ack_floor == self.source_high
+    }
+
+    /// Only one allocated missing advisory after the original cursor is
+    /// eligible. A later retained suffix needs a separate policy.
+    pub fn is_gap_retirement_drained(&self,cursor:u64)->bool {
+        self.is_drained() && cursor.checked_add(1)==Some(self.advisory_high)
     }
 }
 
@@ -475,6 +509,56 @@ impl ScopedRecovery {
             generation: incident.generation, missing_advisory: advisory_sequence,
             advisory_high: high_watermark, source_high: scan.high,
         })
+    }
+
+    /// Evaluate an exact stored gap review under the current operator hold.
+    /// The external barrier is independent; this never changes durable state.
+    pub async fn inspect_gap_retirement(&self,repo:&InboxRepository,pool:&PgPool,command:GapRetirementCommand)
+        ->Result<GapRetirementReadiness,RecoveryError>
+    {
+        if repo.consumer()!="identity" { return Err(RecoveryError::InvalidEvidence); }
+        if repo.scope()!=self.scope { return Err(RecoveryError::Inbox(InboxError::ScopeMismatch)); }
+        if command.review_id==[0;16] || command.hold.hold_id==[0;16] || command.hold.generation==0 {
+            return Err(RecoveryError::Inbox(InboxError::InvalidTerminalDecision));
+        }
+        let blockers=repo.inspect_admission_blockers(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?;
+        if blockers.generation!=command.hold.generation {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        let hold=repo.inspect_maintenance_hold(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?;
+        if !matches!(&hold,MaintenanceHoldStatus::Held{generation,hold_id,..}
+            if *generation==command.hold.generation && *hold_id==command_uuid(&command.hold.hold_id))
+        {
+            return Ok(GapRetirementReadiness::HoldRequired);
+        }
+        if blockers.sealed || blockers.activation_pending || blockers.pending_reservation || !blockers.incident_latched {
+            return Ok(GapRetirementReadiness::DurableBlocker);
+        }
+        let incident=self.inspect_incidents(repo,pool).await?;
+        if incident.generation!=blockers.generation || incident.current_cursor!=blockers.cursor
+            || incident.incidents.len()!=1 || incident.incidents[0].reason!=IncidentReason::Gap {
+            return Ok(GapRetirementReadiness::DurableBlocker);
+        }
+        let review=self.revalidate_gap_review(repo,pool,command.review_id).await?;
+        let GapReview::TerminalEvidenceComplete{generation,missing_advisory,advisory_high,source_high}=review else {
+            return Err(RecoveryError::InvalidEvidence);
+        };
+        let drain=self.inspect_drain().await?;
+        if generation!=blockers.generation || missing_advisory.checked_sub(1)!=Some(blockers.cursor)
+            || drain.source_high!=source_high || drain.advisory_high!=advisory_high {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        if self.revalidate_gap_review(repo,pool,command.review_id).await?!=review
+            || self.inspect_drain().await?!=drain
+            || self.inspect_incidents(repo,pool).await?!=incident
+            || repo.inspect_admission_blockers(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?!=blockers
+            || repo.inspect_maintenance_hold(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?!=hold {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        if !drain.is_gap_retirement_drained(blockers.cursor) {
+            return Ok(GapRetirementReadiness::BrokerNotDrained);
+        }
+        Ok(GapRetirementReadiness::EvidenceReady{generation,cursor:blockers.cursor,source_high,missing_advisory})
     }
 
     /// Persist the exact current bounded terminal evidence. A review does
@@ -990,7 +1074,18 @@ impl ScopedRecovery {
         if envelope.scope() != self.scope || repo.consumer() != "identity" {
             return Err(RecoveryError::InvalidEvidence);
         }
+        if repo.scope()!=self.scope { return Err(RecoveryError::Inbox(InboxError::ScopeMismatch)); }
         let cursor = self.next_advisory(repo, pool).await? - 1;
+        let (high,count,slots,budget)=self.publication_capacity(cursor,envelope).await?;
+        repo.reserve_admission(pool, envelope, cursor as i64, high, count, slots, budget, self.pin.values())
+            .await.map_err(RecoveryError::Inbox)
+    }
+
+    /// Shared conservative capacity check for new reservations and explicit
+    /// replay of the exact already reserved frame.
+    async fn publication_capacity(&self,cursor:u64,envelope:&EventEnvelope)
+        ->Result<(i64,i64,i64,i64),RecoveryError>
+    {
         let (events, exhaustion) = self.topology().await?;
         let source = &events["config"];
         let advisory = &exhaustion["config"];
@@ -1031,8 +1126,70 @@ impl ScopedRecovery {
         {
             return Err(RecoveryError::InvalidEvidence);
         }
-        repo.reserve_admission(pool, envelope, cursor as i64, high, count, slots, budget, self.pin.values())
-            .await.map_err(RecoveryError::Inbox)
+        Ok((high,count,slots,budget))
+    }
+
+    /// Read-only, exact operator preflight. No reservation or broker mutation.
+    pub async fn preflight_pending_replay(&self,repo:&InboxRepository,pool:&PgPool,command:PendingReplayCommand)
+        ->Result<PendingReplayReady,RecoveryError>
+    {
+        self.pending_replay_evidence(repo,pool,command).await?;
+        Ok(PendingReplayReady{generation:command.hold.generation,sequence:command.sequence})
+    }
+
+    async fn pending_replay_evidence(&self,repo:&InboxRepository,pool:&PgPool,command:PendingReplayCommand)
+        ->Result<EventEnvelope,RecoveryError>
+    {
+        if repo.consumer()!="identity" { return Err(RecoveryError::InvalidEvidence); }
+        if repo.scope()!=self.scope { return Err(RecoveryError::Inbox(InboxError::ScopeMismatch)); }
+        if command.hold.hold_id==[0;16] || command.event_id==[0;16] || command.hold.generation==0
+            || command.sequence==0 || command.sequence>i64::MAX as u64 {
+            return Err(RecoveryError::Inbox(InboxError::InvalidTerminalDecision));
+        }
+        let blockers=repo.inspect_admission_blockers(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?;
+        let hold=repo.inspect_maintenance_hold(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?;
+        if blockers.generation!=command.hold.generation || blockers.sealed || blockers.incident_latched
+            || blockers.activation_pending || !blockers.maintenance_held || !blockers.pending_reservation
+            || !matches!(&hold,MaintenanceHoldStatus::Held{generation,hold_id,..}
+                if *generation==command.hold.generation && *hold_id==command_uuid(&command.hold.hold_id))
+        {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        let (event,sequence)=repo.load_pending_admission(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?
+            .ok_or(RecoveryError::Inbox(InboxError::TerminalConflict))?;
+        if sequence!=command.sequence || event.id().as_bytes()!=&command.event_id {
+            return Err(RecoveryError::Inbox(InboxError::Collision));
+        }
+        let observation=PendingTerminalObservation::Pending {
+            position:PendingSequenceStatus::Unallocated{sequence,source_high:sequence-1},
+            terminal:TerminalOutcome::Missing,
+        };
+        if self.inspect_pending_terminal(repo,pool).await?!=observation {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        let capacity=self.publication_capacity(blockers.cursor,&event).await?;
+        if capacity.0 as u64!=sequence-1 || self.inspect_pending_terminal(repo,pool).await?!=observation
+            || self.publication_capacity(blockers.cursor,&event).await?!=capacity {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        if repo.inspect_admission_blockers(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?!=blockers
+            || repo.inspect_maintenance_hold(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?!=hold
+            || repo.pending_admission(pool,&event,self.pin.values()).await.map_err(RecoveryError::Inbox)?!=sequence {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        Ok(event)
+    }
+
+    /// Explicit same-frame replay only. The trusted operator must keep
+    /// independent exclusive producer and topology fencing through send
+    /// and confirmation. No automatic retry or absence-based cancellation.
+    pub async fn replay_held_pending(&self,repo:&InboxRepository,pool:&PgPool,producer:&mut ScopedProducer,
+        command:PendingReplayCommand)->Result<u64,RecoveryError>
+    {
+        let event=self.pending_replay_evidence(repo,pool,command).await?;
+        self.verify_incarnation().await?;
+        producer.publish_expected(&event,command.sequence).await.map_err(|_|RecoveryError::Unavailable)?;
+        self.confirm_retained_publication(repo,pool,&event,command.sequence).await
     }
 
     /// Reconcile a pending reservation against exact retained source bytes.

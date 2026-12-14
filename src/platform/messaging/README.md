@@ -1988,3 +1988,27 @@ Independent PostgreSQL regressions inject pointer loss and an additional
 unreleased opening inside rollback-only transactions. Existing pending
 publication confirmation remains available; this is not automatic repair
 or proof of external worker fencing.
+
+
+## Explicit held pending replay and gap retirement preflight (#280–282)
+
+A trusted isolated operator can explicitly replay the exact durable pending
+frame only under the matching current maintenance hold, with no seal,
+incident or activation hold. The command binds generation, hold UUID,
+original event ID and reserved sequence. Read-only preflight requires a
+stable unallocated position exactly one beyond source high, a missing
+terminal receipt and repeated healthy capacity/DB observations. The same
+capacity policy is shared with new admission. No new reservation is made.
+The actual command repeats preflight, uses the original event ID and bytes
+and the reserved expected-last-sequence header, then confirms only exact
+retained evidence. Uncertain transport leaves the reservation intact;
+no automatic retry, cancellation or release occurs. The external exclusive
+producer/topology barrier must independently remain in force.
+
+Gap retirement readiness requires the exact active hold and existing
+review, one gap incident, no pending admission or activation, stable
+terminal evidence and conservative drain. Only one allocated missing
+advisory beyond the cursor with no retained advisory suffix is eligible.
+Readiness does not clear a latch, advance the cursor, create an advisory,
+seal or authorize rotation. No production dependencies, migrations or
+ACLs are changed.
