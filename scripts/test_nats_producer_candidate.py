@@ -396,6 +396,29 @@ def admitted_producer_contract(port, fixture, pg_port, workspace, command, suffi
                        cwd=workspace, check=True, timeout=120,
                        env={**os.environ, "RSUITE_RECOVERY_PIN_A": json.dumps(pin),
                             "RSUITE_NATS_FIXTURE_PORT": str(port), "RSUITE_INBOX_FIXTURE_PORT": pg_port})
+        # The isolated fixture administrator replaces all three resources
+        # only after the committed seal, with no live producer or consumer.
+        for phase in ("nonempty", "empty"):
+            with connection(port, "admin-a", "fixture-admin-a") as admin:
+                config = admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["config"]
+                assert admin.api("STREAM.DELETE")["success"]
+                assert admin.request("$JS.API.STREAM.DELETE.EXHAUSTION", b"")["success"]
+                create_stream(admin, org)
+                create_consumer(admin, org)
+                result = admin.request("$JS.API.STREAM.CREATE.EXHAUSTION", json.dumps(config).encode())
+                assert "error" not in result, result
+                fresh = [admin.api("STREAM.INFO")["created"], result["created"],
+                         admin.request("$JS.API.CONSUMER.INFO.EVENTS.IDENTITY", b"")["created"]]
+                assert all(x != y for x, y in zip(pin, fresh))
+            if phase == "nonempty":
+                with connection(port, "producer-a", "fixture-producer-a") as producer:
+                    publish(producer, org, 235, b"nonempty-fresh-fixture", 1)
+            subprocess.run([*command, "real_maintenance_rotation"],
+                           cwd=workspace, check=True, timeout=120,
+                           env={**os.environ, "RSUITE_RECOVERY_PIN_A": json.dumps(pin),
+                                "RSUITE_FRESH_PIN_A": json.dumps(fresh),
+                                "RSUITE_ROTATION_PHASE": phase,
+                                "RSUITE_NATS_FIXTURE_PORT": str(port), "RSUITE_INBOX_FIXTURE_PORT": pg_port})
 
 
 

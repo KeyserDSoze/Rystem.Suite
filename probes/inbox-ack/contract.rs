@@ -881,3 +881,58 @@ async fn real_maintenance_lifecycle() {
     assert_eq!(wrong.inspect_drain().await.unwrap_err(), RecoveryError::IncarnationMismatch);
     assert_eq!(state(&owner).await, (2, 2));
 }
+
+
+#[tokio::test]
+async fn real_maintenance_rotation() {
+    use recovery::{ScopedRecovery, RecoveryError, Incarnation};
+    use repository::{SaturationResolutionCommand, ResolutionStatus};
+    let nats = std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
+    let pg = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
+    let phase = std::env::var("RSUITE_ROTATION_PHASE").unwrap();
+    let a = scope(2);
+    let owner = pool(pg, "admission_a").await;
+    let other = pool(pg, "outbox_b").await;
+    let repo = InboxRepository::new(a, "identity").unwrap();
+    let old = ScopedRecovery::new(connect(nats, "recovery-a").await, a, recovery_pin("a")).unwrap();
+    let values: Vec<String> = serde_json::from_str(&std::env::var("RSUITE_FRESH_PIN_A").unwrap()).unwrap();
+    let fresh_pin = Incarnation::new(&values[0], &values[1], &values[2]).unwrap();
+    let fresh = ScopedRecovery::new(connect(nats, "recovery-a").await, a, fresh_pin).unwrap();
+    let command = SaturationResolutionCommand { review_id: [231;16],
+        fence_id: [232;16], generation: 1, cursor: 0 };
+    assert_eq!(old.rotate_resolved_generation(&old, &repo, &owner, command).await.unwrap_err(),
+        RecoveryError::IncarnationMismatch);
+    assert_eq!(old.rotate_resolved_generation(&fresh, &repo, &other, command).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::ScopeMismatch));
+    assert_eq!(old.rotate_resolved_generation(&fresh, &repo, &owner,
+        SaturationResolutionCommand { fence_id: [233;16], ..command }).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::Collision));
+    assert_eq!(fresh.next_advisory(&repo, &owner).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::TerminalConflict));
+    if phase == "nonempty" {
+        assert_eq!(old.rotate_resolved_generation(&fresh, &repo, &owner, command).await.unwrap_err(),
+            RecoveryError::InvalidEvidence);
+        return;
+    }
+    assert_eq!(phase, "empty");
+    let receipt = old.rotate_resolved_generation(&fresh, &repo, &owner, command).await.unwrap();
+    assert_eq!(receipt.scope(), a);
+    assert_eq!(receipt.consumer(), "identity");
+    assert_eq!(receipt.generation(), 2);
+    assert_eq!(receipt.pin(), [&values[0][..], &values[1][..], &values[2][..]]);
+    assert_eq!(fresh.next_advisory(&repo, &owner).await.unwrap(), 1);
+    assert_eq!(repo.inspect_resolution(&owner, receipt.pin()).await.unwrap(),
+        ResolutionStatus::Unsealed { generation: 2, cursor: 0 });
+    assert_eq!(old.rotate_resolved_generation(&fresh, &repo, &owner, command).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::TerminalConflict));
+    let history: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM identity.recovery_resolution),
+                (SELECT count(*) FROM identity.recovery_review),
+                (SELECT count(*) FROM identity.recovery_retired)")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(history, (1, 1, 1));
+    assert_eq!(state(&owner).await, (2, 2));
+    // Fixture operator explicitly releases its external fence only now.
+    let mut producer = ScopedProducer::new(connect(nats, "producer-a").await, a);
+    assert_eq!(fresh.publish_admitted(&repo, &owner, &mut producer, &event(a, 234)).await.unwrap(), 1);
+}
