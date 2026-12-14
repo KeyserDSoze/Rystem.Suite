@@ -1097,6 +1097,96 @@ END;
 $body$;
 REVOKE ALL ON FUNCTION identity.open_maintenance_hold(uuid,text,uuid,bigint,text,text,text) FROM PUBLIC;
 
+CREATE TABLE identity.maintenance_release (
+    organization_id uuid NOT NULL,
+    consumer text COLLATE "C" NOT NULL,
+    hold_id uuid NOT NULL,
+    generation bigint NOT NULL CHECK (generation>0),
+    events_created text NOT NULL,
+    exhaustion_created text NOT NULL,
+    consumer_created text NOT NULL,
+    released_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (organization_id,consumer,hold_id),
+    FOREIGN KEY (organization_id,consumer,hold_id)
+        REFERENCES identity.maintenance_hold(organization_id,consumer,hold_id)
+);
+REVOKE ALL ON identity.maintenance_release FROM PUBLIC;
+CREATE TRIGGER maintenance_release_append_only
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON identity.maintenance_release
+    FOR EACH STATEMENT EXECUTE FUNCTION identity.reject_recovery_review_mutation();
+
+-- Owner attests an independent external barrier. Only database admission
+-- is released; no worker credential or broker state is changed.
+CREATE FUNCTION identity.release_maintenance_hold(
+    p_org uuid,p_consumer text,p_hold uuid,p_generation bigint,
+    p_events text,p_exhaustion text,p_durable text
+) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    c identity.recovery_checkpoint%ROWTYPE;
+    h identity.maintenance_hold%ROWTYPE;
+    r identity.maintenance_release%ROWTYPE;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'maintenance release requires read committed' USING ERRCODE='25000';
+    END IF;
+    IF p_hold IS NULL OR p_hold='00000000-0000-0000-0000-000000000000'
+       OR p_generation IS NULL OR p_generation<1 THEN
+        RAISE EXCEPTION 'invalid maintenance reference' USING ERRCODE='23514';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity
+                   WHERE singleton AND organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign recovery scope' USING ERRCODE='23503';
+    END IF;
+    SELECT q.* INTO c FROM identity.recovery_checkpoint q
+        WHERE q.organization_id=p_org AND q.consumer=p_consumer FOR UPDATE;
+    IF NOT FOUND OR c.sealed OR c.generation IS DISTINCT FROM p_generation
+       OR c.events_created IS DISTINCT FROM p_events OR c.exhaustion_created IS DISTINCT FROM p_exhaustion
+       OR c.consumer_created IS DISTINCT FROM p_durable THEN
+        RAISE EXCEPTION 'maintenance checkpoint mismatch' USING ERRCODE='55000';
+    END IF;
+    SELECT q.* INTO h FROM identity.maintenance_hold q
+        WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.hold_id=p_hold;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'maintenance reference collision' USING ERRCODE='23505';
+    END IF;
+    IF h.generation>c.generation OR
+       (h.generation=c.generation AND (h.events_created<>c.events_created
+          OR h.exhaustion_created<>c.exhaustion_created OR h.consumer_created<>c.consumer_created))
+       OR (h.generation<c.generation AND NOT EXISTS (
+          SELECT 1 FROM identity.recovery_retired t WHERE t.organization_id=p_org
+            AND t.consumer=p_consumer AND t.generation=h.generation
+            AND t.events_created=h.events_created AND t.exhaustion_created=h.exhaustion_created
+            AND t.consumer_created=h.consumer_created AND t.pruned_through=t.last_advisory)) THEN
+        RAISE EXCEPTION 'maintenance opening evidence mismatch' USING ERRCODE='55000';
+    END IF;
+    SELECT q.* INTO r FROM identity.maintenance_release q
+        WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.hold_id=p_hold;
+    IF FOUND THEN
+        IF c.maintenance_hold_id IS NOT NULL OR r.generation<>p_generation
+           OR r.events_created<>p_events OR r.exhaustion_created<>p_exhaustion OR r.consumer_created<>p_durable THEN
+            RAISE EXCEPTION 'maintenance release collision' USING ERRCODE='23505';
+        END IF;
+        RETURN 'duplicate';
+    END IF;
+    IF c.maintenance_hold_id IS DISTINCT FROM p_hold THEN
+        RAISE EXCEPTION 'maintenance reference collision' USING ERRCODE='23505';
+    END IF;
+    IF c.admission_event IS NOT NULL OR identity.recovery_activation_pending(p_org,p_consumer,c.generation)
+       OR EXISTS (SELECT 1 FROM identity.recovery_incident i WHERE i.organization_id=p_org
+                   AND i.consumer=p_consumer AND i.generation=c.generation) THEN
+        RAISE EXCEPTION 'maintenance release blocked by durable work' USING ERRCODE='55000';
+    END IF;
+    INSERT INTO identity.maintenance_release(organization_id,consumer,hold_id,generation,
+        events_created,exhaustion_created,consumer_created)
+    VALUES(p_org,p_consumer,p_hold,p_generation,p_events,p_exhaustion,p_durable);
+    UPDATE identity.recovery_checkpoint SET maintenance_hold_id=NULL
+        WHERE organization_id=p_org AND consumer=p_consumer;
+    RETURN 'released';
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.release_maintenance_hold(uuid,text,uuid,bigint,text,text,text) FROM PUBLIC;
+
 -- Single outstanding publication reservation for the scoped generation.
 -- The trusted caller supplies freshly reviewed capacity and source watermark.
 -- A reservation is committed before the broker side effect and never expires.
