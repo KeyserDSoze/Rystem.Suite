@@ -1097,6 +1097,37 @@ async fn real_maintenance_rotation() {
     assert_eq!(fresh.inspect_maintenance_hold(&repo,&owner).await.unwrap(),MaintenanceHoldStatus::Clear { generation:2 });
     assert_eq!(repo.inspect_maintenance_receipt(&owner,hold.hold_id,receipt.pin()).await.unwrap(),
         MaintenanceReceipt::Released { opened_generation:1,released_generation:2 });
+    // Operator-only recovery of a previously reserved but unallocated frame.
+    use recovery::{PendingReplayCommand,PendingReplayReady};
+    let next=event(a,235);
+    let replay_hold=MaintenanceHoldCommand { hold_id:[251;16],generation:2 };
+    let replay=PendingReplayCommand { hold:replay_hold,sequence:2,event_id:[235;16] };
+    assert_eq!(fresh.reserve_publication(&repo,&owner,&next).await.unwrap(),2);
+    assert_eq!(fresh.preflight_pending_replay(&repo,&owner,replay).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::TerminalConflict));
+    assert_eq!(fresh.open_maintenance_hold(&repo,&owner,replay_hold).await.unwrap(),MaintenanceDisposition::Held);
+    assert_eq!(fresh.preflight_pending_replay(&repo,&other,replay).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::ScopeMismatch));
+    for wrong in [
+        PendingReplayCommand { sequence:1,..replay },
+        PendingReplayCommand { event_id:[236;16],..replay },
+        PendingReplayCommand { hold:MaintenanceHoldCommand { generation:1,..replay_hold },..replay },
+        PendingReplayCommand { hold:MaintenanceHoldCommand { hold_id:[252;16],..replay_hold },..replay },
+    ] {
+        assert!(fresh.preflight_pending_replay(&repo,&owner,wrong).await.is_err());
+    }
+    assert_eq!(fresh.preflight_pending_replay(&repo,&owner,replay).await.unwrap(),
+        PendingReplayReady { generation:2,sequence:2 });
+    assert_eq!(fresh.inspect_drain().await.unwrap().source_high,1);
+    // Fixture operator independently serializes all producer/topology work.
+    assert_eq!(fresh.replay_held_pending(&repo,&owner,&mut producer,replay).await.unwrap(),2);
+    assert!(matches!(repo.inspect_admission_finalization(&owner,&next,2,2,receipt.pin()).await.unwrap(),
+        repository::AdmissionFinalization::Confirmed));
+    assert_eq!(fresh.inspect_drain().await.unwrap().source_high,2);
+    assert!(fresh.replay_held_pending(&repo,&owner,&mut producer,replay).await.is_err());
+    assert_eq!(fresh.inspect_drain().await.unwrap().source_high,2);
+    assert!(matches!(repo.inspect_maintenance_hold(&owner,receipt.pin()).await.unwrap(),
+        MaintenanceHoldStatus::Held { generation:2,.. }));
 }
 
 
@@ -1127,6 +1158,10 @@ async fn real_pending_allocated_hole() {
         assert_eq!(recovery.inspect_pending_terminal(&repo,&owner).await.unwrap(),
             PendingTerminalObservation::Pending { position:PendingSequenceStatus::Unallocated { sequence:3,source_high:2 },
                 terminal:TerminalOutcome::Missing });
+        // Reserve stays intact across this phase. A held retry is not authorized by absence alone.
+        let hold=repository::MaintenanceHoldCommand { hold_id:[239;16],generation:1 };
+        let command=recovery::PendingReplayCommand { hold,sequence:3,event_id:[236;16] };
+        assert!(recovery.preflight_pending_replay(&repo,&owner,command).await.is_err());
         return;
     }
     assert_eq!(phase, "hole");
@@ -1146,6 +1181,10 @@ async fn real_pending_allocated_hole() {
             terminal:TerminalOutcome::Applied });
     assert_eq!(recovery.reconcile_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Unavailable);
     assert_eq!(recovery.cancel_fenced_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Unavailable);
+    let hold=repository::MaintenanceHoldCommand { hold_id:[239;16],generation:1 };
+    recovery.open_maintenance_hold(&repo,&owner,hold).await.unwrap();
+    let command=recovery::PendingReplayCommand { hold,sequence:3,event_id:[236;16] };
+    assert_eq!(recovery.preflight_pending_replay(&repo,&owner,command).await.unwrap_err(),RecoveryError::InvalidEvidence);
     let retained: (i64, Vec<u8>) = sqlx::query_as("SELECT admission_sequence,admission_frame FROM identity.recovery_checkpoint")
         .fetch_one(&owner).await.unwrap();
     assert_eq!(retained, (3, pending.encode()));
@@ -1171,6 +1210,12 @@ async fn real_gap_review_complete_and_missing_source() {
     let pin = [&raw_pin[0][..], &raw_pin[1][..], &raw_pin[2][..]];
     use repository::GapReviewReceipt;
     assert_eq!(repo.inspect_gap_review(&owner,[242;16],pin).await.unwrap(),None);
+    use recovery::{GapRetirementCommand,GapRetirementReadiness};
+    let hold=repository::MaintenanceHoldCommand { hold_id:[240;16],generation:1 };
+    let retirement=GapRetirementCommand { hold,review_id };
+    if phase=="complete" {
+        assert_eq!(recovery.inspect_gap_retirement(&repo,&owner,retirement).await.unwrap(),GapRetirementReadiness::HoldRequired);
+    }
     assert_eq!(repo.inspect_gap_review(&owner,[0;16],pin).await.unwrap_err(),InboxError::InvalidTerminalDecision);
     if phase == "complete" {
         assert_eq!(repo.inspect_gap_review(&owner,review_id,pin).await.unwrap(),None);
@@ -1204,6 +1249,17 @@ async fn real_gap_review_complete_and_missing_source() {
             GapReview::TerminalEvidenceComplete { generation:1, missing_advisory:2, advisory_high:2, source_high:2 });
         assert_eq!(recovery.revalidate_gap_review(&repo, &owner, [242;16]).await.unwrap_err(),
             RecoveryError::Inbox(InboxError::TerminalConflict));
+        recovery.open_maintenance_hold(&repo,&owner,hold).await.unwrap();
+        assert_eq!(recovery.inspect_gap_retirement(&repo,&owner,GapRetirementCommand { review_id:[242;16],..retirement }).await.unwrap_err(),
+            RecoveryError::Inbox(InboxError::TerminalConflict));
+        let drain=recovery.inspect_drain().await.unwrap();
+        assert!(!recovery::DrainSnapshot { waiting:1,..drain }.is_gap_retirement_drained(1));
+        assert!(!recovery::DrainSnapshot { advisory_messages:1,..drain }.is_gap_retirement_drained(1));
+        assert!(!recovery::DrainSnapshot { advisory_high:3,..drain }.is_gap_retirement_drained(1));
+        let expected=if drain.is_gap_retirement_drained(1) {
+            GapRetirementReadiness::EvidenceReady { generation:1,cursor:1,source_high:2,missing_advisory:2 }
+        } else { GapRetirementReadiness::BrokerNotDrained };
+        assert_eq!(recovery.inspect_gap_retirement(&repo,&owner,retirement).await.unwrap(),expected);
         let raw: Vec<String> = serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_B").unwrap()).unwrap();
         let pin = [&raw[0][..], &raw[1][..], &raw[2][..]];
         // Tenant B's first exhausted event had already committed its
@@ -1218,6 +1274,7 @@ async fn real_gap_review_complete_and_missing_source() {
         assert_eq!(phase, "missing");
         assert_eq!(recovery.review_gap(&repo, &owner).await.unwrap(),
             GapReview::SourceMissing { sequence: 2 });
+        assert_eq!(recovery.inspect_gap_retirement(&repo,&owner,retirement).await.unwrap_err(),RecoveryError::InvalidEvidence);
         assert_eq!(recovery.revalidate_gap_review(&repo, &owner, review_id).await.unwrap_err(),
             RecoveryError::InvalidEvidence);
         assert_eq!(recovery.record_gap_review(&repo, &owner, review_id).await.unwrap_err(),
