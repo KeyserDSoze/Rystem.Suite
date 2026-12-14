@@ -1879,3 +1879,80 @@ migrations, dependencies or ACL changes are introduced. A safe policy
 for an unallocated reservation without exact retained evidence remains
 an explicit open design question; the current implementation preserves
 the reservation rather than assuming nonpublication.
+
+## Unified admission finalization projection (#269)
+
+InboxRepository::inspect_admission_finalization observes confirmation and
+occupied-sequence cancellation together in one scoped database statement.
+The current and explicitly retired projections share canonical receipt
+validation. Confirmed, Cancelled and NoReceipt remain distinct, and
+contradictory records, stale pins or mismatched envelopes fail closed.
+This is not authorization to publish or discard an event.
+
+## Operator maintenance hold and explicit release (#270–271)
+
+A trusted maintenance operator can open an explicit durable admission
+hold before independently revoking worker credentials. The checkpoint
+pointer and immutable opening receipt commit together under its row lock.
+The exact scoped hold UUID identifies this operation, not a broker fence.
+New admission reservations are refused while the hold is active, including
+after seal and rotation; already reserved work may still be reconciled.
+The hold is not cleared by rotation or by activation of the replacement
+generation.
+
+An independent owner-only release operation verifies the same hold UUID
+and the exact current generation and pins, the original opening boundary,
+no pending reservation, no active incident, an unsealed checkpoint and
+no outstanding activation hold. It records an immutable release receipt
+and clears the checkpoint pointer in one transaction. Rollback preserves
+the hold. An exact repeated release is recognized, but cannot release a
+different current hold. The original hold identifier cannot be reused.
+Neither operation changes broker credentials or proves that in-flight
+worker operations are stopped.
+
+## Rust maintenance orchestration (#272)
+
+ScopedRecovery exposes typed opening, inspection and release. Opening
+checks the pinned broker and commits the database barrier; release also
+requires stable conservative drain, healthy advisory capacity and exact
+current checkpoint observations. The trusted operator must independently
+maintain the external producer/consumer/topology barrier throughout this
+process and release it separately. The real isolated lifecycle extends
+the reviewed seal and rotation fixture: activation of the new generation
+does not bypass an outstanding maintenance hold, and publication is
+permitted only after explicit release. Database routines remain the
+authoritative admission gate.
+
+## Administrative admission blockers (#273)
+
+Python candidate maintenance diagnostics read the current incident,
+activation hold, operator maintenance hold and pending reservation
+together in one scoped pinned statement. A healthy capacity observation
+does not override any of these blockers. Malformed or missing database
+evidence fails closed; the result remains diagnostic, not a reservation
+or external barrier. Incident observation retains its existing latching
+behavior.
+
+## Maintenance receipt inspection (#274)
+
+InboxRepository::inspect_maintenance_receipt reads an exact named hold
+against the current pin, with immutable opening and release references
+validated against their current or retired generation boundaries.
+Absent, Open and Released are distinct. A released receipt remains
+readable after later publications or rotation; it cannot release a new
+hold, authorize publication or establish an external fence.
+
+## Concurrent maintenance admission boundary (#275)
+
+The independent PostgreSQL contract tests three real two-session
+interleavings: opening commit, release rollback and release commit.
+The reservation must wait for the checkpoint row lock, and an independent
+observer sees only the committed hold. Only a committed release permits
+the waiting reservation in the healthy fixture. The test rolls back the
+successful test reservation and checks the durable release receipt.
+
+All of these changes remain isolated candidate contracts. No production
+migrations, dependencies or ACL changes are introduced. A safe policy for
+an unallocated reservation without exact retained evidence and a complete
+audited gap-resolution/retirement policy remain open. No absence-based
+cancellation or synthetic advisory is introduced.
