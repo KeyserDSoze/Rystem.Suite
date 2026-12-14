@@ -423,7 +423,7 @@ async fn real_advisory_saturation_latch() {
 #[tokio::test]
 async fn real_advisory_gap_observation() {
     use recovery::{ScopedRecovery, AdvisoryObservation, SourceObservation, RecoveryError, GapLatch, SaturationReview};
-    use repository::{IncidentDisposition, IncidentReason, IncidentObservation};
+    use repository::{IncidentDisposition, IncidentReason, IncidentObservation, ReviewDisposition};
     let nats = std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
     let pg: u16 = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
     let owner = pool(pg, "outbox_a").await;
@@ -488,6 +488,35 @@ async fn real_advisory_gap_observation() {
         SaturationReview::EvidenceComplete { generation: 1, cursor: 2, source_high: 2 });
     assert_eq!(recovery_b.review_saturation(&repo_b, &other).await.unwrap(),
         SaturationReview::GapPresent);
+    assert_eq!(recovery_a.inspect_incidents(&repo_a, &owner).await.unwrap(), a_snapshot);
+    assert_eq!(recovery_b.inspect_incidents(&repo_b, &other).await.unwrap(), latched);
+    let review_id = [91; 16];
+    assert_eq!(recovery_a.record_saturation_review(&repo_a, &other, review_id).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::ScopeMismatch));
+    assert_eq!(recovery_b.record_saturation_review(&repo_b, &other, review_id).await.unwrap_err(),
+        RecoveryError::InvalidEvidence);
+    assert_eq!(recovery_a.record_saturation_review(&repo_a, &owner, [0;16]).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::InvalidTerminalDecision));
+    assert_eq!(recovery_a.record_saturation_review(&repo_a, &owner, review_id).await.unwrap(),
+        ReviewDisposition::Recorded);
+    assert_eq!(recovery_a.record_saturation_review(&repo_a, &owner, review_id).await.unwrap(),
+        ReviewDisposition::Duplicate);
+    let audit: (i64, i64, i64, i64, i64, Vec<String>) = sqlx::query_as(
+        "SELECT generation,review_cursor,source_high,observed_cursor,observed_high,outcomes FROM identity.recovery_review")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(audit, (1, 2, 2, 1, 1, vec!["quarantined".to_owned(), "quarantined".to_owned()]));
+    let frames: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT frame FROM identity.event_quarantine ORDER BY stream_sequence")
+        .fetch_all(&owner).await.unwrap();
+    let a_pin: Vec<String> = serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_A").unwrap()).unwrap();
+    let a_pin = [&a_pin[0][..], &a_pin[1][..], &a_pin[2][..]];
+    assert_eq!(repo_a.record_saturation_review(&owner, review_id, &a_snapshot, &frames[..1], a_pin).await.unwrap_err(),
+        InboxError::Collision);
+    assert!(sqlx::query("UPDATE identity.recovery_review SET review_cursor=review_cursor").execute(&owner).await.is_err());
+    assert!(sqlx::query("DELETE FROM identity.recovery_review").execute(&owner).await.is_err());
+    assert!(sqlx::query("TRUNCATE identity.recovery_review").execute(&owner).await.is_err());
+    let reviews: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.recovery_review").fetch_one(&owner).await.unwrap();
+    assert_eq!(reviews, 1);
     assert_eq!(recovery_a.inspect_incidents(&repo_a, &owner).await.unwrap(), a_snapshot);
     assert_eq!(recovery_b.inspect_incidents(&repo_b, &other).await.unwrap(), latched);
     let pin: Vec<String> = serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_B").unwrap()).unwrap();
@@ -693,12 +722,16 @@ async fn real_admitted_producer_and_uncertain_publication_reconciliation() {
         recovery::SaturationReview::SourceNotTerminal { sequence: 1 });
     let incident = restarted.inspect_incidents(&repo, &owner).await.unwrap();
     assert_eq!(incident.incidents.len(), 1);
+    assert_eq!(restarted.record_saturation_review(&repo, &owner, [92;16]).await.unwrap_err(),
+        RecoveryError::InvalidEvidence);
     // Inject a valid pending tuple only as the trusted fixture owner.
     let third = event(a, 172);
     sqlx::query("UPDATE identity.recovery_checkpoint SET admission_event='acacacac-acac-acac-acac-acacacacacac', admission_frame=$1, admission_sequence=3")
         .bind(third.encode()).execute(&owner).await.unwrap();
     assert_eq!(restarted.review_saturation(&repo, &owner).await.unwrap(),
         recovery::SaturationReview::PendingAdmission);
+    assert_eq!(restarted.record_saturation_review(&repo, &owner, [92;16]).await.unwrap_err(),
+        RecoveryError::InvalidEvidence);
     sqlx::query("UPDATE identity.recovery_checkpoint SET admission_event=NULL, admission_frame=NULL, admission_sequence=NULL")
         .execute(&owner).await.unwrap();
     assert_eq!(restarted.inspect_incidents(&repo, &owner).await.unwrap(), incident);
