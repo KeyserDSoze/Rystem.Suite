@@ -407,6 +407,25 @@ impl ScopedRecovery {
     pub async fn record_saturation_review(&self, repo: &InboxRepository, pool: &PgPool,
         review_id: [u8;16]) -> Result<ReviewDisposition, RecoveryError>
     {
+        let (snapshot, _, frames) = self.collect_saturation_review(repo, pool).await?;
+        repo.record_saturation_review(pool, review_id, &snapshot, &frames, self.pin.values())
+            .await.map_err(RecoveryError::Inbox)
+    }
+
+    /// Match an existing review against fresh broker and durable evidence.
+    /// No new review, seal or release is created by this observation.
+    pub async fn revalidate_saturation_review(&self, repo: &InboxRepository, pool: &PgPool,
+        review_id: [u8;16]) -> Result<SaturationReview, RecoveryError>
+    {
+        let (snapshot, review, frames) = self.collect_saturation_review(repo, pool).await?;
+        repo.revalidate_saturation_review(pool, review_id, &snapshot, &frames, self.pin.values())
+            .await.map_err(RecoveryError::Inbox)?;
+        Ok(review)
+    }
+
+    async fn collect_saturation_review(&self, repo: &InboxRepository, pool: &PgPool)
+        -> Result<(IncidentSnapshot, SaturationReview, Vec<Vec<u8>>), RecoveryError>
+    {
         let snapshot = self.inspect_incidents(repo, pool).await?;
         let review = self.review_saturation(repo, pool).await?;
         let SaturationReview::EvidenceComplete { generation, cursor, source_high } = review else {
@@ -430,8 +449,7 @@ impl ScopedRecovery {
         {
             return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
         }
-        repo.record_saturation_review(pool, review_id, &snapshot, &frames, self.pin.values())
-            .await.map_err(RecoveryError::Inbox)
+        Ok((snapshot, review, frames))
     }
 
     async fn advisory_capacity(&self) -> Result<AdvisoryCapacity, RecoveryError> {

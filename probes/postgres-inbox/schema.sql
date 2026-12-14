@@ -449,7 +449,8 @@ CREATE TRIGGER recovery_review_append_only
 CREATE FUNCTION identity.record_saturation_review(
     p_org uuid,p_consumer text,p_review uuid,p_generation bigint,p_cursor bigint,
     p_observed_cursor bigint,p_observed_high bigint,
-    p_events text,p_exhaustion text,p_durable text,p_ids text[],p_frames text[]
+    p_events text,p_exhaustion text,p_durable text,p_ids text[],p_frames text[],
+    p_require_existing boolean DEFAULT false
 ) RETURNS text
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
 DECLARE
@@ -528,6 +529,11 @@ BEGIN
         END IF;
         RETURN 'duplicate';
     END IF;
+    -- Revalidation must never silently create a new review. The same
+    -- checkpoint/event locks and exact comparison guard both paths.
+    IF p_require_existing IS DISTINCT FROM false THEN
+        RAISE EXCEPTION 'stored review missing' USING ERRCODE='55000';
+    END IF;
     INSERT INTO identity.recovery_review(organization_id,consumer,review_id,generation,
         events_created,exhaustion_created,consumer_created,review_cursor,source_high,
         observed_cursor,observed_high,observed_at,event_ids,frames_hex,outcomes)
@@ -536,7 +542,7 @@ BEGIN
     RETURN 'recorded';
 END;
 $body$;
-REVOKE ALL ON FUNCTION identity.record_saturation_review(uuid,text,uuid,bigint,bigint,bigint,bigint,text,text,text,text[],text[]) FROM PUBLIC;
+REVOKE ALL ON FUNCTION identity.record_saturation_review(uuid,text,uuid,bigint,bigint,bigint,bigint,text,text,text,text[],text[],boolean) FROM PUBLIC;
 
 -- Caller must independently fence admissions and attest broker drain.
 -- This routine establishes a database-side fence only.
