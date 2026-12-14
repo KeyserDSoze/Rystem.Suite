@@ -712,9 +712,18 @@ async fn real_admitted_producer_and_uncertain_publication_reconciliation() {
     let restarted = ScopedRecovery::new(connect(nats, "recovery-a").await, a, pin).unwrap();
     assert_eq!(restarted.reconcile_publication(&repo, &owner, &first).await.unwrap_err(),
         RecoveryError::Inbox(InboxError::Collision));
+    let receipt_pin = [&values[0][..],&values[1][..],&values[2][..]];
+    assert!(repo.inspect_admission_confirmation(&owner,&first,1,1,receipt_pin).await.unwrap());
+    assert!(!repo.inspect_admission_confirmation(&owner,&second,1,2,receipt_pin).await.unwrap());
+    assert_eq!(repo.inspect_admission_confirmation(&other,&second,1,2,receipt_pin).await.unwrap_err(),InboxError::ScopeMismatch);
     // The restarted worker requires no producer credentials or caller event.
     assert_eq!(restarted.reconcile_pending(&repo, &owner).await.unwrap(),
         PendingReconciliation::Confirmed { sequence: 2 });
+    assert!(repo.inspect_admission_confirmation(&owner,&second,1,2,receipt_pin).await.unwrap());
+    assert_eq!(repo.inspect_admission_confirmation(&owner,&first,1,2,receipt_pin).await.unwrap_err(),InboxError::Collision);
+    assert_eq!(repo.inspect_admission_confirmation(&owner,&changed,1,2,receipt_pin).await.unwrap_err(),InboxError::Collision);
+    assert_eq!(repo.inspect_admission_confirmation(&owner,&second,2,2,receipt_pin).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.inspect_admission_confirmation(&owner,&second,1,0,receipt_pin).await.unwrap_err(),InboxError::InvalidTerminalDecision);
     assert_eq!(restarted.reconcile_pending(&repo, &owner).await.unwrap(), PendingReconciliation::Idle);
     let durable: (i64, bool) = sqlx::query_as("SELECT admission_floor, admission_event IS NULL FROM identity.recovery_checkpoint")
         .fetch_one(&owner).await.unwrap();
