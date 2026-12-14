@@ -1050,24 +1050,36 @@ async fn real_gap_review_complete_and_missing_source() {
                 GapReview::TerminalEvidenceComplete { generation: 1, missing_advisory: 2,
                     advisory_high: 2, source_high: 2 });
         }
+        assert_eq!(recovery.revalidate_gap_review(&repo, &owner, review_id).await.unwrap_err(),
+            RecoveryError::Inbox(InboxError::TerminalConflict));
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.recovery_gap_review").fetch_one(&owner).await.unwrap();
+        assert_eq!(count,0);
         assert_eq!(recovery.record_gap_review(&repo, &owner, [0;16]).await.unwrap_err(),
             RecoveryError::Inbox(InboxError::InvalidTerminalDecision));
         assert_eq!(recovery.record_gap_review(&repo, &owner, review_id).await.unwrap(),
             ReviewDisposition::Recorded);
         assert_eq!(recovery.record_gap_review(&repo, &owner, review_id).await.unwrap(),
             ReviewDisposition::Duplicate);
+        assert_eq!(recovery.revalidate_gap_review(&repo, &owner, review_id).await.unwrap(),
+            GapReview::TerminalEvidenceComplete { generation:1, missing_advisory:2, advisory_high:2, source_high:2 });
+        assert_eq!(recovery.revalidate_gap_review(&repo, &owner, [242;16]).await.unwrap_err(),
+            RecoveryError::Inbox(InboxError::TerminalConflict));
         let raw: Vec<String> = serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_B").unwrap()).unwrap();
         let pin = [&raw[0][..], &raw[1][..], &raw[2][..]];
         // Tenant B's first exhausted event had already committed its
         // domain effect before recovery, so its original receipt is Applied.
         let first: Vec<u8> = sqlx::query_scalar("SELECT frame FROM identity.recovery_journal WHERE consumer='identity' AND stream_sequence=1")
             .fetch_one(&owner).await.unwrap();
-        assert_eq!(repo.record_gap_review(&owner, review_id, &snapshot, 2, &[first], pin).await.unwrap_err(),
+        assert_eq!(repo.record_gap_review(&owner, review_id, &snapshot, 2, &[first.clone()], pin).await.unwrap_err(),
+            InboxError::Collision);
+        assert_eq!(repo.revalidate_gap_review(&owner, review_id, &snapshot, 2, &[first], pin).await.unwrap_err(),
             InboxError::Collision);
     } else {
         assert_eq!(phase, "missing");
         assert_eq!(recovery.review_gap(&repo, &owner).await.unwrap(),
             GapReview::SourceMissing { sequence: 2 });
+        assert_eq!(recovery.revalidate_gap_review(&repo, &owner, review_id).await.unwrap_err(),
+            RecoveryError::InvalidEvidence);
         assert_eq!(recovery.record_gap_review(&repo, &owner, review_id).await.unwrap_err(),
             RecoveryError::InvalidEvidence);
     }
