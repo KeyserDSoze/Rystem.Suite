@@ -874,9 +874,14 @@ async fn real_maintenance_lifecycle() {
         ActivationStatus::Ordinary { generation: 1 });
     use repository::{MaintenanceHoldCommand, MaintenanceHoldStatus, MaintenanceDisposition};
     let hold=MaintenanceHoldCommand { hold_id:[250;16], generation:1 };
+    use repository::MaintenanceReceipt;
+    let original_pin=[&enrolled[0][..],&enrolled[1][..],&enrolled[2][..]];
+    assert_eq!(repo.inspect_maintenance_receipt(&owner,hold.hold_id,original_pin).await.unwrap(),MaintenanceReceipt::Absent);
     assert_eq!(recovery.inspect_maintenance_hold(&repo,&owner).await.unwrap(),MaintenanceHoldStatus::Clear { generation:1 });
     assert_eq!(recovery.open_maintenance_hold(&repo,&owner,hold).await.unwrap(),MaintenanceDisposition::Held);
     assert_eq!(recovery.open_maintenance_hold(&repo,&owner,hold).await.unwrap(),MaintenanceDisposition::Duplicate);
+    assert_eq!(repo.inspect_maintenance_receipt(&owner,hold.hold_id,original_pin).await.unwrap(),
+        MaintenanceReceipt::Open { opened_generation:1,current_generation:1 });
     assert_eq!(recovery.release_maintenance_hold(&repo,&owner,hold).await.unwrap_err(),RecoveryError::InvalidEvidence);
     let command = SaturationResolutionCommand { review_id: [231;16],
         fence_id: [232;16], generation: 1, cursor: 0 };
@@ -1034,6 +1039,12 @@ async fn real_maintenance_rotation() {
     assert_eq!(repo.inspect_activation(&owner, receipt.pin()).await.unwrap(), activated);
     use repository::{MaintenanceHoldCommand,MaintenanceHoldStatus,MaintenanceDisposition};
     let hold=MaintenanceHoldCommand { hold_id:[250;16], generation:2 };
+    use repository::MaintenanceReceipt;
+    assert_eq!(repo.inspect_maintenance_receipt(&owner,hold.hold_id,receipt.pin()).await.unwrap(),
+        MaintenanceReceipt::Open { opened_generation:1,current_generation:2 });
+    assert_eq!(repo.inspect_maintenance_receipt(&other,hold.hold_id,receipt.pin()).await.unwrap_err(),InboxError::ScopeMismatch);
+    assert_eq!(repo.inspect_maintenance_receipt(&owner,hold.hold_id,historical_pin).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.inspect_maintenance_receipt(&owner,[0;16],receipt.pin()).await.unwrap_err(),InboxError::InvalidTerminalDecision);
     assert_eq!(fresh.inspect_maintenance_hold(&repo,&owner).await.unwrap(),
         MaintenanceHoldStatus::Held { generation:2,opened_generation:1,
             hold_id:"fafafafa-fafa-fafa-fafa-fafafafafafa".to_owned() });
@@ -1046,12 +1057,16 @@ async fn real_maintenance_rotation() {
         RecoveryError::Inbox(InboxError::Collision));
     assert_eq!(fresh.release_maintenance_hold(&repo,&owner,hold).await.unwrap(),MaintenanceDisposition::Released);
     assert_eq!(fresh.release_maintenance_hold(&repo,&owner,hold).await.unwrap(),MaintenanceDisposition::Duplicate);
+    assert_eq!(repo.inspect_maintenance_receipt(&owner,hold.hold_id,receipt.pin()).await.unwrap(),
+        MaintenanceReceipt::Released { opened_generation:1,released_generation:2 });
     assert_eq!(fresh.inspect_maintenance_hold(&repo,&owner).await.unwrap(),MaintenanceHoldStatus::Clear { generation:2 });
     // Fixture operator explicitly releases its external fence only now.
     assert_eq!(fresh.publish_admitted(&repo, &owner, &mut producer, &event(a, 234)).await.unwrap(), 1);
     // A committed activation remains observable even after the broker is nonempty.
     assert_eq!(repo.inspect_activation(&owner, receipt.pin()).await.unwrap(), activated);
     assert_eq!(fresh.inspect_maintenance_hold(&repo,&owner).await.unwrap(),MaintenanceHoldStatus::Clear { generation:2 });
+    assert_eq!(repo.inspect_maintenance_receipt(&owner,hold.hold_id,receipt.pin()).await.unwrap(),
+        MaintenanceReceipt::Released { opened_generation:1,released_generation:2 });
 }
 
 
