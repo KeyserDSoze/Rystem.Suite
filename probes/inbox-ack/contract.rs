@@ -876,10 +876,26 @@ async fn real_maintenance_lifecycle() {
     let hold=MaintenanceHoldCommand { hold_id:[250;16], generation:1 };
     use repository::MaintenanceReceipt;
     let original_pin=[&enrolled[0][..],&enrolled[1][..],&enrolled[2][..]];
+    use repository::AdmissionBlockers;
+    let initial_blockers=AdmissionBlockers { generation:1, cursor:0, sealed:false,
+        incident_latched:true, activation_pending:false, maintenance_held:false, pending_reservation:false };
+    assert_eq!(repo.inspect_admission_blockers(&owner,original_pin).await.unwrap(),initial_blockers);
+    assert!(!initial_blockers.is_clear());
     assert_eq!(repo.inspect_maintenance_receipt(&owner,hold.hold_id,original_pin).await.unwrap(),MaintenanceReceipt::Absent);
     assert_eq!(recovery.inspect_maintenance_hold(&repo,&owner).await.unwrap(),MaintenanceHoldStatus::Clear { generation:1 });
     assert_eq!(recovery.open_maintenance_hold(&repo,&owner,hold).await.unwrap(),MaintenanceDisposition::Held);
     assert_eq!(recovery.open_maintenance_hold(&repo,&owner,hold).await.unwrap(),MaintenanceDisposition::Duplicate);
+    assert_eq!(repo.inspect_admission_blockers(&owner,original_pin).await.unwrap(),
+        AdmissionBlockers { maintenance_held:true,..initial_blockers });
+    // Disposable owner corruption: the opening is still unreleased.
+    sqlx::query("UPDATE identity.recovery_checkpoint SET maintenance_hold_id=NULL")
+        .execute(&owner).await.unwrap();
+    assert_eq!(repo.inspect_maintenance_hold(&owner,original_pin).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.inspect_maintenance_receipt(&owner,hold.hold_id,original_pin).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.inspect_maintenance_receipt(&owner,[249;16],original_pin).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.inspect_admission_blockers(&owner,original_pin).await.unwrap_err(),InboxError::TerminalConflict);
+    sqlx::query("UPDATE identity.recovery_checkpoint SET maintenance_hold_id='fafafafa-fafa-fafa-fafa-fafafafafafa'")
+        .execute(&owner).await.unwrap();
     assert_eq!(repo.inspect_maintenance_receipt(&owner,hold.hold_id,original_pin).await.unwrap(),
         MaintenanceReceipt::Open { opened_generation:1,current_generation:1 });
     assert_eq!(recovery.release_maintenance_hold(&repo,&owner,hold).await.unwrap_err(),RecoveryError::InvalidEvidence);
@@ -931,6 +947,8 @@ async fn real_maintenance_lifecycle() {
     let pin = [&raw[0][..], &raw[1][..], &raw[2][..]];
     let status = repo.inspect_resolution(&owner, pin).await.unwrap();
     assert!(matches!(status, ResolutionStatus::Resolved { generation: 1, cursor: 0, source_high: 2, .. }));
+    assert_eq!(repo.inspect_admission_blockers(&owner,pin).await.unwrap(),
+        AdmissionBlockers { maintenance_held:true,sealed:true,..initial_blockers });
     assert!(matches!(recovery.resolve_reviewed_saturation(&repo, &owner, command).await.unwrap(),
         MaintenanceSeal::AlreadyCommitted { source_high: 2 }));
     assert_eq!(recovery.resolve_reviewed_saturation(&repo, &owner,
@@ -1004,10 +1022,17 @@ async fn real_maintenance_rotation() {
         review_id: "e7e7e7e7-e7e7-e7e7-e7e7-e7e7e7e7e7e7".to_owned(),
         fence_id: "e8e8e8e8-e8e8-e8e8-e8e8-e8e8e8e8e8e8".to_owned() };
     assert_eq!(repo.inspect_activation(&owner, receipt.pin()).await.unwrap(), expected_hold);
+    use repository::AdmissionBlockers;
+    let rotated_blockers=AdmissionBlockers { generation:2,cursor:0,sealed:false,incident_latched:false,
+        activation_pending:true,maintenance_held:true,pending_reservation:false };
+    assert_eq!(repo.inspect_admission_blockers(&owner,receipt.pin()).await.unwrap(),rotated_blockers);
+    assert!(!rotated_blockers.is_clear());
+    assert_eq!(repo.inspect_admission_blockers(&other,receipt.pin()).await.unwrap_err(),InboxError::ScopeMismatch);
     assert_eq!(repo.inspect_activation(&other, receipt.pin()).await.unwrap_err(), InboxError::ScopeMismatch);
     let old_values: Vec<String> = serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_A").unwrap()).unwrap();
     assert_eq!(repo.inspect_activation(&owner, [&old_values[0], &old_values[1], &old_values[2]]).await.unwrap_err(), InboxError::TerminalConflict);
     let historical_pin=[&old_values[0][..],&old_values[1][..],&old_values[2][..]];
+    assert_eq!(repo.inspect_admission_blockers(&owner,historical_pin).await.unwrap_err(),InboxError::TerminalConflict);
     assert!(matches!(repo.inspect_retired_admission(&owner,&event(a,170),1,1,historical_pin).await.unwrap(),
         repository::RetiredAdmission::Confirmed));
     assert!(matches!(repo.inspect_retired_admission(&owner,&event(a,171),1,2,historical_pin).await.unwrap(),
@@ -1038,6 +1063,8 @@ async fn real_maintenance_rotation() {
         fence_id: "e8e8e8e8-e8e8-e8e8-e8e8-e8e8e8e8e8e8".to_owned() };
     assert_eq!(repo.inspect_activation(&owner, receipt.pin()).await.unwrap(), activated);
     use repository::{MaintenanceHoldCommand,MaintenanceHoldStatus,MaintenanceDisposition};
+    assert_eq!(repo.inspect_admission_blockers(&owner,receipt.pin()).await.unwrap(),
+        AdmissionBlockers { activation_pending:false,..rotated_blockers });
     let hold=MaintenanceHoldCommand { hold_id:[250;16], generation:2 };
     use repository::MaintenanceReceipt;
     assert_eq!(repo.inspect_maintenance_receipt(&owner,hold.hold_id,receipt.pin()).await.unwrap(),
@@ -1057,6 +1084,9 @@ async fn real_maintenance_rotation() {
         RecoveryError::Inbox(InboxError::Collision));
     assert_eq!(fresh.release_maintenance_hold(&repo,&owner,hold).await.unwrap(),MaintenanceDisposition::Released);
     assert_eq!(fresh.release_maintenance_hold(&repo,&owner,hold).await.unwrap(),MaintenanceDisposition::Duplicate);
+    let clear=repo.inspect_admission_blockers(&owner,receipt.pin()).await.unwrap();
+    assert_eq!(clear,AdmissionBlockers { activation_pending:false,maintenance_held:false,..rotated_blockers });
+    assert!(clear.is_clear());
     assert_eq!(repo.inspect_maintenance_receipt(&owner,hold.hold_id,receipt.pin()).await.unwrap(),
         MaintenanceReceipt::Released { opened_generation:1,released_generation:2 });
     assert_eq!(fresh.inspect_maintenance_hold(&repo,&owner).await.unwrap(),MaintenanceHoldStatus::Clear { generation:2 });
@@ -1088,6 +1118,10 @@ async fn real_pending_allocated_hole() {
         assert_eq!(recovery.inspect_pending_terminal(&repo,&owner).await.unwrap(),PendingTerminalObservation::Idle);
         assert_eq!(recovery.inspect_pending_sequence(&repo, &owner).await.unwrap(), PendingSequenceStatus::Idle);
         assert_eq!(recovery.reserve_publication(&repo, &owner, &pending).await.unwrap(), 3);
+        let pins: Vec<String> = serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_B").unwrap()).unwrap();
+        let blockers=repo.inspect_admission_blockers(&owner,[&pins[0],&pins[1],&pins[2]]).await.unwrap();
+        assert!(blockers.pending_reservation);
+        assert!(!blockers.is_clear());
         assert_eq!(recovery.inspect_pending_sequence(&repo, &owner).await.unwrap(),
             PendingSequenceStatus::Unallocated { sequence: 3, source_high: 2 });
         assert_eq!(recovery.inspect_pending_terminal(&repo,&owner).await.unwrap(),
