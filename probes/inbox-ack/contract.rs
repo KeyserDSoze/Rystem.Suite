@@ -796,7 +796,7 @@ async fn real_admission_cancellation_fences_late_publish() {
     let next = event(b, 183);
     let raw: Vec<String> = serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_B").unwrap()).unwrap();
     let pin = [&raw[0][..],&raw[1][..],&raw[2][..]];
-    assert_eq!(repo.inspect_admission_cancellation(&owner,&pending,1,1,pin).await.unwrap(),None);
+    assert!(repo.inspect_admission_cancellation(&owner,&pending,1,1,pin).await.unwrap().is_none());
     assert_eq!(repo.inspect_admission_cancellation(&other,&pending,1,1,pin).await.unwrap_err(),InboxError::ScopeMismatch);
     assert_eq!(recovery.cancel_fenced_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Inbox(InboxError::TerminalConflict));
     assert_eq!(recovery.reserve_publication(&repo, &owner, &pending).await.unwrap(), 1);
