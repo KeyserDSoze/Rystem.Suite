@@ -2174,6 +2174,43 @@ async fn real_outbox_admission_completion_recovery() {
             assert!(outbox.claim_for_recovery(&owner,30).await.unwrap().is_none());
             // Exit after admission commit, before outbox completion.
         }
+        "expiry-race"=>{
+            // Hold the existing row without changing its tuple while the
+            // completion waits. Observe the actual lock wait before expiry.
+            let mut worker=owner.acquire().await.unwrap();
+            let pid:i32=sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *worker).await.unwrap();
+            sqlx::query("UPDATE identity.event_outbox SET lease_until=clock_timestamp()+interval '5 seconds'")
+                .execute(&owner).await.unwrap();
+            let mut holder=owner.begin().await.unwrap();
+            sqlx::query("SELECT event_id FROM identity.event_outbox FOR UPDATE")
+                .execute(&mut *holder).await.unwrap();
+            let completion=async {
+                sqlx::query_scalar::<_,bool>("SELECT identity.complete_outbox_from_confirmed_admission(
+                    o.organization_id,o.event_id,o.frame,o.generation,1,1,$1,$2,$3)
+                    FROM identity.event_outbox o")
+                    .bind(pin[0]).bind(pin[1]).bind(pin[2]).fetch_one(&mut *worker).await.unwrap()
+            };
+            let unlock=async {
+                tokio::time::timeout(Duration::from_secs(3),async {
+                    loop {
+                        let waiting:bool=sqlx::query_scalar("SELECT pg_backend_pid()=ANY(pg_blocking_pids($1))")
+                            .bind(pid).fetch_one(&mut *holder).await.unwrap();
+                        if waiting {break;}
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.expect("completion must wait on the held row");
+                let live:bool=sqlx::query_scalar("SELECT lease_until>clock_timestamp() FROM identity.event_outbox")
+                    .fetch_one(&mut *holder).await.unwrap();
+                assert!(live);
+                sqlx::query("SELECT pg_sleep(5.1)").execute(&mut *holder).await.unwrap();
+                holder.commit().await.unwrap();
+            };
+            let (changed,())=tokio::join!(completion,unlock);
+            assert!(!changed);
+            drop(worker);
+            assert!(outbox.inspect_publication(&owner,&original).await.unwrap().is_none());
+            assert!(inspect_admission_completion(&owner,&original).await.unwrap().is_none());
+        }
         "complete"=>{
             let (left,right)=tokio::join!(outbox.claim_for_recovery(&owner,300),
                 outbox.claim_for_recovery(&owner,300));

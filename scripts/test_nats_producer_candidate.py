@@ -729,6 +729,9 @@ def outbox_admission_contract(port, fixture, pg_port, workspace, command):
     assert fixture.sql(database, rollback) == "t"
     assert fixture.sql(database, "SELECT count(*) FROM identity.outbox_admission_completion;") == "0"
     assert fixture.sql(database, "SELECT state,generation FROM identity.event_outbox;") == "leased|1"
+    phase("expiry-race")
+    assert fixture.sql(database, "SELECT state,generation FROM identity.event_outbox;") == "leased|1"
+    assert fixture.sql(database, "SELECT count(*) FROM identity.outbox_admission_completion;") == "0"
     fixture.sql(database, "UPDATE identity.event_outbox SET lease_until=clock_timestamp()-interval '1 second';")
     phase("complete")
     attribution = ("SELECT l.source_sequence FROM identity.event_outbox o CROSS JOIN LATERAL "

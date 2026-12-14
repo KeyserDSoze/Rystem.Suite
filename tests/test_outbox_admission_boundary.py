@@ -144,3 +144,13 @@ class OutboxAdmissionBoundary(unittest.TestCase):
         self.assertIn("metrics.record(&result)", body)
         self.assertNotIn("tokio::select!", body)
         self.assertNotIn("tokio::spawn", body)
+
+    def test_completion_checks_lease_clock_after_lock(self):
+        source = SQL.read_text(encoding="utf-8")
+        body = source.split("CREATE FUNCTION identity.complete_outbox_from_admission_at(", 1)[1]
+        body = body.split("REVOKE ALL ON FUNCTION", 1)[0]
+        row_lock = body.index("FROM identity.event_outbox o")
+        self.assertLess(body.index("FROM identity.recovery_checkpoint"), row_lock)
+        locked = body.index("FOR UPDATE", row_lock)
+        self.assertLess(locked, body.index("stored.lease_until<=clock_timestamp()", locked))
+        self.assertLess(locked, body.index("UPDATE identity.event_outbox", locked))
