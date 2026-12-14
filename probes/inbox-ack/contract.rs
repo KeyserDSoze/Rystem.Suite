@@ -984,6 +984,13 @@ async fn real_maintenance_rotation() {
     assert_eq!(repo.inspect_activation(&other, receipt.pin()).await.unwrap_err(), InboxError::ScopeMismatch);
     let old_values: Vec<String> = serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_A").unwrap()).unwrap();
     assert_eq!(repo.inspect_activation(&owner, [&old_values[0], &old_values[1], &old_values[2]]).await.unwrap_err(), InboxError::TerminalConflict);
+    let historical_pin=[&old_values[0][..],&old_values[1][..],&old_values[2][..]];
+    assert!(matches!(repo.inspect_retired_admission(&owner,&event(a,170),1,1,historical_pin).await.unwrap(),
+        repository::RetiredAdmission::Confirmed));
+    assert!(matches!(repo.inspect_retired_admission(&owner,&event(a,171),1,2,historical_pin).await.unwrap(),
+        repository::RetiredAdmission::Confirmed));
+    assert!(matches!(repo.inspect_retired_admission(&owner,&event(a,172),1,3,historical_pin).await.unwrap(),
+        repository::RetiredAdmission::NoReceipt));
     assert!(fresh.inspect_activation_hold(&repo, &owner).await.unwrap());
     assert_eq!(fresh.inspect_activation_hold(&repo, &other).await.unwrap_err(),
         RecoveryError::Inbox(InboxError::ScopeMismatch));
