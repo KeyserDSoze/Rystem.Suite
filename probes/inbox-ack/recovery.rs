@@ -475,6 +475,24 @@ impl ScopedRecovery {
     pub async fn record_gap_review(&self, repo: &InboxRepository, pool: &PgPool,
         review_id: [u8;16]) -> Result<ReviewDisposition, RecoveryError>
     {
+        let (snapshot, _, advisory_high, frames) = self.collect_gap_review(repo,pool).await?;
+        repo.record_gap_review(pool,review_id,&snapshot,advisory_high,&frames,self.pin.values())
+            .await.map_err(RecoveryError::Inbox)
+    }
+
+    /// Compare fresh evidence with an existing receipt; never insert.
+    pub async fn revalidate_gap_review(&self, repo: &InboxRepository, pool: &PgPool,
+        review_id: [u8;16]) -> Result<GapReview, RecoveryError>
+    {
+        let (snapshot, review, advisory_high, frames) = self.collect_gap_review(repo,pool).await?;
+        repo.revalidate_gap_review(pool,review_id,&snapshot,advisory_high,&frames,self.pin.values())
+            .await.map_err(RecoveryError::Inbox)?;
+        Ok(review)
+    }
+
+    async fn collect_gap_review(&self, repo: &InboxRepository, pool: &PgPool)
+        -> Result<(IncidentSnapshot, GapReview, u64, Vec<Vec<u8>>), RecoveryError>
+    {
         let snapshot = self.inspect_incidents(repo, pool).await?;
         let review = self.review_gap(repo, pool).await?;
         let GapReview::TerminalEvidenceComplete { generation, missing_advisory, advisory_high, source_high } = review else {
@@ -496,8 +514,7 @@ impl ScopedRecovery {
         if self.review_gap(repo, pool).await?!=review || self.inspect_incidents(repo,pool).await?!=snapshot {
             return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
         }
-        repo.record_gap_review(pool,review_id,&snapshot,advisory_high,&frames,self.pin.values())
-            .await.map_err(RecoveryError::Inbox)
+        Ok((snapshot,review,advisory_high,frames))
     }
 
     /// Evaluate only saturation incidents with a complete, bounded retained

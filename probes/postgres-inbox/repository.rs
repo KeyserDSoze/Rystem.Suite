@@ -894,6 +894,24 @@ impl InboxRepository {
         snapshot: &IncidentSnapshot, advisory_high: u64, frames: &[Vec<u8>], pin: [&str;3])
         -> Result<ReviewDisposition, InboxError>
     {
+        self.check_gap_review(pool,review_id,snapshot,advisory_high,frames,pin,false).await
+    }
+
+    /// Existing-only exact evidence check; never creates a receipt.
+    pub async fn revalidate_gap_review(&self, pool: &PgPool, review_id: [u8;16],
+        snapshot: &IncidentSnapshot, advisory_high: u64, frames: &[Vec<u8>], pin: [&str;3])
+        -> Result<(), InboxError>
+    {
+        match self.check_gap_review(pool,review_id,snapshot,advisory_high,frames,pin,true).await? {
+            ReviewDisposition::Duplicate => Ok(()),
+            ReviewDisposition::Recorded => Err(InboxError::Storage),
+        }
+    }
+
+    async fn check_gap_review(&self, pool: &PgPool, review_id: [u8;16],
+        snapshot: &IncidentSnapshot, advisory_high: u64, frames: &[Vec<u8>], pin: [&str;3],
+        require_existing: bool) -> Result<ReviewDisposition, InboxError>
+    {
         if review_id == [0;16] || frames.is_empty() || frames.len()>32
             || advisory_high<=snapshot.current_cursor
         {
@@ -909,14 +927,14 @@ impl InboxRepository {
         let mut tx = pool.begin().await.map_err(|_| InboxError::Storage)?;
         self.verify_marker(&mut tx).await?;
         let status: String = sqlx::query_scalar(
-            "SELECT identity.record_gap_review($1::uuid,$2,$3::uuid,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+            "SELECT identity.record_gap_review($1::uuid,$2,$3::uuid,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
         ).bind(&self.organization).bind(self.consumer.as_str()).bind(uuid(&review_id))
             .bind(bounded(snapshot.generation)?).bind(bounded(snapshot.current_cursor)?)
             .bind(bounded(gap.observed_cursor)?).bind(bounded(gap.observed_high)?)
             .bind(bounded(advisory_high)?).bind(pin[0]).bind(pin[1]).bind(pin[2])
-            .bind(&ids).bind(&encoded).fetch_one(&mut *tx).await.map_err(registration_error)?;
+            .bind(&ids).bind(&encoded).bind(require_existing).fetch_one(&mut *tx).await.map_err(registration_error)?;
         let result = match status.as_str() {
-            "recorded" => ReviewDisposition::Recorded,
+            "recorded" if !require_existing => ReviewDisposition::Recorded,
             "duplicate" => ReviewDisposition::Duplicate,
             _ => return Err(InboxError::Storage),
         };
