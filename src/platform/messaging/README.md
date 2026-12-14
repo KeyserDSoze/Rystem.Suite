@@ -1470,3 +1470,22 @@ does not expose it. The isolated test checks empty enrollment, both
 reason types across tenants, repeated observations, stale pin and
 missing enrollment refusal. No production dependencies, migration
 or ACL changes.
+
+## Durable Rust advisory saturation latch (#244)
+
+ScopedRecovery::latch_saturation observes the pinned finite discard-new
+topology and current enrolled advisory cursor. Advisory count or
+conservative byte headroom (maximum advisory message plus 512 bytes
+of storage allowance) can independently signal saturation. The
+adapter rejects malformed limits, out-of-range values and changing
+capacity observations, then rechecks the cursor and pin. The existing
+owner-only incident routine persists the observed cursor/high under
+the checkpoint row lock before returning Recorded or Existing.
+
+NotObserved means only that this observation did not detect saturation.
+It does not clear an existing incident or authorize publication. The
+Rust and Python maintenance paths share the same first-observation
+latch; the estimate is not an exact broker storage reservation.
+The real isolated fixture exercises healthy capacity, byte pressure,
+count pressure and restored capacity, preserving the original incident
+and terminal state. No production dependency, migration or ACL changes.
