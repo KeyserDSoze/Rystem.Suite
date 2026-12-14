@@ -2731,3 +2731,14 @@ transport or lost response after reservation leaves the admission intact;
 a repeat cannot resend it. A failure after confirmation is recovered using
 the separate non-sending completion path. This is not a running worker,
 a production grant, a retry policy, or an exactly-once delivery guarantee.
+
+## Database-only claimed outbox recovery (#358)
+
+The explicit recovery operation can complete one exact claimed event from
+current or retired durable admission evidence without constructing a broker
+client. It returns a typed non-action for unproven, pending and cancelled
+history. An already committed attribution can be observed idempotently only
+for the same lease generation; a stale claim cannot adopt a successor's
+receipt. The projection independently rechecks bounded event history and
+the completion path validates its persisted postcondition. Ambiguous history
+fails closed. No send, release, migration or production privilege change.

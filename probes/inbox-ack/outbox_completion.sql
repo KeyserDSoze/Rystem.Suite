@@ -149,6 +149,7 @@ LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $$
 DECLARE
     stored identity.event_outbox%ROWTYPE;
     linked identity.outbox_admission_completion%ROWTYPE;
+    discovered record;
 BEGIN
     IF p_org IS NULL OR p_id IS NULL OR p_frame IS NULL THEN
         RAISE EXCEPTION 'invalid outbox admission observation' USING ERRCODE='23514';
@@ -198,6 +199,15 @@ BEGIN
                       AND t.events_created=linked.events_created AND t.exhaustion_created=linked.exhaustion_created
                       AND t.consumer_created=linked.consumer_created)))) THEN
         RAISE EXCEPTION 'outbox admission attribution conflict' USING ERRCODE='55000';
+    END IF;
+    SELECT e.* INTO discovered FROM identity.inspect_outbox_admission_evidence(p_org,p_id,p_frame) e;
+    IF NOT FOUND OR discovered.status NOT IN ('current','retired')
+       OR discovered.admission_generation IS DISTINCT FROM linked.admission_generation
+       OR discovered.source_sequence IS DISTINCT FROM linked.source_sequence
+       OR discovered.events_created IS DISTINCT FROM linked.events_created
+       OR discovered.exhaustion_created IS DISTINCT FROM linked.exhaustion_created
+       OR discovered.consumer_created IS DISTINCT FROM linked.consumer_created THEN
+        RAISE EXCEPTION 'outbox attribution discovery conflict' USING ERRCODE='55000';
     END IF;
     RETURN QUERY SELECT linked.lease_generation,linked.admission_generation,linked.source_sequence,
         linked.events_created,linked.exhaustion_created,linked.consumer_created;

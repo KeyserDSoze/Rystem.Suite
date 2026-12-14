@@ -70,6 +70,9 @@ pub struct OutboxAdmissionReceipt {
 pub async fn inspect_admission_completion(
     pool: &PgPool, event: &EventEnvelope,
 ) -> Result<Option<OutboxAdmissionReceipt>, AdmissionCompletionError> {
+    if event.scope().application()!=r_suite_messaging::Application::Identity {
+        return Err(AdmissionCompletionError::ScopeMismatch);
+    }
     let row: Option<(i64,i64,i64,String,String,String)> = sqlx::query_as(
         "SELECT lease_generation,admission_generation,source_sequence,events_created,exhaustion_created,consumer_created
          FROM identity.inspect_outbox_admission_completion($1::uuid,$2::uuid,$3)",
@@ -163,6 +166,60 @@ pub async fn complete_discovered_admission(
         AdmissionEvidence::Unproven | AdmissionEvidence::Pending | AdmissionEvidence::Cancelled =>
             Err(AdmissionCompletionError::NotConfirmed),
     }
+}
+
+/// Outcome of an explicit database-only recovery of a previously claimed
+/// event. Non-confirmed observations never authorize an external send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimRecovery {
+    Unproven,
+    Pending,
+    Cancelled,
+    Completed(OutboxAdmissionReceipt),
+    AlreadyCompleted(OutboxAdmissionReceipt),
+}
+
+fn require_claim_receipt(
+    claim: &ClaimedEvent, receipt: OutboxAdmissionReceipt,
+) -> Result<OutboxAdmissionReceipt, AdmissionCompletionError> {
+    if u64::try_from(claim.generation()).ok()!=Some(receipt.lease_generation) {
+        return Err(AdmissionCompletionError::LeaseLost);
+    }
+    Ok(receipt)
+}
+
+/// Reconcile exactly one claim with durable database evidence. The
+/// projection validates the complete attribution and event history, even
+/// when recovering after an ambiguous response from a previous completion.
+pub async fn recover_claimed_admission(
+    pool: &PgPool, claim: &ClaimedEvent,
+) -> Result<ClaimRecovery, AdmissionCompletionError> {
+    let event=claim.envelope();
+    if let Some(receipt)=inspect_admission_completion(pool,event).await? {
+        return Ok(ClaimRecovery::AlreadyCompleted(require_claim_receipt(claim,receipt)?));
+    }
+    let evidence=inspect_admission_evidence(pool,event).await?;
+    let reference=match &evidence {
+        AdmissionEvidence::Unproven=>return Ok(ClaimRecovery::Unproven),
+        AdmissionEvidence::Pending=>return Ok(ClaimRecovery::Pending),
+        AdmissionEvidence::Cancelled=>return Ok(ClaimRecovery::Cancelled),
+        AdmissionEvidence::Current(reference) | AdmissionEvidence::Retired(reference)=>reference,
+    };
+    let completed=match complete_discovered_admission(pool,claim,&evidence).await {
+        Ok(())=>true,
+        Err(AdmissionCompletionError::LeaseLost)=>false,
+        Err(error)=>return Err(error),
+    };
+    let receipt=inspect_admission_completion(pool,event).await?
+        .ok_or(if completed {AdmissionCompletionError::EvidenceConflict} else {AdmissionCompletionError::LeaseLost})?;
+    let receipt=require_claim_receipt(claim,receipt)?;
+    if receipt.admission_generation!=reference.generation()
+        || receipt.source_sequence!=reference.sequence()
+        || receipt.pin.iter().map(String::as_str).ne(reference.pin()) {
+        return Err(AdmissionCompletionError::EvidenceConflict);
+    }
+    if completed { Ok(ClaimRecovery::Completed(receipt)) }
+    else { Ok(ClaimRecovery::AlreadyCompleted(receipt)) }
 }
 
 /// Trusted candidate-only adapter; capacity comes from the pinned recovery
