@@ -873,6 +873,14 @@ def admission_contract(f):
     f.sql(a, "SELECT " + confirm(sequence=2) + ";", fail="23505")
     f.sql(a, "SELECT " + confirm(payload=b"changed") + ";", fail="23505")
     f.sql(a, "SELECT " + confirm(pin=NEW_PIN) + ";", fail="55000")
+    # Trusted fixture fault injection only: a conflicting occupied-sequence
+    # audit must prevent confirmation, even with an otherwise exact reservation.
+    opposite = (f"INSERT INTO identity.admission_cancellation(organization_id,consumer,generation,source_sequence,"
+                f"pending_event,pending_frame,occupied_event,occupied_frame,events_created,exhaustion_created,consumer_created) "
+                f"VALUES({key},1,1,'{event_id(161)}',decode('{envelope(ORG_A,161).hex()}','hex'),"
+                f"'{event_id(162)}',decode('{envelope(ORG_A,162).hex()}','hex'),{args});")
+    f.sql(a, "BEGIN; " + opposite + " SELECT " + confirm() + ";", fail="55000")
+    assert state(a) == "0|1|t"
     assert f.sql(a, "BEGIN; SELECT " + confirm() + "; ROLLBACK;") == "confirmed"
     assert state(a) == "0|1|t"
     assert f.sql(a, f"SELECT count(*) FROM identity.admission_confirmation WHERE consumer='{consumer}';") == "0"
@@ -939,6 +947,11 @@ def cancellation_contract(f):
     f.sql(a, cancel(seq=2), fail="23505")
     f.sql(a, cancel(pin=NEW_PIN), fail="55000")
     f.sql(b, cancel(), fail="23503")
+    opposite = (f"INSERT INTO identity.admission_confirmation(organization_id,consumer,generation,source_sequence,"
+                f"event_id,frame,events_created,exhaustion_created,consumer_created) "
+                f"VALUES({key},1,1,'{event_id(181)}',{frame(ORG_A,181)},{args});")
+    f.sql(a, "BEGIN; " + opposite + " " + cancel(), fail="55000")
+    assert state(a) == "0|1|t"
     assert f.sql(a, "BEGIN; " + cancel() + " ROLLBACK;") == "cancelled"
     assert state(a) == "0|1|t"
     assert f.sql(a, "SELECT count(*) FROM identity.admission_cancellation;") == "0"
