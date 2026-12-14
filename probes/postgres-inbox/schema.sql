@@ -228,6 +228,7 @@ CREATE TABLE identity.recovery_checkpoint (
     last_advisory bigint NOT NULL DEFAULT 0 CHECK (last_advisory >= 0),
     pruned_through bigint NOT NULL DEFAULT 0 CHECK (pruned_through BETWEEN 0 AND last_advisory),
     CHECK (last_advisory - pruned_through <= 8),
+    maintenance_hold_id uuid CHECK (maintenance_hold_id<>'00000000-0000-0000-0000-000000000000'),
     admission_floor bigint NOT NULL DEFAULT 0 CHECK (admission_floor >= 0),
     admission_event uuid,
     admission_frame bytea,
@@ -1025,6 +1026,77 @@ $body$;
 REVOKE ALL ON FUNCTION identity.rotate_recovery_checkpoint(uuid,text,bigint,text,text,text,text,text,text) FROM PUBLIC;
 
 
+-- An explicit operator hold survives generation rotation. It is not
+-- evidence that already admitted or in-flight broker work has stopped.
+CREATE TABLE identity.maintenance_hold (
+    organization_id uuid NOT NULL,
+    consumer text COLLATE "C" NOT NULL,
+    hold_id uuid NOT NULL CHECK (hold_id<>'00000000-0000-0000-0000-000000000000'),
+    generation bigint NOT NULL CHECK (generation>0),
+    events_created text NOT NULL,
+    exhaustion_created text NOT NULL,
+    consumer_created text NOT NULL,
+    held_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (organization_id,consumer,hold_id),
+    FOREIGN KEY (organization_id,consumer)
+        REFERENCES identity.recovery_checkpoint(organization_id,consumer)
+);
+REVOKE ALL ON identity.maintenance_hold FROM PUBLIC;
+CREATE TRIGGER maintenance_hold_append_only
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON identity.maintenance_hold
+    FOR EACH STATEMENT EXECUTE FUNCTION identity.reject_recovery_review_mutation();
+
+CREATE FUNCTION identity.open_maintenance_hold(
+    p_org uuid,p_consumer text,p_hold uuid,p_generation bigint,
+    p_events text,p_exhaustion text,p_durable text
+) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    c identity.recovery_checkpoint%ROWTYPE;
+    h identity.maintenance_hold%ROWTYPE;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'maintenance hold requires read committed' USING ERRCODE='25000';
+    END IF;
+    IF p_hold IS NULL OR p_hold='00000000-0000-0000-0000-000000000000'
+       OR p_generation IS NULL OR p_generation<1 THEN
+        RAISE EXCEPTION 'invalid maintenance reference' USING ERRCODE='23514';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity
+                   WHERE singleton AND organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign recovery scope' USING ERRCODE='23503';
+    END IF;
+    SELECT q.* INTO c FROM identity.recovery_checkpoint q
+        WHERE q.organization_id=p_org AND q.consumer=p_consumer FOR UPDATE;
+    IF NOT FOUND OR c.sealed OR c.generation IS DISTINCT FROM p_generation
+       OR c.events_created IS DISTINCT FROM p_events
+       OR c.exhaustion_created IS DISTINCT FROM p_exhaustion
+       OR c.consumer_created IS DISTINCT FROM p_durable THEN
+        RAISE EXCEPTION 'maintenance checkpoint mismatch' USING ERRCODE='55000';
+    END IF;
+    SELECT q.* INTO h FROM identity.maintenance_hold q
+        WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.hold_id=p_hold;
+    IF FOUND THEN
+        IF c.maintenance_hold_id IS DISTINCT FROM p_hold OR h.generation<>p_generation
+           OR h.events_created IS DISTINCT FROM p_events OR h.exhaustion_created IS DISTINCT FROM p_exhaustion
+           OR h.consumer_created IS DISTINCT FROM p_durable THEN
+            RAISE EXCEPTION 'maintenance reference collision' USING ERRCODE='23505';
+        END IF;
+        RETURN 'duplicate';
+    END IF;
+    IF c.maintenance_hold_id IS NOT NULL THEN
+        RAISE EXCEPTION 'another maintenance hold active' USING ERRCODE='23505';
+    END IF;
+    INSERT INTO identity.maintenance_hold(organization_id,consumer,hold_id,generation,
+        events_created,exhaustion_created,consumer_created)
+    VALUES(p_org,p_consumer,p_hold,p_generation,p_events,p_exhaustion,p_durable);
+    UPDATE identity.recovery_checkpoint SET maintenance_hold_id=p_hold
+        WHERE organization_id=p_org AND consumer=p_consumer;
+    RETURN 'held';
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.open_maintenance_hold(uuid,text,uuid,bigint,text,text,text) FROM PUBLIC;
+
 -- Single outstanding publication reservation for the scoped generation.
 -- The trusted caller supplies freshly reviewed capacity and source watermark.
 -- A reservation is committed before the broker side effect and never expires.
@@ -1064,7 +1136,8 @@ BEGIN
        OR c.events_created IS DISTINCT FROM p_events
        OR c.exhaustion_created IS DISTINCT FROM p_exhaustion
        OR c.consumer_created IS DISTINCT FROM p_durable
-       OR c.admission_event IS NOT NULL OR p_source_high<c.admission_floor THEN
+       OR c.admission_event IS NOT NULL OR c.maintenance_hold_id IS NOT NULL
+       OR p_source_high<c.admission_floor THEN
         RAISE EXCEPTION 'admission unavailable or stale observation' USING ERRCODE='55000';
     END IF;
     IF identity.recovery_activation_pending(p_org,p_consumer,c.generation) THEN
