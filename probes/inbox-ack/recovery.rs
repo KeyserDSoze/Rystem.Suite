@@ -262,6 +262,66 @@ pub struct RelayPostSessionEvidence {
     pub pending:Option<PendingTerminalObservation>,
 }
 
+/// Recommended next investigation, not an executable recovery command.
+/// No variant authorizes a restart, confirmation, cancellation or resend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayRecoveryReview {
+    InspectBacklog,
+    InspectMaintenanceBoundary,
+    InspectUnallocatedReservation,
+    InspectMissingPublication,
+    InspectMissingPublicationWithTerminal,
+    InspectRetainedConfirmation,
+    InspectDistinctOccupant,
+    InspectConflictingTerminalEvidence,
+}
+
+impl RelayPostSessionEvidence {
+    pub fn next_review(&self)->Result<RelayRecoveryReview,RecoveryError> {
+        classify_relay_recovery_review(&self.database.blockers,self.pending)
+    }
+}
+
+/// Pure classification of an observation, even if supplied by an untrusted
+/// caller. Validate the observation shape before considering maintenance.
+pub(crate) fn classify_relay_recovery_review(
+    blockers:&crate::repository::AdmissionBlockers,pending:Option<PendingTerminalObservation>,
+)->Result<RelayRecoveryReview,RecoveryError> {
+    use RelayRecoveryReview as Review;
+    if blockers.generation==0 || blockers.generation>i64::MAX as u64
+        || blockers.cursor>i64::MAX as u64 || blockers.pending_reservation!=pending.is_some() {
+        return Err(RecoveryError::InvalidEvidence);
+    }
+    let review=match pending {
+        None=>Review::InspectBacklog,
+        Some(PendingTerminalObservation::Pending{position,terminal})=>{
+            let allocated=|sequence:u64,high:u64| sequence>0 && sequence<=high && high<=i64::MAX as u64;
+            match position {
+                PendingSequenceStatus::Unallocated{sequence,source_high}
+                    if sequence>0 && sequence<=i64::MAX as u64 && source_high.checked_add(1)==Some(sequence)=>
+                    if terminal==TerminalOutcome::Missing {Review::InspectUnallocatedReservation}
+                    else {Review::InspectConflictingTerminalEvidence},
+                PendingSequenceStatus::AllocatedMissing{sequence,source_high}
+                    if allocated(sequence,source_high)=>
+                    if terminal==TerminalOutcome::Missing {Review::InspectMissingPublication}
+                    else {Review::InspectMissingPublicationWithTerminal},
+                PendingSequenceStatus::ExactRetainedPublication{sequence,source_high}
+                    if allocated(sequence,source_high)=>Review::InspectRetainedConfirmation,
+                PendingSequenceStatus::DistinctRetainedOccupant{sequence,source_high}
+                    if allocated(sequence,source_high)=>
+                    if terminal==TerminalOutcome::Missing {Review::InspectDistinctOccupant}
+                    else {Review::InspectConflictingTerminalEvidence},
+                _=>return Err(RecoveryError::InvalidEvidence),
+            }
+        }
+        Some(PendingTerminalObservation::Idle)=>return Err(RecoveryError::InvalidEvidence),
+    };
+    if blockers.sealed || blockers.incident_latched || blockers.activation_pending || blockers.maintenance_held {
+        return Ok(Review::InspectMaintenanceBoundary);
+    }
+    Ok(review)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayPostSessionError {
     ScopeMismatch,

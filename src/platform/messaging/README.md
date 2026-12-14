@@ -3000,3 +3000,21 @@ review remains available even when NATS cannot be queried. The result is
 restricted diagnostic data, not an atomic snapshot, fencing proof, confirmation
 receipt or permission to restart, resend, cancel or complete an event. No
 schema, privilege, deployment or runtime integration changes.
+
+## Conservative post-session recovery review policy (#380)
+
+`RelayPostSessionEvidence::next_review()` is a pure, typed recommendation
+for the next investigation. It validates the generation, cursor, pending
+flag and reserved sequence/high-watermark relationship before classifying
+observations. Sealed, incident, activation and maintenance boundaries take
+precedence over ordinary pending recovery. Without a pending reservation,
+the recommendation is to inspect backlog, never to restart. Exact retained
+publication suggests reviewing confirmation; a distinct occupant without
+terminal evidence suggests reviewing that occupant. Unallocated reservations
+and allocated missing publications are separate, and missing publications
+with terminal evidence require separate investigation. Terminal evidence
+against an unallocated sequence or distinct occupant is conflicting and
+requires review. No classification itself authorizes confirmation, release,
+cancellation, replay or a new supervisor. Existing held recovery contracts,
+independent fencing and fresh authoritative evidence remain required.
+No database, broker, clock or worker capability is added to this policy.
