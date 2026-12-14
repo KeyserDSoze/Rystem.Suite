@@ -1390,6 +1390,19 @@ impl InboxRepository {
     pub async fn inspect_replay_intent(&self,pool:&PgPool,envelope:&EventEnvelope,
         hold:MaintenanceHoldCommand,sequence:u64,pin:[&str;3])->Result<bool,InboxError>
     {
+        self.inspect_replay_intent_at(pool,envelope,hold,sequence,pin,false).await
+    }
+
+    /// Exact historical intent, never a current reservation or send authority.
+    pub async fn inspect_retired_replay_intent(&self,pool:&PgPool,envelope:&EventEnvelope,
+        hold:MaintenanceHoldCommand,sequence:u64,pin:[&str;3])->Result<bool,InboxError>
+    {
+        self.inspect_replay_intent_at(pool,envelope,hold,sequence,pin,true).await
+    }
+
+    async fn inspect_replay_intent_at(&self,pool:&PgPool,envelope:&EventEnvelope,
+        hold:MaintenanceHoldCommand,sequence:u64,pin:[&str;3],retired:bool)->Result<bool,InboxError>
+    {
         if hold.hold_id==[0;16] || hold.generation==0 || sequence==0 {
             return Err(InboxError::InvalidTerminalDecision);
         }
@@ -1400,22 +1413,42 @@ impl InboxRepository {
         let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
         self.verify_marker(&mut tx).await?;
         let row:Option<(Option<String>,Option<String>,Option<Vec<u8>>,bool)>=sqlx::query_as(
-            "SELECT i.hold_id::text,i.event_id::text,i.frame,
+            "WITH boundary AS (
+                SELECT c.organization_id,c.consumer,c.generation,c.events_created,c.exhaustion_created,
+                    c.consumer_created,c.last_advisory,c.admission_floor
+                FROM identity.recovery_checkpoint c
+                WHERE NOT $8::boolean AND c.organization_id=$1::uuid AND c.consumer=$2
+                  AND c.generation=$6
+                UNION ALL
+                SELECT t.organization_id,t.consumer,t.generation,t.events_created,t.exhaustion_created,
+                    t.consumer_created,t.last_advisory,t.admission_floor
+                FROM identity.recovery_retired t
+                JOIN identity.recovery_checkpoint c ON c.organization_id=t.organization_id AND c.consumer=t.consumer
+                WHERE $8::boolean AND t.organization_id=$1::uuid AND t.consumer=$2
+                  AND t.generation=$6 AND t.generation<c.generation AND t.pruned_through=t.last_advisory
+             )
+             SELECT i.hold_id::text,i.event_id::text,i.frame,
                 CASE WHEN i.source_sequence IS NULL THEN true ELSE coalesce(
-                    i.events_created=c.events_created AND i.exhaustion_created=c.exhaustion_created
-                    AND i.consumer_created=c.consumer_created AND i.cursor<=c.last_advisory
-                    AND h.generation<=c.generation,false) END
-             FROM identity.recovery_checkpoint c
-             JOIN r_suite.organization_identity m ON m.singleton AND m.organization_id=c.organization_id
-             LEFT JOIN identity.pending_replay_intent i ON i.organization_id=c.organization_id
-                AND i.consumer=c.consumer AND i.generation=c.generation AND i.source_sequence=$7
+                    i.events_created=b.events_created AND i.exhaustion_created=b.exhaustion_created
+                    AND i.consumer_created=b.consumer_created AND i.cursor<=b.last_advisory
+                    AND (NOT $8::boolean OR i.source_sequence<=b.admission_floor)
+                    AND h.generation>0 AND h.generation<=b.generation
+                    AND ((h.generation=b.generation AND h.events_created=b.events_created
+                          AND h.exhaustion_created=b.exhaustion_created AND h.consumer_created=b.consumer_created)
+                      OR EXISTS (SELECT 1 FROM identity.recovery_retired o
+                          WHERE o.organization_id=b.organization_id AND o.consumer=b.consumer
+                            AND o.generation=h.generation AND o.generation<b.generation
+                            AND o.events_created=h.events_created AND o.exhaustion_created=h.exhaustion_created
+                            AND o.consumer_created=h.consumer_created AND o.pruned_through=o.last_advisory)),false) END
+             FROM boundary b
+             JOIN r_suite.organization_identity m ON m.singleton AND m.organization_id=b.organization_id
+             LEFT JOIN identity.pending_replay_intent i ON i.organization_id=b.organization_id
+                AND i.consumer=b.consumer AND i.generation=b.generation AND i.source_sequence=$7
              LEFT JOIN identity.maintenance_hold h ON h.organization_id=i.organization_id
                 AND h.consumer=i.consumer AND h.hold_id=i.hold_id
-             WHERE c.organization_id=$1::uuid AND c.consumer=$2
-                AND c.events_created=$3 AND c.exhaustion_created=$4 AND c.consumer_created=$5
-                AND c.generation=$6",
+             WHERE b.events_created=$3 AND b.exhaustion_created=$4 AND b.consumer_created=$5",
         ).bind(&self.organization).bind(self.consumer.as_str()).bind(pin[0]).bind(pin[1]).bind(pin[2])
-            .bind(generation).bind(sequence).fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
+            .bind(generation).bind(sequence).bind(retired).fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
         let (stored_hold,stored_id,stored_frame,valid)=row.ok_or(InboxError::TerminalConflict)?;
         if !valid { return Err(InboxError::TerminalConflict); }
         let exists=match (stored_hold,stored_id,stored_frame) {

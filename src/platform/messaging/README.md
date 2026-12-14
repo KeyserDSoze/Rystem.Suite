@@ -2028,3 +2028,13 @@ and subsequent absence does not authorize another replay.
 The exact current-generation intent can be inspected without broker access,
 including after finalization, with foreign pools, stale pins and collisions
 refused. No repair, repeat authorization or production enrollment is added.
+
+
+## Historical replay intent inspection (#285)
+
+The current and retired intent reads share exact boundary validation.
+Retired reads require an older fully pruned generation and the original
+pin; an existing intent must fall within the preserved source floor.
+The referenced maintenance opening must match its own current or retired
+generation boundary. A historical receipt remains evidence of intent only,
+never a current reservation, confirmed publication or permission to replay.
