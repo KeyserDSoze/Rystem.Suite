@@ -678,6 +678,57 @@ def interrupted_replay_contract(port, fixture, pg_port, workspace, command):
     print("Interrupted replay: intent, exact send, recovery-only confirmation, drain/release and broker-loss observation verified.", flush=True)
 
 
+def gap_lifecycle_contract(port, fixture, pg_port, workspace, command):
+    # Independent tenant A: one actual exhausted advisory, then a later
+    # ACK on the second source message. Never edit the consumer ack floor.
+    pin = setup_admission_fixture(port, fixture, "a", "gap_lifecycle_a")
+    def phase(name, fresh=None):
+        subprocess.run([*command, "real_drained_gap_lifecycle"], cwd=workspace,
+                       check=True, timeout=120,
+                       env={**os.environ, "RSUITE_RECOVERY_PIN_A": json.dumps(pin),
+                            "RSUITE_FRESH_PIN_A": json.dumps(fresh),
+                            "RSUITE_GAP_LIFECYCLE_PHASE": name,
+                            "RSUITE_NATS_FIXTURE_PORT": str(port),
+                            "RSUITE_INBOX_FIXTURE_PORT": pg_port})
+    with connection(port, "producer-a", "fixture-producer-a") as producer:
+        publish(producer, ORG_A, 241, b"gap-original", 1)
+        publish(producer, ORG_A, 242, b"gap-following", 2)
+    phase("terminal")
+    with connection(port, "consumer-a", "fixture-consumer-a") as consumer, connection(
+        port, "admin-a", "fixture-admin-a"
+    ) as admin:
+        for attempt in range(1, 6):
+            pull(consumer, ORG_A, 241, b"gap-original", attempt, 1)
+        time.sleep(2.2)
+        # A pull after exhaustion drives the actual max-delivery decision.
+        # Commit-before-ACK for this second source is established by the
+        # terminal phase. An ACK is not synthesized for the missing advisory.
+        second = pull(consumer, ORG_A, 242, b"gap-following", 1, 2)
+        confirm_ack(consumer, second)
+        wait_until(lambda: admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["state"]["messages"] == 1)
+        assert admin.request("$JS.API.STREAM.MSG.DELETE.EXHAUSTION", b'{"seq":1}')["success"]
+        state = admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["state"]
+        assert state["last_seq"] == 1 and state["messages"] == 0
+        wait_until(lambda: admin.request("$JS.API.CONSUMER.INFO.EVENTS.IDENTITY", b"")["ack_floor"]["stream_seq"] == 2)
+    phase("seal")
+    with connection(port, "admin-a", "fixture-admin-a") as admin:
+        config = admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["config"]
+        assert admin.api("STREAM.DELETE")["success"]
+        assert admin.request("$JS.API.STREAM.DELETE.EXHAUSTION", b"")["success"]
+        create_stream(admin, ORG_A)
+        create_consumer(admin, ORG_A)
+        result = admin.request("$JS.API.STREAM.CREATE.EXHAUSTION", json.dumps(config).encode())
+        assert "error" not in result, result
+        fresh = [admin.api("STREAM.INFO")["created"], result["created"],
+                 admin.request("$JS.API.CONSUMER.INFO.EVENTS.IDENTITY", b"")["created"]]
+        assert all(a != b for a,b in zip(pin, fresh))
+    phase("rotate", fresh)
+    phase("activate", fresh)
+    with connection(port, "admin-a", "fixture-admin-a") as admin:
+        assert admin.api("STREAM.INFO")["state"]["last_seq"] == 1
+    print("Real drained gap seal, restarted rotation, activation and resumed publication verified.", flush=True)
+
+
 def compile_candidate(command, workspace):
     """Keep Cargo artifact JSON on success and bounded error summaries on failure."""
     try:
@@ -779,6 +830,7 @@ def run(workspace, bundle, evidence):
     saturation_broker = name + "-saturation"
     admission_broker = name + "-admission"
     replay_broker = name + "-replay"
+    gap_broker = name + "-gap-lifecycle"
     try:
         port = start_broker(name)
         with connection(port, "admin-a", "fixture-admin-a") as a, connection(
@@ -982,6 +1034,7 @@ def run(workspace, bundle, evidence):
         admitted_producer_contract(admission_port, fixture, pg_port, workspace, inbox_command)
         admitted_producer_contract(admission_port, fixture, pg_port, workspace, inbox_command, suffix="b")
         interrupted_replay_contract(start_broker(replay_broker), fixture, pg_port, workspace, inbox_command)
+        gap_lifecycle_contract(start_broker(gap_broker), fixture, pg_port, workspace, inbox_command)
         fence = credential_fence_contract(name + "-credential-fence", sha256(original), sha256(derived))
         if lockfile.read_bytes() != derived:
             raise ValueError("locked fixture modified test lock")
@@ -997,8 +1050,11 @@ def run(workspace, bundle, evidence):
         subprocess.run(["docker", "logs", saturation_broker], check=False)
         subprocess.run(["docker", "logs", admission_broker], check=False)
         subprocess.run(["docker", "logs", replay_broker], check=False)
+        subprocess.run(["docker", "logs", gap_broker], check=False)
         raise
     finally:
+        subprocess.run(["docker", "rm", "-f", "-v", gap_broker], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["docker", "rm", "-f", "-v", replay_broker], check=False,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["docker", "rm", "-f", "-v", admission_broker], check=False,

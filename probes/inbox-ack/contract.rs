@@ -1411,3 +1411,78 @@ async fn real_interrupted_replay_exact_confirmation() {
         _=>panic!("unknown replay fixture phase"),
     }
 }
+
+
+#[tokio::test]
+async fn real_drained_gap_lifecycle() {
+    use recovery::{ScopedRecovery,RecoveryError,GapRetirementCommand,GapRetirementReadiness,GapLatch,Incarnation,RotationRecovery};
+    use repository::{GapSealCommand,MaintenanceHoldCommand,MaintenanceDisposition,SealDisposition,
+        ReviewDisposition,ReviewedRotation,RotationRecoveryStatus,ActivationDisposition};
+    let phase=std::env::var("RSUITE_GAP_LIFECYCLE_PHASE").unwrap();
+    let nats=std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
+    let pg=std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
+    let a=scope(2);
+    let owner=pool(pg,"gap_lifecycle_a").await;
+    let repo=InboxRepository::new(a,"identity").unwrap();
+    let old=ScopedRecovery::new(connect(nats,"recovery-a").await,a,recovery_pin("a")).unwrap();
+    let hold=MaintenanceHoldCommand { hold_id:[243;16],generation:1 };
+    let command=GapSealCommand { hold,review_id:[244;16],fence_id:[245;16],cursor:0 };
+    let request=GapRetirementCommand { hold,review_id:command.review_id };
+    let reviewed=ReviewedRotation::Gap(command);
+    let original:Vec<String>=serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_A").unwrap()).unwrap();
+    let old_pin=[&original[0][..],&original[1][..],&original[2][..]];
+    if phase=="terminal" {
+        for (number,payload) in [(241,b"gap-original".as_slice()),(242,b"gap-following".as_slice())] {
+            let frame=EventEnvelope::new(EventId::new([number;16]).unwrap(),a,
+                EventKind::new("organization-updated").unwrap(),EventVersion::new(1).unwrap(),1_700_000_000,payload).unwrap();
+            repo.process(&owner,&frame.subject(),&frame.encode(),effect).await.unwrap();
+        }
+        assert_eq!(state(&owner).await,(2,2));
+        return;
+    }
+    if phase=="seal" {
+        assert!(matches!(old.latch_next_gap(&repo,&owner).await.unwrap(),
+            GapLatch::Latched { advisory_sequence:1,high_watermark:1,.. }));
+        assert_eq!(old.open_maintenance_hold(&repo,&owner,hold).await.unwrap(),MaintenanceDisposition::Held);
+        assert!(old.inspect_drain().await.unwrap().is_gap_retirement_drained(0));
+        assert_eq!(old.record_gap_review(&repo,&owner,command.review_id).await.unwrap(),ReviewDisposition::Recorded);
+        assert_eq!(old.inspect_gap_retirement(&repo,&owner,request).await.unwrap(),
+            GapRetirementReadiness::EvidenceReady { generation:1,cursor:0,source_high:2,missing_advisory:1 });
+        assert_eq!(old.resolve_reviewed_gap(&repo,&owner,command).await.unwrap(),SealDisposition::Sealed);
+        assert_eq!(old.resolve_reviewed_gap(&repo,&owner,command).await.unwrap(),SealDisposition::Duplicate);
+        let cursor:i64=sqlx::query_scalar("SELECT last_advisory FROM identity.recovery_checkpoint").fetch_one(&owner).await.unwrap();
+        let journal:i64=sqlx::query_scalar("SELECT count(*) FROM identity.recovery_journal").fetch_one(&owner).await.unwrap();
+        assert_eq!((cursor,journal),(0,0));
+        return;
+    }
+    let raw:Vec<String>=serde_json::from_str(&std::env::var("RSUITE_FRESH_PIN_A").unwrap()).unwrap();
+    let fresh=ScopedRecovery::new(connect(nats,"recovery-a").await,a,Incarnation::new(&raw[0],&raw[1],&raw[2]).unwrap()).unwrap();
+    let pin=[&raw[0][..],&raw[1][..],&raw[2][..]];
+    if phase=="rotate" {
+        assert_eq!(old.inspect_drain().await.unwrap_err(),RecoveryError::IncarnationMismatch);
+        assert!(matches!(old.recover_reviewed_rotation(&fresh,&repo,&owner,reviewed).await.unwrap(),RotationRecovery::Committed(_)));
+        assert!(matches!(old.recover_reviewed_rotation(&fresh,&repo,&owner,reviewed).await.unwrap(),
+            RotationRecovery::AlreadyCommitted(RotationRecoveryStatus::RotatedHeld)));
+        return;
+    }
+    assert_eq!(phase,"activate");
+    assert_eq!(old.inspect_reviewed_rotation(&fresh,&repo,&owner,reviewed).await.unwrap(),RotationRecoveryStatus::RotatedHeld);
+    let historical=repo.inspect_retired_gap_resolution(&owner,1,old_pin).await.unwrap().unwrap();
+    assert_eq!((historical.cursor,historical.missing_advisory,historical.source_high),(0,1,2));
+    assert!(repo.inspect_admission_blockers(&owner,pin).await.unwrap().activation_pending);
+    let current_hold=MaintenanceHoldCommand { generation:2,..hold };
+    assert!(fresh.release_maintenance_hold(&repo,&owner,current_hold).await.is_err());
+    let mut producer=ScopedProducer::new(connect(nats,"producer-a").await,a);
+    let new=event(a,246);
+    assert!(fresh.publish_admitted(&repo,&owner,&mut producer,&new).await.is_err());
+    assert_eq!(fresh.activate_gap_generation(&repo,&owner,command).await.unwrap(),ActivationDisposition::Activated);
+    assert_eq!(fresh.release_maintenance_hold(&repo,&owner,current_hold).await.unwrap(),MaintenanceDisposition::Released);
+    assert_eq!(fresh.publish_admitted(&repo,&owner,&mut producer,&new).await.unwrap(),1);
+    assert_eq!(fresh.activate_gap_generation(&repo,&owner,command).await.unwrap(),ActivationDisposition::Duplicate);
+    assert_eq!(old.inspect_reviewed_rotation(&fresh,&repo,&owner,reviewed).await.unwrap(),RotationRecoveryStatus::Activated);
+    assert_eq!(state(&owner).await,(2,2));
+    let counts:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM identity.recovery_gap_resolution),
+        (SELECT count(*) FROM identity.recovery_gap_activation),(SELECT count(*) FROM identity.recovery_retired)")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(counts,(1,1,1));
+}
