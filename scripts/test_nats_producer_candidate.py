@@ -708,6 +708,15 @@ def outbox_admission_contract(port, fixture, pg_port, workspace, command):
                             "RSUITE_INBOX_FIXTURE_PORT": pg_port})
 
     phase("send")
+    # Fault injection is transaction-local. Two confirmations for one event
+    # are not a choice between valid references, even if both frames match.
+    inspect = ("SELECT status FROM identity.inspect_outbox_admission_evidence("
+               "o.organization_id,o.event_id,o.frame) FROM identity.event_outbox o")
+    assert fixture.sql(database, inspect + ";") == "current"
+    fixture.sql(database, "BEGIN; INSERT INTO identity.admission_confirmation("
+                "organization_id,consumer,generation,source_sequence,event_id,frame,events_created,exhaustion_created,consumer_created) "
+                "SELECT organization_id,consumer,generation,source_sequence+1,event_id,frame,events_created,exhaustion_created,consumer_created "
+                "FROM identity.admission_confirmation; " + inspect + "; ROLLBACK;", fail="55000")
     args = ",".join(f"'{value}'" for value in pin)
     rollback = ("BEGIN; SELECT identity.complete_outbox_from_confirmed_admission("
                 "o.organization_id,o.event_id,o.frame,o.generation,1,1," + args +

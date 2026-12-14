@@ -2114,7 +2114,7 @@ fn reviewed_maintenance_reference_validation() {
 async fn real_outbox_admission_completion_recovery() {
     use outbox_repository::{OutboxRepository,RepositoryError};
     use outbox_completion::{complete_confirmed_admission,complete_retired_confirmed_admission,
-        inspect_admission_completion,AdmissionCompletionError};
+        inspect_admission_completion,inspect_admission_evidence,AdmissionEvidence,AdmissionCompletionError};
     let phase=std::env::var("RSUITE_OUTBOX_ADMISSION_PHASE").unwrap();
     let pg=std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
     let a=scope(2);
@@ -2132,11 +2132,16 @@ async fn real_outbox_admission_completion_recovery() {
             tx.commit().await.unwrap();
             let claim=outbox.claim(&owner,300).await.unwrap().unwrap();
             assert_eq!(claim.generation(),1);
+            assert_eq!(inspect_admission_evidence(&owner,claim.envelope()).await.unwrap(),AdmissionEvidence::Unproven);
             assert_eq!(complete_confirmed_admission(&owner,&claim,1,1,pin).await.unwrap_err(),AdmissionCompletionError::EvidenceConflict);
             let nats=std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
             let recovery=recovery::ScopedRecovery::new(connect(nats,"recovery-a").await,a,recovery_pin("a")).unwrap();
             let mut producer=ScopedProducer::new(connect(nats,"producer-a").await,a);
-            assert_eq!(recovery.publish_admitted(&inbox,&owner,&mut producer,claim.envelope()).await.unwrap(),1);
+            let sequence=recovery.reserve_publication(&inbox,&owner,claim.envelope()).await.unwrap();
+            assert_eq!(sequence,1);
+            assert_eq!(inspect_admission_evidence(&owner,claim.envelope()).await.unwrap(),AdmissionEvidence::Pending);
+            producer.publish_expected(claim.envelope(),sequence).await.unwrap();
+            assert_eq!(recovery.reconcile_publication(&inbox,&owner,claim.envelope()).await.unwrap(),1);
             assert!(outbox.inspect_publication(&owner,&original).await.unwrap().is_none());
             assert!(inspect_admission_completion(&owner,&original).await.unwrap().is_none());
             // Exit after admission commit, before outbox completion.
@@ -2144,6 +2149,13 @@ async fn real_outbox_admission_completion_recovery() {
         "complete"=>{
             let claim=outbox.claim(&owner,300).await.unwrap().unwrap();
             assert_eq!(claim.generation(),2);
+            let evidence=inspect_admission_evidence(&owner,claim.envelope()).await.unwrap();
+            let AdmissionEvidence::Current(reference)=evidence else {panic!("expected current confirmation")};
+            assert_eq!((reference.generation(),reference.sequence()),(1,1));
+            assert_eq!(reference.pin(),pin);
+            let altered=EventEnvelope::new(original.id(),a,original.kind().clone(),original.version(),101,b"changed").unwrap();
+            assert_eq!(inspect_admission_evidence(&owner,&altered).await.unwrap_err(),AdmissionCompletionError::EvidenceConflict);
+            assert_eq!(inspect_admission_evidence(&owner,&event(scope(3),235)).await.unwrap_err(),AdmissionCompletionError::ScopeMismatch);
             for (g,seq,p) in [(2,1,pin),(1,2,pin),(1,1,[pin[0],pin[1],pin[0]])] {
                 assert_eq!(complete_confirmed_admission(&owner,&claim,g,seq,p).await.unwrap_err(),AdmissionCompletionError::EvidenceConflict);
             }
@@ -2201,6 +2213,9 @@ async fn real_outbox_admission_completion_recovery() {
             let claim=outbox.claim(&owner,300).await.unwrap().unwrap();
             assert_eq!(claim.generation(),2);
             assert_eq!(claim.envelope().encode(),second.encode());
+            let AdmissionEvidence::Retired(reference)=inspect_admission_evidence(&owner,&second).await.unwrap() else {panic!("expected retired confirmation")};
+            assert_eq!((reference.generation(),reference.sequence()),(1,2));
+            assert_eq!(reference.pin(),pin);
             assert_eq!(complete_confirmed_admission(&owner,&claim,1,2,pin).await.unwrap_err(),AdmissionCompletionError::EvidenceConflict);
             for (g,seq,p) in [(2,2,pin),(1,1,pin),(1,2,[pin[0],pin[1],pin[0]])] {
                 assert_eq!(complete_retired_confirmed_admission(&owner,&claim,g,seq,p).await.unwrap_err(),AdmissionCompletionError::EvidenceConflict);

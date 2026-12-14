@@ -1,0 +1,28 @@
+"""Static boundary checks for the isolated outbox/admission SQL."""
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SQL = ROOT / "probes/inbox-ack/outbox_completion.sql"
+
+
+class OutboxAdmissionBoundary(unittest.TestCase):
+    def test_completion_wrapper_dollar_quotes_are_paired(self):
+        source = SQL.read_text(encoding="utf-8")
+        for name in ("complete_outbox_from_confirmed_admission",
+                     "complete_outbox_from_retired_admission"):
+            with self.subTest(routine=name):
+                body = source.split("CREATE FUNCTION identity." + name + "(", 1)[1]
+                body = body.split("REVOKE ALL ON FUNCTION", 1)[0]
+                match = re.search(r"AS (\$[A-Za-z_0-9]*\$)\n", body)
+                self.assertIsNotNone(match)
+                self.assertTrue(body.rstrip().endswith(match.group(1) + ";"))
+
+    def test_discovery_has_no_write_or_broker_authority(self):
+        source = SQL.read_text(encoding="utf-8")
+        body = source.split("CREATE FUNCTION identity.inspect_outbox_admission_evidence(", 1)[1]
+        body = body.split("REVOKE ALL ON FUNCTION", 1)[0]
+        self.assertIn("STABLE SECURITY INVOKER", body)
+        self.assertNotRegex(body, r"\b(INSERT INTO|UPDATE identity|DELETE FROM|TRUNCATE|FOR UPDATE)\b")
+        self.assertIn("LIMIT 2", body)
