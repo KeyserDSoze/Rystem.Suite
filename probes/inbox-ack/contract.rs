@@ -1015,7 +1015,8 @@ async fn real_pending_allocated_hole() {
 
 #[tokio::test]
 async fn real_gap_review_complete_and_missing_source() {
-    use recovery::{ScopedRecovery, GapReview};
+    use recovery::{ScopedRecovery, GapReview, RecoveryError};
+    use repository::ReviewDisposition;
     let nats = std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
     let pg = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
     let phase = std::env::var("RSUITE_GAP_REVIEW_PHASE").unwrap();
@@ -1026,7 +1027,13 @@ async fn real_gap_review_complete_and_missing_source() {
     let snapshot = recovery.inspect_incidents(&repo, &owner).await.unwrap();
     let journal: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.recovery_journal")
         .fetch_one(&owner).await.unwrap();
+    let review_id = [241;16];
     if phase == "complete" {
+        assert_eq!(recovery.record_gap_review(&repo, &owner, review_id).await.unwrap_err(),
+            RecoveryError::InvalidEvidence);
+        let other = pool(pg, "outbox_a").await;
+        assert_eq!(recovery.record_gap_review(&repo, &other, review_id).await.unwrap_err(),
+            RecoveryError::Inbox(InboxError::ScopeMismatch));
         // Fixture simulates a separately authorized committed handler for
         // the exact retained source. No advisory is manufactured or ACKed.
         let exact = EventEnvelope::new(EventId::new([75;16]).unwrap(), b,
@@ -1038,10 +1045,32 @@ async fn real_gap_review_complete_and_missing_source() {
                 GapReview::TerminalEvidenceComplete { generation: 1, missing_advisory: 2,
                     advisory_high: 2, source_high: 2 });
         }
+        assert_eq!(recovery.record_gap_review(&repo, &owner, [0;16]).await.unwrap_err(),
+            RecoveryError::Inbox(InboxError::InvalidTerminalDecision));
+        assert_eq!(recovery.record_gap_review(&repo, &owner, review_id).await.unwrap(),
+            ReviewDisposition::Recorded);
+        assert_eq!(recovery.record_gap_review(&repo, &owner, review_id).await.unwrap(),
+            ReviewDisposition::Duplicate);
+        let raw: Vec<String> = serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_B").unwrap()).unwrap();
+        let pin = [&raw[0][..], &raw[1][..], &raw[2][..]];
+        let first: Vec<u8> = sqlx::query_scalar("SELECT frame FROM identity.event_quarantine WHERE consumer='identity' AND stream_sequence=1")
+            .fetch_one(&owner).await.unwrap();
+        assert_eq!(repo.record_gap_review(&owner, review_id, &snapshot, 2, &[first], pin).await.unwrap_err(),
+            InboxError::Collision);
     } else {
         assert_eq!(phase, "missing");
         assert_eq!(recovery.review_gap(&repo, &owner).await.unwrap(),
             GapReview::SourceMissing { sequence: 2 });
+        assert_eq!(recovery.record_gap_review(&repo, &owner, review_id).await.unwrap_err(),
+            RecoveryError::InvalidEvidence);
+    }
+    let audit: (i64,i64,i64,i64,Vec<String>) = sqlx::query_as(
+        "SELECT generation,missing_advisory,advisory_high,source_high,outcomes FROM identity.recovery_gap_review")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(audit, (1,2,2,2,vec!["quarantined".to_owned(),"applied".to_owned()]));
+    for operation in ["UPDATE identity.recovery_gap_review SET advisory_high=advisory_high",
+        "DELETE FROM identity.recovery_gap_review", "TRUNCATE identity.recovery_gap_review"] {
+        assert!(sqlx::query(operation).execute(&owner).await.is_err());
     }
     assert_eq!(recovery.inspect_incidents(&repo, &owner).await.unwrap(), snapshot);
     assert_eq!(recovery.next_advisory(&repo, &owner).await.unwrap(), 2);
