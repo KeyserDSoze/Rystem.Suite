@@ -2113,7 +2113,7 @@ fn reviewed_maintenance_reference_validation() {
 #[tokio::test]
 async fn real_outbox_admission_completion_recovery() {
     use outbox_repository::{OutboxRepository,RepositoryError};
-    use outbox_completion::{complete_confirmed_admission,AdmissionCompletionError};
+    use outbox_completion::{complete_confirmed_admission,complete_retired_confirmed_admission,AdmissionCompletionError};
     let phase=std::env::var("RSUITE_OUTBOX_ADMISSION_PHASE").unwrap();
     let pg=std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
     let a=scope(2);
@@ -2146,6 +2146,7 @@ async fn real_outbox_admission_completion_recovery() {
                 assert_eq!(complete_confirmed_admission(&owner,&claim,g,seq,p).await.unwrap_err(),AdmissionCompletionError::EvidenceConflict);
             }
             assert!(outbox.inspect_publication(&owner,&original).await.unwrap().is_none());
+            assert_eq!(complete_retired_confirmed_admission(&owner,&claim,1,1,pin).await.unwrap_err(),AdmissionCompletionError::EvidenceConflict);
             complete_confirmed_admission(&owner,&claim,1,1,pin).await.unwrap();
             assert_eq!(complete_confirmed_admission(&owner,&claim,1,1,pin).await.unwrap_err(),AdmissionCompletionError::LeaseLost);
             let receipt=outbox.inspect_publication(&owner,&original).await.unwrap().unwrap();
@@ -2159,6 +2160,51 @@ async fn real_outbox_admission_completion_recovery() {
             let effects:i32=sqlx::query_scalar("SELECT applied FROM identity.outbox_domain_effect").fetch_one(&owner).await.unwrap();
             assert_eq!(effects,1);
             assert_eq!(state(&owner).await,(0,0));
+        }
+        "second-send"=>{
+            let second=event(a,234);
+            let mut tx=owner.begin().await.unwrap();
+            sqlx::query("UPDATE identity.outbox_domain_effect SET applied=applied+1").execute(&mut *tx).await.unwrap();
+            outbox.enqueue(&mut tx,&second).await.unwrap();
+            tx.commit().await.unwrap();
+            let claim=outbox.claim(&owner,300).await.unwrap().unwrap();
+            assert_eq!(claim.generation(),1);
+            let nats=std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
+            let recovery=recovery::ScopedRecovery::new(connect(nats,"recovery-a").await,a,recovery_pin("a")).unwrap();
+            let mut producer=ScopedProducer::new(connect(nats,"producer-a").await,a);
+            assert_eq!(recovery.publish_admitted(&inbox,&owner,&mut producer,claim.envelope()).await.unwrap(),2);
+            assert!(outbox.inspect_publication(&owner,&second).await.unwrap().is_none());
+        }
+        "drain"=>{
+            let nats=std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
+            let mut consumer=ScopedConsumer::new(connect(nats,"consumer-a").await,a);
+            for expected in [235,234] {
+                let delivery=next(&mut consumer).await;
+                assert_eq!(delivery.envelope().id(),event(a,expected).id());
+                commit_delivery(&inbox,&owner,delivery,effect).await.unwrap().acknowledge().await.unwrap();
+            }
+            drop(consumer);
+            let recovery=recovery::ScopedRecovery::new(connect(nats,"recovery-a").await,a,recovery_pin("a")).unwrap();
+            assert!(recovery.inspect_drain().await.unwrap().is_drained());
+        }
+        "retired-complete"=>{
+            let second=event(a,234);
+            let claim=outbox.claim(&owner,300).await.unwrap().unwrap();
+            assert_eq!(claim.generation(),2);
+            assert_eq!(claim.envelope().encode(),second.encode());
+            assert_eq!(complete_confirmed_admission(&owner,&claim,1,2,pin).await.unwrap_err(),AdmissionCompletionError::EvidenceConflict);
+            for (g,seq,p) in [(2,2,pin),(1,1,pin),(1,2,[pin[0],pin[1],pin[0]])] {
+                assert_eq!(complete_retired_confirmed_admission(&owner,&claim,g,seq,p).await.unwrap_err(),AdmissionCompletionError::EvidenceConflict);
+            }
+            assert!(outbox.inspect_publication(&owner,&second).await.unwrap().is_none());
+            complete_retired_confirmed_admission(&owner,&claim,1,2,pin).await.unwrap();
+            assert_eq!(complete_retired_confirmed_admission(&owner,&claim,1,2,pin).await.unwrap_err(),AdmissionCompletionError::LeaseLost);
+            let receipt=outbox.inspect_publication(&owner,&second).await.unwrap().unwrap();
+            assert_eq!((receipt.generation(),receipt.sequence()),(2,2));
+            let checkpoint:(i64,i64,bool)=sqlx::query_as("SELECT generation,admission_floor,admission_event IS NULL
+                FROM identity.recovery_checkpoint").fetch_one(&owner).await.unwrap();
+            assert_eq!(checkpoint,(2,0,true));
+            assert_eq!(state(&owner).await,(2,2));
         }
         _=>panic!("unknown outbox admission phase"),
     }

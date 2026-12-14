@@ -715,6 +715,15 @@ def outbox_admission_contract(port, fixture, pg_port, workspace, command):
         assert admin.api("STREAM.INFO")["state"]["last_seq"] == 1
         assert admin.api("STREAM.INFO")["state"]["messages"] == 1
     phase("observe")
+    phase("second-send")
+    phase("drain")
+    fresh = seal_and_replace_drained_held_fixture(port, fixture, database, pin, expected=2)
+    rotate_drained_held_fixture(fixture, database, pin, fresh)
+    fixture.sql(database, "UPDATE identity.event_outbox SET lease_until=clock_timestamp()-interval '1 second' WHERE state='leased';")
+    phase("retired-complete")
+    with connection(port, "admin-a", "fixture-admin-a") as admin:
+        assert admin.api("STREAM.INFO")["state"]["last_seq"] == 0
+        assert admin.api("STREAM.INFO")["state"]["messages"] == 0
 
 
 def check_held_attribution_diagnostic(fixture, database, pin):
@@ -735,14 +744,14 @@ def check_held_attribution_diagnostic(fixture, database, pin):
     assert admission_blockers(diagnostic, ORG_A, pin) == before
 
 
-def seal_and_replace_drained_held_fixture(port, fixture, database, pin):
+def seal_and_replace_drained_held_fixture(port, fixture, database, pin, expected=1):
     # The independent fixture consumer has already ACKed the exact event.
     # Only the supervisor can mutate topology; no runtime rotation authority.
     args = ",".join(f"'{value}'" for value in pin)
     assert fixture.sql(database, f"SELECT identity.seal_recovery_checkpoint('{ORG_A}','identity',0,{args});") == "sealed"
     with connection(port, "admin-a", "fixture-admin-a") as admin:
-        assert admin.api("STREAM.INFO")["state"]["last_seq"] == 1
-        assert admin.request("$JS.API.CONSUMER.INFO.EVENTS.IDENTITY", b"")["ack_floor"]["stream_seq"] == 1
+        assert admin.api("STREAM.INFO")["state"]["last_seq"] == expected
+        assert admin.request("$JS.API.CONSUMER.INFO.EVENTS.IDENTITY", b"")["ack_floor"]["stream_seq"] == expected
         assert admin.api("STREAM.DELETE")["success"]
         create_stream(admin, ORG_A)
         create_consumer(admin, ORG_A)
