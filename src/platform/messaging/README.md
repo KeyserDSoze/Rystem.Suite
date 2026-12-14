@@ -1590,3 +1590,27 @@ authorize rotation or permit publication. The real SQLx fixture tests
 ordinary seal, recorded resolution, repeated observation, wrong pool,
 stale pin, deliberate inconsistent state and fresh rotation. No
 production migration, ACL or dependency changes.
+
+## Trusted Rust saturation resolution command (#249)
+
+InboxRepository::resolve_saturation_and_seal accepts a typed
+SaturationResolutionCommand carrying the reviewed UUID, external
+maintenance fence reference, generation and expected cursor, with the
+exact enrolled pin. It refuses zero identities, zero generation and
+out-of-range counters before storage access. The scoped transaction
+verifies the tenant marker and invokes the existing owner-only SQL
+resolution routine. A private-field CommittedSealReceipt is constructed
+only after successful commit, binding scope, consumer, command and
+Sealed or Duplicate disposition.
+
+The caller is a trusted maintenance operator and must independently
+establish and maintain the external producer/consumer/topology fence
+and revalidate current broker drain and retained evidence. The command
+and receipt do not establish that fence, authorize rotation or reopen
+admission. There is no automatic retry after uncertain commit: inspect
+the exact current-generation resolution receipt first (#248).
+
+The real SQLx contract exercises invalid/stale requests, wrong tenant,
+exact duplicate and conflicting fence, successful committed receipt
+and stale retry after rotation. No production migration, ACL or
+dependency changes; no public recovery orchestration is exposed.
