@@ -2443,6 +2443,20 @@ async fn real_outbox_admission_completion_recovery() {
             }
             let ready=recovery.inspect_relay_readiness(&outbox,&inbox,&owner).await.unwrap();
             assert!(matches!(ready,RelayReadiness::ReadyToProbe{generation:2,cursor:0}));
+            // Explicitly stopped session with no pending reservation needs
+            // neither live topology nor a publication attempt.
+            let db_only=recovery::ScopedRecovery::new(connect(nats,"producer-a").await,a,recovery_pin("a")).unwrap();
+            let mut stopped=recovery::RelaySupervisor::new(a,recovery_pin("a"),
+                recovery::RelayRunConfig::new(30,10,20,1).unwrap()).unwrap();
+            let (stop,receiver)=recovery::relay_shutdown_channel();
+            stop.request_stop();
+            let report=db_only.run_supervised_relay(&outbox,&inbox,&owner,&mut producer,&mut stopped,receiver).await.unwrap();
+            assert_eq!(report.exit,recovery::RelayRunExit::Shutdown);
+            assert_eq!(report.metrics.ticks,0);
+            let evidence=db_only.inspect_relay_post_session_evidence(&outbox,&inbox,&owner,&stopped,32).await.unwrap();
+            assert_eq!(evidence.database.outcome,recovery::RelayPostSessionOutcome::Finished(report));
+            assert!(evidence.database.blockers.is_clear());
+            assert_eq!(evidence.pending,None);
             let after:Vec<(Vec<u8>,i64,String)>=sqlx::query_as(
                 "SELECT uuid_send(event_id),generation,state FROM identity.event_outbox ORDER BY event_id")
                 .fetch_all(&owner).await.unwrap();
@@ -2521,6 +2535,8 @@ async fn real_outbox_admission_completion_recovery() {
             // Rejected or unstarted invocations have no post-session review.
             assert_eq!(recovery.inspect_relay_post_session(&outbox,&inbox,&owner,&pinned_supervisor,32).await.unwrap_err(),
                 RelayPostSessionError::NotStarted);
+            assert_eq!(recovery.inspect_relay_post_session_evidence(&outbox,&inbox,&owner,&pinned_supervisor,32).await.unwrap_err(),
+                RelayPostSessionError::NotStarted);
             let (_stop,receiver)=recovery::relay_shutdown_channel();
             {
                 let reviewed_pin=recovery_pin("a");
@@ -2560,6 +2576,19 @@ async fn real_outbox_admission_completion_recovery() {
             assert!(review.backlog.entries().iter().any(|entry| entry.event_id==uncertain.id()
                 && entry.evidence==BacklogEvidence::Pending));
             assert!(review.backlog.continuation().is_none());
+            assert_eq!(wrong_recovery.inspect_relay_post_session_evidence(&outbox,&inbox,&owner,&pinned_supervisor,32).await.unwrap_err(),
+                RelayPostSessionError::IncarnationMismatch);
+            assert_eq!(recovery.inspect_relay_post_session_evidence(&foreign,&inbox,&owner,&pinned_supervisor,32).await.unwrap_err(),
+                RelayPostSessionError::ScopeMismatch);
+            assert_eq!(recovery.inspect_relay_post_session_evidence(&outbox,&inbox,&owner,&pinned_supervisor,33).await.unwrap_err(),
+                RelayPostSessionError::InvalidLimit);
+            assert!(matches!(review_db_only.inspect_relay_post_session_evidence(&outbox,&inbox,&owner,&pinned_supervisor,32).await,
+                Err(RelayPostSessionError::PendingEvidence(_))));
+            let evidence=recovery.inspect_relay_post_session_evidence(&outbox,&inbox,&owner,&pinned_supervisor,32).await.unwrap();
+            assert_eq!(evidence.database,review);
+            assert_eq!(evidence.pending,Some(recovery::PendingTerminalObservation::Pending{
+                position:recovery::PendingSequenceStatus::Unallocated{sequence:5,source_high:4},
+                terminal:repository::TerminalOutcome::Missing}));
             assert!(inspect_admission_completion(&owner,&confirmed).await.unwrap().is_none());
             assert_eq!(inspect_admission_evidence(&owner,&uncertain).await.unwrap(),AdmissionEvidence::Pending);
             let after_review:Vec<(Vec<u8>,i64,String)>=sqlx::query_as(

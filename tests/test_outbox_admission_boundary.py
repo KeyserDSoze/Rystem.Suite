@@ -247,3 +247,16 @@ class OutboxAdmissionBoundary(unittest.TestCase):
         self.assertLess(body.index("inspect_backlog_page("),body.rindex("repo.inspect_admission_blockers("))
         self.assertIn("RelayPostSessionError::ObservationChanged",body)
         self.assertNotRegex(body,r"\b(relay_tick|verify_incarnation|recover_next_confirmed|publish_expected|reconcile_pending|claim_for_recovery)\b")
+
+    def test_post_session_evidence_is_conditional_and_read_only(self):
+        source = (ROOT / "probes/inbox-ack/recovery.rs").read_text(encoding="utf-8")
+        body = source.split("pub async fn inspect_relay_post_session_evidence(",1)[1].split("\n    }",1)[0]
+        self.assertEqual(body.count("self.inspect_relay_post_session("),2)
+        self.assertLess(body.index("self.inspect_relay_post_session("),body.index("!first.blockers.pending_reservation"))
+        self.assertLess(body.index("!first.blockers.pending_reservation"),body.index("self.inspect_pending_terminal("))
+        self.assertEqual(body.count("repo.load_pending_admission("),2)
+        self.assertLess(body.index("repo.load_pending_admission("),body.index("self.inspect_pending_terminal("))
+        self.assertLess(body.index("self.inspect_pending_terminal("),body.rindex("repo.load_pending_admission("))
+        self.assertIn("RelayPostSessionError::ObservationChanged",body)
+        self.assertIn("RelayPostSessionError::PendingEvidence",body)
+        self.assertNotRegex(body,r"\b(relay_tick|reconcile_pending|recover_next_confirmed|publish_expected|claim_for_recovery|confirm_retained_publication|cancel_fenced_pending)\b")
