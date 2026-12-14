@@ -412,12 +412,32 @@ impl InboxRepository {
             .ok_or(InboxError::InvalidTerminalDecision)?;
         let high = i64::try_from(high).ok().filter(|n| *n >= missing)
             .ok_or(InboxError::InvalidTerminalDecision)?;
+        self.record_incident(pool, missing - 1, high, IncidentReason::Gap, pin).await
+    }
+
+    /// Trusted finite saturation observation; does not release an existing latch.
+    pub async fn record_saturation_incident(
+        &self, pool: &PgPool, cursor: u64, high: u64, pin: [&str; 3],
+    ) -> Result<IncidentDisposition, InboxError> {
+        let cursor = i64::try_from(cursor).map_err(|_| InboxError::InvalidTerminalDecision)?;
+        let high = i64::try_from(high).ok().filter(|n| *n >= cursor)
+            .ok_or(InboxError::InvalidTerminalDecision)?;
+        self.record_incident(pool, cursor, high, IncidentReason::Saturated, pin).await
+    }
+
+    async fn record_incident(&self, pool: &PgPool, cursor: i64, high: i64,
+        reason: IncidentReason, pin: [&str; 3]) -> Result<IncidentDisposition, InboxError>
+    {
+        let reason = match reason {
+            IncidentReason::Gap => "gap",
+            IncidentReason::Saturated => "saturated",
+        };
         let mut tx = pool.begin().await.map_err(|_| InboxError::Storage)?;
         self.verify_marker(&mut tx).await?;
         let status: String = sqlx::query_scalar(
-            "SELECT identity.record_recovery_incident($1::uuid,$2,$3,$4,'gap',$5,$6,$7)",
-        ).bind(&self.organization).bind(self.consumer.as_str()).bind(missing - 1).bind(high)
-            .bind(pin[0]).bind(pin[1]).bind(pin[2])
+            "SELECT identity.record_recovery_incident($1::uuid,$2,$3,$4,$5,$6,$7,$8)",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(cursor).bind(high)
+            .bind(reason).bind(pin[0]).bind(pin[1]).bind(pin[2])
             .fetch_one(&mut *tx).await.map_err(registration_error)?;
         let disposition = match status.as_str() {
             "recorded" => IncidentDisposition::Recorded,

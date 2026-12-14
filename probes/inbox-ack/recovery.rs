@@ -61,6 +61,31 @@ pub enum GapLatch {
     Latched { advisory_sequence: u64, high_watermark: u64, disposition: IncidentDisposition },
 }
 
+/// Durable saturation latch; NotObserved never clears an earlier incident.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaturationLatch {
+    NotObserved,
+    Latched { high_watermark: u64, disposition: IncidentDisposition },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AdvisoryCapacity {
+    high: u64,
+    messages: u64,
+    max_messages: u64,
+    bytes: u64,
+    max_bytes: u64,
+    max_message: u64,
+}
+
+impl AdvisoryCapacity {
+    fn saturated(self) -> bool {
+        // All fields are bounded by i64::MAX and max_message is positive.
+        self.messages == self.max_messages
+            || self.max_bytes - self.bytes < self.max_message + 512
+    }
+}
+
 /// Exact server creation identities recorded by a trusted administrator.
 /// Never derive the expected pin from untrusted discovery responses.
 #[derive(Clone, PartialEq, Eq)]
@@ -279,6 +304,64 @@ impl ScopedRecovery {
             .await.map_err(RecoveryError::Inbox)?;
         self.verify_incarnation().await?;
         Ok(snapshot)
+    }
+
+    /// Persist only a fresh, stable finite advisory saturation observation.
+    /// No headroom observation authorizes admission or clears an incident.
+    pub async fn latch_saturation(&self, repo: &InboxRepository, pool: &PgPool)
+        -> Result<SaturationLatch, RecoveryError>
+    {
+        let next = self.next_advisory(repo, pool).await?;
+        let cursor = next.checked_sub(1).ok_or(RecoveryError::InvalidEvidence)?;
+        let capacity = self.advisory_capacity().await?;
+        if capacity.high < cursor || self.advisory_capacity().await? != capacity {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        if self.next_advisory(repo, pool).await? != next {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        if !capacity.saturated() {
+            return Ok(SaturationLatch::NotObserved);
+        }
+        let disposition = repo.record_saturation_incident(pool, cursor, capacity.high,
+            self.pin.values()).await.map_err(RecoveryError::Inbox)?;
+        Ok(SaturationLatch::Latched { high_watermark: capacity.high, disposition })
+    }
+
+    async fn advisory_capacity(&self) -> Result<AdvisoryCapacity, RecoveryError> {
+        let (events, exhaustion) = self.topology().await?;
+        for config in [&events["config"], &exhaustion["config"]] {
+            if config["retention"].as_str() != Some("limits")
+                || config["discard"].as_str() != Some("new")
+                || config["storage"].as_str() != Some("file")
+                || config["max_age"].as_u64() != Some(0)
+                || config["num_replicas"].as_u64() != Some(1)
+            {
+                return Err(RecoveryError::InvalidEvidence);
+            }
+        }
+        if events["state"]["consumer_count"].as_u64() != Some(1) {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        let number = |value: &Value| value.as_u64().filter(|n| *n <= i64::MAX as u64)
+            .ok_or(RecoveryError::InvalidEvidence);
+        let config = &exhaustion["config"];
+        let state = &exhaustion["state"];
+        let capacity = AdvisoryCapacity {
+            high: number(&state["last_seq"])?,
+            messages: number(&state["messages"])?,
+            max_messages: number(&config["max_msgs"])?,
+            bytes: number(&state["bytes"])?,
+            max_bytes: number(&config["max_bytes"])?,
+            max_message: number(&config["max_msg_size"])?,
+        };
+        if capacity.max_messages == 0 || capacity.max_bytes == 0 || capacity.max_message == 0
+            || capacity.messages > capacity.max_messages || capacity.messages > capacity.high
+            || capacity.bytes > capacity.max_bytes || capacity.max_message > capacity.max_bytes
+        {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        Ok(capacity)
     }
 
     async fn advisory_high_watermark(&self) -> Result<u64, RecoveryError> {
