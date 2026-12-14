@@ -2753,3 +2753,14 @@ rows are not selected, and active leases remain untouched. Two competing
 claimers cannot acquire the same live lease. The database-only worker tick
 completes one selected event or observes no eligible work; it neither sends
 nor loops. No new production migration or privilege change.
+
+## Distinct occupied outbox evidence (#360)
+
+Event-keyed admission discovery now separately checks the actual occupied
+frame recorded by a fenced cancellation, with a bounded indexed lookup.
+The original generation, pin, sequence floor and mutually exclusive
+finalization must agree. Occupied is a typed non-action, not confirmation
+of that event's own admission and not authority to send it again. Altered
+frames, duplicate or contradictory history and invalid boundaries fail
+closed. Cancellation observations receive the same boundary validation.
+No automatic send, cancellation, release or production privilege change.

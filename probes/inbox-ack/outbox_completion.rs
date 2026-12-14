@@ -116,6 +116,7 @@ pub enum AdmissionEvidence {
     Unproven,
     Pending,
     Cancelled,
+    Occupied,
     Current(AdmissionReference),
     Retired(AdmissionReference),
 }
@@ -139,6 +140,7 @@ pub async fn inspect_admission_evidence(
             "unproven"=>Ok(AdmissionEvidence::Unproven),
             "pending"=>Ok(AdmissionEvidence::Pending),
             "cancelled"=>Ok(AdmissionEvidence::Cancelled),
+            "occupied"=>Ok(AdmissionEvidence::Occupied),
             _=>Err(AdmissionCompletionError::EvidenceConflict),
         },
         (status,Some(g),Some(s),Some(e),Some(x),Some(c)) if g>0 && s>0 => {
@@ -163,8 +165,8 @@ pub async fn complete_discovered_admission(
             complete_confirmed_admission(pool,claim,reference.generation(),reference.sequence(),reference.pin()).await,
         AdmissionEvidence::Retired(reference) =>
             complete_retired_confirmed_admission(pool,claim,reference.generation(),reference.sequence(),reference.pin()).await,
-        AdmissionEvidence::Unproven | AdmissionEvidence::Pending | AdmissionEvidence::Cancelled =>
-            Err(AdmissionCompletionError::NotConfirmed),
+        AdmissionEvidence::Unproven | AdmissionEvidence::Pending | AdmissionEvidence::Cancelled
+            | AdmissionEvidence::Occupied => Err(AdmissionCompletionError::NotConfirmed),
     }
 }
 
@@ -175,6 +177,7 @@ pub enum ClaimRecovery {
     Unproven,
     Pending,
     Cancelled,
+    Occupied,
     Completed(OutboxAdmissionReceipt),
     AlreadyCompleted(OutboxAdmissionReceipt),
 }
@@ -203,6 +206,7 @@ pub async fn recover_claimed_admission(
         AdmissionEvidence::Unproven=>return Ok(ClaimRecovery::Unproven),
         AdmissionEvidence::Pending=>return Ok(ClaimRecovery::Pending),
         AdmissionEvidence::Cancelled=>return Ok(ClaimRecovery::Cancelled),
+        AdmissionEvidence::Occupied=>return Ok(ClaimRecovery::Occupied),
         AdmissionEvidence::Current(reference) | AdmissionEvidence::Retired(reference)=>reference,
     };
     let completed=match complete_discovered_admission(pool,claim,&evidence).await {

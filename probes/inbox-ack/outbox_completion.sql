@@ -223,6 +223,32 @@ CREATE INDEX outbox_confirmation_by_event ON identity.admission_confirmation
 CREATE INDEX outbox_cancellation_by_event ON identity.admission_cancellation
     (organization_id,consumer,pending_event,generation,source_sequence);
 
+CREATE INDEX outbox_occupied_by_event ON identity.admission_cancellation
+    (organization_id,consumer,occupied_event,generation,source_sequence);
+
+-- A cancellation or occupant is only meaningful at its original exact
+-- current or fully retired boundary. This read does not authorize action.
+CREATE FUNCTION identity.outbox_admission_position_matches(
+    p_org uuid,p_generation bigint,p_sequence bigint,p_events text,p_exhaustion text,p_durable text
+) RETURNS boolean
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+    SELECT EXISTS (SELECT 1 FROM identity.recovery_checkpoint c
+        WHERE c.organization_id=p_org AND c.consumer='identity'
+          AND p_generation>0 AND p_sequence>0 AND (
+            (c.generation=p_generation AND c.admission_floor>=p_sequence
+             AND (c.admission_sequence IS NULL OR c.admission_sequence>p_sequence)
+             AND c.events_created=p_events AND c.exhaustion_created=p_exhaustion
+             AND c.consumer_created=p_durable)
+            OR (c.generation>p_generation AND EXISTS (
+                SELECT 1 FROM identity.recovery_retired t
+                WHERE t.organization_id=p_org AND t.consumer='identity'
+                  AND t.generation=p_generation AND t.admission_floor>=p_sequence
+                  AND t.pruned_through=t.last_advisory
+                  AND t.events_created=p_events AND t.exhaustion_created=p_exhaustion
+                  AND t.consumer_created=p_durable))))
+$body$;
+REVOKE ALL ON FUNCTION identity.outbox_admission_position_matches(uuid,bigint,bigint,text,text,text) FROM PUBLIC;
+
 CREATE FUNCTION identity.inspect_outbox_admission_evidence(p_org uuid,p_id uuid,p_frame bytea)
 RETURNS TABLE(status text,admission_generation bigint,source_sequence bigint,
     events_created text,exhaustion_created text,consumer_created text)
@@ -235,6 +261,7 @@ DECLARE
     stored identity.event_outbox%ROWTYPE;
     confirmations integer := 0;
     cancellations integer := 0;
+    occupants integer := 0;
     boundary text;
     found_generation bigint;
     found_sequence bigint;
@@ -311,6 +338,8 @@ BEGIN
         cancellations := cancellations+1;
         IF cancellations>1 OR k.pending_frame IS DISTINCT FROM p_frame
            OR confirmations<>0
+           OR NOT identity.outbox_admission_position_matches(p_org,k.generation,k.source_sequence,
+               k.events_created,k.exhaustion_created,k.consumer_created)
            OR EXISTS (SELECT 1 FROM identity.admission_confirmation x
                WHERE x.organization_id=p_org AND x.consumer='identity'
                  AND x.generation=k.generation AND x.source_sequence=k.source_sequence) THEN
@@ -319,11 +348,28 @@ BEGIN
         -- A cancellation observation only blocks autonomous action.
         -- It is not proof of non-publication or authorization to retry.
     END LOOP;
+    FOR k IN SELECT q.* FROM identity.admission_cancellation q
+        WHERE q.organization_id=p_org AND q.consumer='identity' AND q.occupied_event=p_id
+        ORDER BY q.generation,q.source_sequence LIMIT 2
+    LOOP
+        occupants := occupants+1;
+        IF occupants>1 OR k.occupied_frame IS DISTINCT FROM p_frame
+           OR confirmations<>0 OR cancellations<>0
+           OR NOT identity.outbox_admission_position_matches(p_org,k.generation,k.source_sequence,
+               k.events_created,k.exhaustion_created,k.consumer_created)
+           OR EXISTS (SELECT 1 FROM identity.admission_confirmation x
+               WHERE x.organization_id=p_org AND x.consumer='identity'
+                 AND x.generation=k.generation AND x.source_sequence=k.source_sequence) THEN
+            RAISE EXCEPTION 'ambiguous outbox occupied evidence' USING ERRCODE='55000';
+        END IF;
+    END LOOP;
     IF c.admission_event=p_id THEN
-        IF c.admission_frame IS DISTINCT FROM p_frame OR confirmations<>0 OR cancellations<>0 THEN
+        IF c.admission_frame IS DISTINCT FROM p_frame OR confirmations<>0 OR cancellations<>0 OR occupants<>0 THEN
             RAISE EXCEPTION 'outbox pending evidence conflict' USING ERRCODE='55000';
         END IF;
         boundary := 'pending';
+    ELSIF occupants=1 THEN
+        boundary := 'occupied';
     ELSIF cancellations=1 THEN
         boundary := 'cancelled';
     ELSIF confirmations=0 THEN
