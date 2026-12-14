@@ -2482,3 +2482,47 @@ async fn real_outbox_admission_completion_recovery() {
         _=>panic!("unknown outbox admission phase"),
     }
 }
+
+
+#[test]
+fn relay_scheduler_backs_off_only_safe_observations_and_stops_stickily() {
+    use recovery::{RelaySchedule,RelayDecision,RelayStopReason,RelayTick,RelayTickError,
+        FirstPublicationTickError,OutboxRelayError,RecoveryError};
+    use outbox_completion::{AdmissionCompletionError,RecoveryTickError};
+    use outbox_repository::RepositoryError;
+    assert!(RelaySchedule::new(0,100).is_err());
+    assert!(RelaySchedule::new(101,100).is_err());
+    assert!(RelaySchedule::new(1,300001).is_err());
+    let mut policy=RelaySchedule::new(10,35).unwrap();
+    let idle=Ok(RelayTick::Idle);
+    let unavailable=Err(RelayTickError::Publication(
+        FirstPublicationTickError::Recovery(RecoveryError::Unavailable)));
+    for (result,delay) in [(&idle,10),(&unavailable,20),(&idle,35),(&idle,35)] {
+        assert_eq!(policy.observe(result),RelayDecision::AgainAfter{milliseconds:delay});
+    }
+    assert_eq!(policy.observe(&Ok(RelayTick::Published{sequence:1})),RelayDecision::AgainAfter{milliseconds:0});
+    assert_eq!(policy.observe(&idle),RelayDecision::AgainAfter{milliseconds:10});
+    let failures=[
+        (RelayTickError::ScopeMismatch,RelayStopReason::ScopeMismatch),
+        (RelayTickError::Publication(FirstPublicationTickError::Recovery(RecoveryError::IncarnationMismatch)),RelayStopReason::ReviewRequired),
+        (RelayTickError::Recovery(RecoveryTickError::Claim(RepositoryError::Storage)),RelayStopReason::ReviewRequired),
+        (RelayTickError::Publication(FirstPublicationTickError::Claim(RepositoryError::Storage)),RelayStopReason::ReviewRequired),
+        (RelayTickError::Publication(FirstPublicationTickError::Publication(
+            OutboxRelayError::Reservation(RecoveryError::Unavailable))),RelayStopReason::ReviewRequired),
+        (RelayTickError::Publication(FirstPublicationTickError::Publication(
+            OutboxRelayError::UncertainPublication{sequence:2,error:RecoveryError::Unavailable})),RelayStopReason::UncertainPublication),
+        (RelayTickError::Publication(FirstPublicationTickError::Publication(
+            OutboxRelayError::Completion{sequence:2,error:AdmissionCompletionError::Storage})),RelayStopReason::CompletionUncertain),
+    ];
+    for (failure,reason) in failures {
+        let mut policy=RelaySchedule::new(1,300000).unwrap();
+        assert_eq!(policy.observe(&Err(failure)),RelayDecision::Stop(reason));
+        assert_eq!(policy.observe(&idle),RelayDecision::Stop(reason));
+        assert_eq!(policy.observe(&Ok(RelayTick::Published{sequence:3})),RelayDecision::Stop(reason));
+    }
+    let mut policy=RelaySchedule::new(200000,300000).unwrap();
+    for _ in 0..100 {
+        let RelayDecision::AgainAfter{milliseconds}=policy.observe(&idle) else {panic!("idle cannot stop")};
+        assert!(milliseconds<=300000);
+    }
+}
