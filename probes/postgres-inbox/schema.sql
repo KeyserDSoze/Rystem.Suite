@@ -822,6 +822,10 @@ BEGIN
        OR c.consumer_created IS DISTINCT FROM p_durable THEN
         RAISE EXCEPTION 'activation checkpoint mismatch' USING ERRCODE='55000';
     END IF;
+    IF EXISTS (SELECT 1 FROM identity.recovery_gap_resolution g
+        WHERE g.organization_id=p_org AND g.consumer=p_consumer AND g.generation=p_previous) THEN
+        RAISE EXCEPTION 'gap generation requires explicit gap activation' USING ERRCODE='55000';
+    END IF;
     SELECT q.* INTO x FROM identity.recovery_resolution q
       JOIN identity.recovery_retired t ON t.organization_id=q.organization_id
         AND t.consumer=q.consumer AND t.generation=q.generation
@@ -985,6 +989,19 @@ BEGIN
        OR c.consumer_created IS DISTINCT FROM p_durable
        OR c.generation=9223372036854775807 THEN
         RAISE EXCEPTION 'rotation requires exact sealed generation' USING ERRCODE='55000';
+    END IF;
+    -- Gap retirement has a separate exact audit and must carry the same hold
+    -- across rotation. The new generation will require separate activation.
+    IF EXISTS (SELECT 1 FROM identity.recovery_gap_resolution x
+        WHERE x.organization_id=p_org AND x.consumer=p_consumer AND x.generation=c.generation) THEN
+        IF NOT identity.gap_resolution_matches(p_org,p_consumer,c.generation,c.last_advisory,
+               c.admission_floor,c.events_created,c.exhaustion_created,c.consumer_created)
+           OR NOT identity.maintenance_openings_consistent(p_org,p_consumer,c.maintenance_hold_id)
+           OR NOT EXISTS (SELECT 1 FROM identity.recovery_gap_resolution x
+                WHERE x.organization_id=p_org AND x.consumer=p_consumer AND x.generation=c.generation
+                  AND x.hold_id=c.maintenance_hold_id) THEN
+            RAISE EXCEPTION 'gap rotation evidence mismatch' USING ERRCODE='55000';
+        END IF;
     END IF;
     IF identity.recovery_activation_pending(p_org,p_consumer,c.generation) THEN
         RAISE EXCEPTION 'rotated generation activation pending' USING ERRCODE='55000';
@@ -1541,3 +1558,297 @@ BEGIN
 END;
 $body$;
 REVOKE ALL ON FUNCTION identity.authorize_pending_replay(uuid,text,uuid,bigint,bigint,bigint,uuid,bytea,text,text,text) FROM PUBLIC;
+
+
+-- A gap has no recoverable advisory identity. Preserve the last genuinely
+-- processed cursor, separately record the one missing position, and never
+-- manufacture a recovery journal row.
+CREATE TABLE identity.recovery_gap_resolution (
+    organization_id uuid NOT NULL,
+    consumer text COLLATE "C" NOT NULL,
+    generation bigint NOT NULL CHECK (generation>0),
+    review_id uuid NOT NULL,
+    fence_id uuid NOT NULL CHECK (fence_id<>'00000000-0000-0000-0000-000000000000'),
+    hold_id uuid NOT NULL,
+    final_cursor bigint NOT NULL CHECK (final_cursor>=0),
+    missing_advisory bigint NOT NULL CHECK (missing_advisory>0 AND missing_advisory-1=final_cursor),
+    source_high bigint NOT NULL CHECK (source_high BETWEEN 1 AND 32),
+    resolved_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (organization_id,consumer,generation),
+    UNIQUE (organization_id,consumer,review_id),
+    FOREIGN KEY (organization_id,consumer,review_id)
+        REFERENCES identity.recovery_gap_review(organization_id,consumer,review_id),
+    FOREIGN KEY (organization_id,consumer,hold_id)
+        REFERENCES identity.maintenance_hold(organization_id,consumer,hold_id)
+);
+REVOKE ALL ON identity.recovery_gap_resolution FROM PUBLIC;
+CREATE TRIGGER recovery_gap_resolution_append_only
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON identity.recovery_gap_resolution
+    FOR EACH STATEMENT EXECUTE FUNCTION identity.reject_recovery_review_mutation();
+
+-- Shared immutable evidence comparison against a named generation boundary.
+-- Does not observe live broker state or re-authorize a maintenance action.
+CREATE FUNCTION identity.gap_resolution_matches(
+    p_org uuid,p_consumer text,p_generation bigint,p_cursor bigint,p_floor bigint,
+    p_events text,p_exhaustion text,p_durable text
+) RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+    SELECT EXISTS (
+        SELECT 1 FROM identity.recovery_gap_resolution x
+        JOIN identity.recovery_gap_review r ON r.organization_id=x.organization_id
+          AND r.consumer=x.consumer AND r.review_id=x.review_id
+        JOIN identity.maintenance_hold h ON h.organization_id=x.organization_id
+          AND h.consumer=x.consumer AND h.hold_id=x.hold_id
+        WHERE x.organization_id=p_org AND x.consumer=p_consumer AND x.generation=p_generation
+          AND x.final_cursor=p_cursor AND x.missing_advisory-1=p_cursor
+          AND x.source_high>=p_floor AND x.source_high=r.source_high
+          AND r.generation=x.generation AND r.missing_advisory=x.missing_advisory
+          AND r.advisory_high=x.missing_advisory AND r.observed_high=x.missing_advisory
+          AND r.observed_cursor=x.final_cursor
+          AND r.events_created=p_events AND r.exhaustion_created=p_exhaustion AND r.consumer_created=p_durable
+          AND cardinality(r.event_ids)=x.source_high AND cardinality(r.frames_hex)=x.source_high
+          AND cardinality(r.outcomes)=x.source_high
+          AND array_ndims(r.event_ids)=1 AND array_ndims(r.frames_hex)=1 AND array_ndims(r.outcomes)=1
+          AND array_lower(r.event_ids,1)=1 AND array_lower(r.frames_hex,1)=1 AND array_lower(r.outcomes,1)=1
+          AND array_position(r.outcomes,NULL) IS NULL AND r.outcomes <@ ARRAY['applied','quarantined']::text[]
+          AND ((h.generation=x.generation AND h.events_created=p_events
+                  AND h.exhaustion_created=p_exhaustion AND h.consumer_created=p_durable)
+              OR EXISTS (SELECT 1 FROM identity.recovery_retired t
+                  WHERE t.organization_id=x.organization_id AND t.consumer=x.consumer
+                    AND t.generation=h.generation AND t.generation<x.generation
+                    AND t.events_created=h.events_created AND t.exhaustion_created=h.exhaustion_created
+                    AND t.consumer_created=h.consumer_created AND t.pruned_through=t.last_advisory))
+          AND NOT EXISTS (SELECT 1 FROM identity.recovery_resolution z
+              WHERE z.organization_id=x.organization_id AND z.consumer=x.consumer AND z.generation=x.generation))
+$body$;
+REVOKE ALL ON FUNCTION identity.gap_resolution_matches(uuid,text,bigint,bigint,bigint,text,text,text) FROM PUBLIC;
+
+-- Trusted operator must maintain independent external fencing and prove the
+-- exact pinned source and consumer drain, with no retained advisory suffix.
+CREATE FUNCTION identity.resolve_gap_and_seal(
+    p_org uuid,p_consumer text,p_review uuid,p_fence uuid,p_hold uuid,p_generation bigint,p_cursor bigint,
+    p_events text,p_exhaustion text,p_durable text
+) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    c identity.recovery_checkpoint%ROWTYPE;
+    r identity.recovery_gap_review%ROWTYPE;
+    prior identity.recovery_gap_resolution%ROWTYPE;
+    status text;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'gap resolution requires read committed' USING ERRCODE='25000';
+    END IF;
+    IF p_review IS NULL OR p_review='00000000-0000-0000-0000-000000000000'
+       OR p_fence IS NULL OR p_fence='00000000-0000-0000-0000-000000000000'
+       OR p_hold IS NULL OR p_hold='00000000-0000-0000-0000-000000000000'
+       OR p_generation IS NULL OR p_generation<1 OR p_cursor IS NULL OR p_cursor<0
+       OR p_cursor=9223372036854775807 THEN
+        RAISE EXCEPTION 'invalid gap resolution reference' USING ERRCODE='23514';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity
+                   WHERE singleton AND organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign recovery scope' USING ERRCODE='23503';
+    END IF;
+    SELECT q.* INTO c FROM identity.recovery_checkpoint q
+        WHERE q.organization_id=p_org AND q.consumer=p_consumer FOR UPDATE;
+    IF NOT FOUND OR c.generation IS DISTINCT FROM p_generation OR c.last_advisory IS DISTINCT FROM p_cursor
+       OR c.events_created IS DISTINCT FROM p_events OR c.exhaustion_created IS DISTINCT FROM p_exhaustion
+       OR c.consumer_created IS DISTINCT FROM p_durable OR c.admission_event IS NOT NULL
+       OR c.maintenance_hold_id IS DISTINCT FROM p_hold
+       OR NOT identity.maintenance_openings_consistent(p_org,p_consumer,c.maintenance_hold_id)
+       OR identity.recovery_activation_pending(p_org,p_consumer,c.generation) THEN
+        RAISE EXCEPTION 'gap resolution checkpoint mismatch' USING ERRCODE='55000';
+    END IF;
+    SELECT q.* INTO prior FROM identity.recovery_gap_resolution q
+        WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.generation=c.generation;
+    IF FOUND THEN
+        IF prior.review_id IS DISTINCT FROM p_review OR prior.fence_id IS DISTINCT FROM p_fence
+           OR prior.hold_id IS DISTINCT FROM p_hold OR prior.final_cursor IS DISTINCT FROM p_cursor THEN
+            RAISE EXCEPTION 'gap resolution collision' USING ERRCODE='23505';
+        END IF;
+        IF NOT c.sealed OR NOT identity.gap_resolution_matches(p_org,p_consumer,c.generation,c.last_advisory,
+                c.admission_floor,c.events_created,c.exhaustion_created,c.consumer_created)
+           OR EXISTS (SELECT 1 FROM identity.recovery_incident i WHERE i.organization_id=p_org
+                AND i.consumer=p_consumer AND i.generation=c.generation) THEN
+            RAISE EXCEPTION 'gap resolution state mismatch' USING ERRCODE='55000';
+        END IF;
+        RETURN 'duplicate';
+    END IF;
+    IF c.sealed OR EXISTS (SELECT 1 FROM identity.recovery_resolution x WHERE x.organization_id=p_org
+           AND x.consumer=p_consumer AND x.generation=c.generation)
+       OR EXISTS (SELECT 1 FROM identity.recovery_incident i WHERE i.organization_id=p_org
+           AND i.consumer=p_consumer AND i.generation=c.generation AND i.reason<>'gap') THEN
+        RAISE EXCEPTION 'another resolution or incident blocks gap seal' USING ERRCODE='55000';
+    END IF;
+    SELECT q.* INTO r FROM identity.recovery_gap_review q
+        WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.review_id=p_review;
+    IF NOT FOUND OR r.generation<>c.generation OR r.missing_advisory-1<>p_cursor
+       OR r.advisory_high<>r.missing_advisory OR r.observed_high<>r.missing_advisory
+       OR r.source_high<c.admission_floor THEN
+        RAISE EXCEPTION 'single gap review mismatch' USING ERRCODE='55000';
+    END IF;
+    -- Reuse the existing-only exact terminal evidence comparison under
+    -- checkpoint/event-key locks. No new review can be inserted.
+    status:=identity.record_gap_review(p_org,p_consumer,p_review,p_generation,p_cursor,
+        r.observed_cursor,r.observed_high,r.advisory_high,p_events,p_exhaustion,p_durable,
+        r.event_ids,r.frames_hex,true);
+    IF status IS DISTINCT FROM 'duplicate' THEN
+        RAISE EXCEPTION 'gap review not revalidated' USING ERRCODE='55000';
+    END IF;
+    INSERT INTO identity.recovery_gap_resolution(organization_id,consumer,generation,review_id,fence_id,
+        hold_id,final_cursor,missing_advisory,source_high)
+    VALUES(p_org,p_consumer,c.generation,p_review,p_fence,p_hold,p_cursor,r.missing_advisory,r.source_high);
+    IF NOT identity.gap_resolution_matches(p_org,p_consumer,c.generation,c.last_advisory,
+        c.admission_floor,c.events_created,c.exhaustion_created,c.consumer_created) THEN
+        RAISE EXCEPTION 'gap resolution evidence mismatch' USING ERRCODE='55000';
+    END IF;
+    DELETE FROM identity.recovery_incident i WHERE i.organization_id=p_org AND i.consumer=p_consumer
+        AND i.generation=c.generation AND i.reason='gap';
+    -- The regular seal checks journal contiguity up to the original cursor.
+    -- Failure rolls back the immutable audit and incident deletion.
+    RETURN identity.seal_recovery_checkpoint(p_org,p_consumer,p_cursor,p_events,p_exhaustion,p_durable);
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.resolve_gap_and_seal(uuid,text,uuid,uuid,uuid,bigint,bigint,text,text,text) FROM PUBLIC;
+
+CREATE TABLE identity.recovery_gap_activation (
+    organization_id uuid NOT NULL,
+    consumer text COLLATE "C" NOT NULL,
+    generation bigint NOT NULL CHECK (generation>1),
+    previous_generation bigint NOT NULL CHECK (previous_generation=generation-1),
+    review_id uuid NOT NULL,
+    fence_id uuid NOT NULL,
+    hold_id uuid NOT NULL,
+    events_created text NOT NULL,
+    exhaustion_created text NOT NULL,
+    consumer_created text NOT NULL,
+    activated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (organization_id,consumer,generation),
+    FOREIGN KEY (organization_id,consumer,previous_generation)
+        REFERENCES identity.recovery_gap_resolution(organization_id,consumer,generation)
+);
+REVOKE ALL ON identity.recovery_gap_activation FROM PUBLIC;
+CREATE TRIGGER recovery_gap_activation_append_only
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON identity.recovery_gap_activation
+    FOR EACH STATEMENT EXECUTE FUNCTION identity.reject_recovery_review_mutation();
+
+-- Exact activation remains observable after the maintenance hold is released.
+CREATE FUNCTION identity.gap_activation_matches(p_org uuid,p_consumer text,p_generation bigint)
+RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+    SELECT EXISTS (
+        SELECT 1 FROM identity.recovery_checkpoint c
+        JOIN identity.recovery_gap_resolution x ON x.organization_id=c.organization_id
+          AND x.consumer=c.consumer AND x.generation=c.generation-1
+        JOIN identity.recovery_retired t ON t.organization_id=x.organization_id
+          AND t.consumer=x.consumer AND t.generation=x.generation
+        JOIN identity.recovery_gap_activation a ON a.organization_id=c.organization_id
+          AND a.consumer=c.consumer AND a.generation=c.generation
+        WHERE c.organization_id=p_org AND c.consumer=p_consumer AND c.generation=p_generation
+          AND a.previous_generation=x.generation AND a.review_id=x.review_id
+          AND a.fence_id=x.fence_id AND a.hold_id=x.hold_id
+          AND a.events_created=c.events_created AND a.exhaustion_created=c.exhaustion_created
+          AND a.consumer_created=c.consumer_created
+          AND t.events_created<>c.events_created AND t.exhaustion_created<>c.exhaustion_created
+          AND t.consumer_created<>c.consumer_created AND t.pruned_through=t.last_advisory
+          AND identity.gap_resolution_matches(t.organization_id,t.consumer,t.generation,t.last_advisory,
+              t.admission_floor,t.events_created,t.exhaustion_created,t.consumer_created)
+          AND NOT EXISTS (SELECT 1 FROM identity.recovery_activation z
+              WHERE z.organization_id=c.organization_id AND z.consumer=c.consumer AND z.generation=c.generation))
+$body$;
+REVOKE ALL ON FUNCTION identity.gap_activation_matches(uuid,text,bigint) FROM PUBLIC;
+
+-- Preserve the existing saturation predicate and add the independent gap
+-- gate. An absent, conflicting or mismatched activation keeps admission held.
+CREATE OR REPLACE FUNCTION identity.recovery_activation_pending(p_org uuid,p_consumer text,p_generation bigint)
+RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+    SELECT EXISTS (
+        SELECT 1 FROM identity.recovery_resolution x
+        WHERE x.organization_id=p_org AND x.consumer=p_consumer
+          AND x.generation=CASE WHEN p_generation>1 THEN p_generation-1 ELSE 0 END
+          AND NOT EXISTS (
+            SELECT 1 FROM identity.recovery_activation a
+            JOIN identity.recovery_checkpoint c ON c.organization_id=a.organization_id
+              AND c.consumer=a.consumer AND c.generation=a.generation
+            WHERE a.organization_id=x.organization_id AND a.consumer=x.consumer
+              AND a.generation=p_generation AND a.previous_generation=x.generation
+              AND a.review_id=x.review_id AND a.fence_id=x.fence_id
+              AND a.events_created=c.events_created AND a.exhaustion_created=c.exhaustion_created
+              AND a.consumer_created=c.consumer_created))
+      OR (EXISTS (SELECT 1 FROM identity.recovery_gap_resolution x
+            WHERE x.organization_id=p_org AND x.consumer=p_consumer
+              AND x.generation=CASE WHEN p_generation>1 THEN p_generation-1 ELSE 0 END)
+          AND NOT identity.gap_activation_matches(p_org,p_consumer,p_generation))
+$body$;
+REVOKE ALL ON FUNCTION identity.recovery_activation_pending(uuid,text,bigint) FROM PUBLIC;
+
+CREATE FUNCTION identity.activate_gap_generation(
+    p_org uuid,p_consumer text,p_review uuid,p_fence uuid,p_hold uuid,p_previous bigint,p_final bigint,
+    p_events text,p_exhaustion text,p_durable text
+) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    c identity.recovery_checkpoint%ROWTYPE;
+    x identity.recovery_gap_resolution%ROWTYPE;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'gap activation requires read committed' USING ERRCODE='25000';
+    END IF;
+    IF p_review IS NULL OR p_review='00000000-0000-0000-0000-000000000000'
+       OR p_fence IS NULL OR p_fence='00000000-0000-0000-0000-000000000000'
+       OR p_hold IS NULL OR p_hold='00000000-0000-0000-0000-000000000000'
+       OR p_previous IS NULL OR p_previous<1 OR p_previous=9223372036854775807
+       OR p_final IS NULL OR p_final<0 THEN
+        RAISE EXCEPTION 'invalid gap activation reference' USING ERRCODE='23514';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity
+                   WHERE singleton AND organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign recovery scope' USING ERRCODE='23503';
+    END IF;
+    SELECT q.* INTO c FROM identity.recovery_checkpoint q
+      WHERE q.organization_id=p_org AND q.consumer=p_consumer FOR UPDATE;
+    IF NOT FOUND OR c.generation IS DISTINCT FROM p_previous+1 OR c.sealed
+       OR c.events_created IS DISTINCT FROM p_events OR c.exhaustion_created IS DISTINCT FROM p_exhaustion
+       OR c.consumer_created IS DISTINCT FROM p_durable
+       OR NOT identity.maintenance_openings_consistent(p_org,p_consumer,c.maintenance_hold_id) THEN
+        RAISE EXCEPTION 'gap activation checkpoint mismatch' USING ERRCODE='55000';
+    END IF;
+    SELECT q.* INTO x FROM identity.recovery_gap_resolution q
+      JOIN identity.recovery_retired t ON t.organization_id=q.organization_id
+        AND t.consumer=q.consumer AND t.generation=q.generation
+      WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.generation=p_previous
+        AND t.pruned_through=t.last_advisory
+        AND t.events_created<>c.events_created AND t.exhaustion_created<>c.exhaustion_created
+        AND t.consumer_created<>c.consumer_created
+        AND identity.gap_resolution_matches(t.organization_id,t.consumer,t.generation,t.last_advisory,
+            t.admission_floor,t.events_created,t.exhaustion_created,t.consumer_created);
+    IF NOT FOUND OR x.final_cursor IS DISTINCT FROM p_final THEN
+        RAISE EXCEPTION 'gap activation resolution mismatch' USING ERRCODE='55000';
+    END IF;
+    IF x.review_id IS DISTINCT FROM p_review OR x.fence_id IS DISTINCT FROM p_fence
+       OR x.hold_id IS DISTINCT FROM p_hold THEN
+        RAISE EXCEPTION 'gap activation reference collision' USING ERRCODE='23505';
+    END IF;
+    IF EXISTS (SELECT 1 FROM identity.recovery_gap_activation a
+        WHERE a.organization_id=p_org AND a.consumer=p_consumer AND a.generation=c.generation) THEN
+        IF NOT identity.gap_activation_matches(p_org,p_consumer,c.generation) THEN
+            RAISE EXCEPTION 'gap activation audit mismatch' USING ERRCODE='55000';
+        END IF;
+        RETURN 'duplicate';
+    END IF;
+    IF c.maintenance_hold_id IS DISTINCT FROM p_hold OR c.last_advisory<>0 OR c.pruned_through<>0
+       OR c.admission_floor<>0 OR c.admission_event IS NOT NULL
+       OR EXISTS (SELECT 1 FROM identity.recovery_activation a WHERE a.organization_id=p_org
+            AND a.consumer=p_consumer AND a.generation=c.generation)
+       OR EXISTS (SELECT 1 FROM identity.recovery_incident i WHERE i.organization_id=p_org
+            AND i.consumer=p_consumer AND i.generation=c.generation)
+       OR EXISTS (SELECT 1 FROM identity.recovery_journal j WHERE j.organization_id=p_org
+            AND j.consumer=p_consumer AND j.generation=c.generation) THEN
+        RAISE EXCEPTION 'fresh gap generation not held or empty' USING ERRCODE='55000';
+    END IF;
+    INSERT INTO identity.recovery_gap_activation(organization_id,consumer,generation,previous_generation,
+        review_id,fence_id,hold_id,events_created,exhaustion_created,consumer_created)
+    VALUES(p_org,p_consumer,c.generation,p_previous,p_review,p_fence,p_hold,p_events,p_exhaustion,p_durable);
+    RETURN 'activated';
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.activate_gap_generation(uuid,text,uuid,uuid,uuid,bigint,bigint,text,text,text) FROM PUBLIC;
