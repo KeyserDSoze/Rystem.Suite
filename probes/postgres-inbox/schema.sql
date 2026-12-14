@@ -2144,3 +2144,89 @@ BEGIN
 END;
 $body$;
 REVOKE ALL ON FUNCTION identity.inspect_reviewed_rotation(uuid,text,bigint,bigint,uuid,uuid,uuid,text,text,text,text,text,text) FROM PUBLIC;
+
+
+-- Historical evidence of an activated reviewed rotation whose immediate
+-- successor has itself been retired. Never substitute the live boundary.
+CREATE FUNCTION identity.inspect_retired_reviewed_rotation(
+    p_org uuid,p_consumer text,p_generation bigint,p_cursor bigint,p_review uuid,p_fence uuid,p_hold uuid,
+    p_events text,p_exhaustion text,p_durable text,p_new_events text,p_new_exhaustion text,p_new_durable text
+) RETURNS text
+LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    t identity.recovery_retired%ROWTYPE;
+    n identity.recovery_retired%ROWTYPE;
+    x identity.recovery_resolution%ROWTYPE;
+    g identity.recovery_gap_resolution%ROWTYPE;
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity
+                   WHERE singleton AND organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign recovery scope' USING ERRCODE='23503';
+    END IF;
+    IF p_generation IS NULL OR p_generation<1 OR p_generation=9223372036854775807
+       OR p_cursor IS NULL OR p_cursor<0 OR p_review IS NULL OR p_fence IS NULL
+       OR p_review='00000000-0000-0000-0000-000000000000'
+       OR p_fence='00000000-0000-0000-0000-000000000000'
+       OR p_hold='00000000-0000-0000-0000-000000000000' THEN
+        RAISE EXCEPTION 'invalid historical rotation reference' USING ERRCODE='23514';
+    END IF;
+    SELECT q.* INTO t FROM identity.recovery_retired q
+        WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.generation=p_generation;
+    SELECT q.* INTO n FROM identity.recovery_retired q
+        JOIN identity.recovery_checkpoint c ON c.organization_id=q.organization_id
+            AND c.consumer=q.consumer AND c.generation>q.generation
+        WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.generation=p_generation+1;
+    IF NOT FOUND OR t.generation IS NULL OR t.last_advisory IS DISTINCT FROM p_cursor
+       OR t.events_created IS DISTINCT FROM p_events OR t.exhaustion_created IS DISTINCT FROM p_exhaustion
+       OR t.consumer_created IS DISTINCT FROM p_durable
+       OR n.events_created IS DISTINCT FROM p_new_events OR n.exhaustion_created IS DISTINCT FROM p_new_exhaustion
+       OR n.consumer_created IS DISTINCT FROM p_new_durable
+       OR t.events_created=n.events_created OR t.exhaustion_created=n.exhaustion_created
+       OR t.consumer_created=n.consumer_created OR n.pruned_through<>n.last_advisory
+       OR EXISTS (SELECT 1 FROM identity.recovery_journal j WHERE j.organization_id=p_org
+                  AND j.consumer=p_consumer AND j.generation=n.generation)
+       OR EXISTS (SELECT 1 FROM identity.recovery_incident i WHERE i.organization_id=p_org
+                  AND i.consumer=p_consumer AND i.generation=n.generation) THEN
+        RAISE EXCEPTION 'historical rotation boundary mismatch' USING ERRCODE='55000';
+    END IF;
+    IF p_hold IS NULL THEN
+        SELECT q.* INTO x FROM identity.recovery_resolution q
+            WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.generation=p_generation;
+        IF NOT FOUND OR NOT identity.saturation_retired_resolution_matches(p_org,p_consumer,p_generation) THEN
+            RAISE EXCEPTION 'historical saturation audit mismatch' USING ERRCODE='55000';
+        END IF;
+        IF x.review_id IS DISTINCT FROM p_review OR x.fence_id IS DISTINCT FROM p_fence THEN
+            RAISE EXCEPTION 'historical rotation reference collision' USING ERRCODE='23505';
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM identity.recovery_activation a WHERE a.organization_id=p_org
+            AND a.consumer=p_consumer AND a.generation=n.generation AND a.previous_generation=x.generation
+            AND a.review_id=x.review_id AND a.fence_id=x.fence_id AND a.events_created=n.events_created
+            AND a.exhaustion_created=n.exhaustion_created AND a.consumer_created=n.consumer_created)
+           OR EXISTS (SELECT 1 FROM identity.recovery_gap_activation a WHERE a.organization_id=p_org
+                      AND a.consumer=p_consumer AND a.generation=n.generation) THEN
+            RAISE EXCEPTION 'historical saturation activation mismatch' USING ERRCODE='55000';
+        END IF;
+    ELSE
+        SELECT q.* INTO g FROM identity.recovery_gap_resolution q
+            WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.generation=p_generation;
+        IF NOT FOUND OR NOT identity.gap_retired_resolution_matches(p_org,p_consumer,p_generation) THEN
+            RAISE EXCEPTION 'historical gap audit mismatch' USING ERRCODE='55000';
+        END IF;
+        IF g.review_id IS DISTINCT FROM p_review OR g.fence_id IS DISTINCT FROM p_fence
+           OR g.hold_id IS DISTINCT FROM p_hold THEN
+            RAISE EXCEPTION 'historical rotation reference collision' USING ERRCODE='23505';
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM identity.recovery_gap_activation a WHERE a.organization_id=p_org
+            AND a.consumer=p_consumer AND a.generation=n.generation AND a.previous_generation=g.generation
+            AND a.review_id=g.review_id AND a.fence_id=g.fence_id AND a.hold_id=g.hold_id
+            AND a.events_created=n.events_created AND a.exhaustion_created=n.exhaustion_created
+            AND a.consumer_created=n.consumer_created)
+           OR EXISTS (SELECT 1 FROM identity.recovery_activation a WHERE a.organization_id=p_org
+                      AND a.consumer=p_consumer AND a.generation=n.generation) THEN
+            RAISE EXCEPTION 'historical gap activation mismatch' USING ERRCODE='55000';
+        END IF;
+    END IF;
+    RETURN 'activated';
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.inspect_retired_reviewed_rotation(uuid,text,bigint,bigint,uuid,uuid,uuid,text,text,text,text,text,text) FROM PUBLIC;

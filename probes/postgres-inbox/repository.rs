@@ -222,6 +222,15 @@ pub enum ReviewedRotation {
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum RotationRecoveryStatus { Sealed, RotatedHeld, Activated }
 
+/// Historical proof of a reviewed rotation and its committed activation.
+/// Both named generations are retired; no live authority is conferred.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct HistoricalRotationReceipt {
+    pub previous_generation:u64,
+    pub generation:u64,
+    pub previous_cursor:u64,
+}
+
 /// Receipt for a committed rotation, not evidence that an external fence
 /// has been released or permission to publish to the new broker topology.
 pub struct CommittedRotationReceipt {
@@ -761,6 +770,27 @@ impl InboxRepository {
     pub async fn inspect_reviewed_rotation(&self,pool:&PgPool,command:ReviewedRotation,
         old:[&str;3],fresh:[&str;3])->Result<RotationRecoveryStatus,InboxError>
     {
+        self.inspect_reviewed_rotation_at(pool,command,old,fresh,false).await
+    }
+
+    /// The successor must itself be retired; an active successor belongs
+    /// only to the current recovery projection.
+    pub async fn inspect_retired_reviewed_rotation(&self,pool:&PgPool,command:ReviewedRotation,
+        old:[&str;3],fresh:[&str;3])->Result<HistoricalRotationReceipt,InboxError>
+    {
+        if self.inspect_reviewed_rotation_at(pool,command,old,fresh,true).await?!=RotationRecoveryStatus::Activated {
+            return Err(InboxError::TerminalConflict);
+        }
+        let (previous_generation,previous_cursor)=match command {
+            ReviewedRotation::Saturation(c)=>(c.generation,c.cursor),
+            ReviewedRotation::Gap(c)=>(c.hold.generation,c.cursor),
+        };
+        Ok(HistoricalRotationReceipt { previous_generation,generation:previous_generation+1,previous_cursor })
+    }
+
+    async fn inspect_reviewed_rotation_at(&self,pool:&PgPool,command:ReviewedRotation,
+        old:[&str;3],fresh:[&str;3],retired:bool)->Result<RotationRecoveryStatus,InboxError>
+    {
         let (generation,cursor,review,fence,hold)=match command {
             ReviewedRotation::Gap(command)=>{
                 let (generation,cursor)=gap_command_bounds(command)?;
@@ -781,10 +811,14 @@ impl InboxRepository {
         }
         let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
         self.verify_marker(&mut tx).await?;
-        let status:String=sqlx::query_scalar(
+        let query=if retired {
+            "SELECT identity.inspect_retired_reviewed_rotation($1::uuid,$2,$3,$4,$5::uuid,$6::uuid,$7::uuid,
+                $8,$9,$10,$11,$12,$13)"
+        } else {
             "SELECT identity.inspect_reviewed_rotation($1::uuid,$2,$3,$4,$5::uuid,$6::uuid,$7::uuid,
-                $8,$9,$10,$11,$12,$13)",
-        ).bind(&self.organization).bind(self.consumer.as_str()).bind(generation).bind(cursor)
+                $8,$9,$10,$11,$12,$13)"
+        };
+        let status:String=sqlx::query_scalar(query).bind(&self.organization).bind(self.consumer.as_str()).bind(generation).bind(cursor)
             .bind(uuid(&review)).bind(uuid(&fence)).bind(hold).bind(old[0]).bind(old[1]).bind(old[2])
             .bind(fresh[0]).bind(fresh[1]).bind(fresh[2])
             .fetch_one(&mut *tx).await.map_err(registration_error)?;

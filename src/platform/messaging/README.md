@@ -2167,3 +2167,20 @@ reconcilable without a fresh broker drain after publication has resumed;
 a new activation still requires the fresh empty topology. Independent
 SQL rollback, SQLx and NATS fixture contracts exercise these boundaries.
 No production migrations, ACL changes or dependency adoption.
+
+
+## Historical reviewed rotation after a later retirement (#301–302)
+
+The separate historical projection binds the exact original reviewed
+seal and its now-retired immediate successor to the matching immutable
+activation receipt. Both retired generation boundaries, their original
+creation markers, cursor and review/fence/hold references must match.
+The successor must have no residual journal or incident; the original
+resolution uses the corresponding saturation/gap retired predicate.
+An active successor is intentionally refused by this historical read,
+and a stale retired successor is refused by the current recovery API.
+The typed receipt carries no live admission or topology authority.
+
+The SQLx fixtures now rotate both a gap and a saturation successor again,
+verify the historical receipt, inject retired-boundary drift and refuse
+reuse of each individual creation marker from an earlier generation.
