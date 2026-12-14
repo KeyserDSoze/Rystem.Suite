@@ -1327,3 +1327,76 @@ async fn real_gap_review_complete_and_missing_source() {
         .fetch_one(&owner).await.unwrap();
     assert_eq!(after, journal);
 }
+
+
+#[tokio::test]
+async fn real_interrupted_replay_exact_confirmation() {
+    use recovery::{ScopedRecovery,RecoveryError,PendingReplayCommand,ReplayRecoveryStatus,
+        PendingSequenceStatus,PendingTerminalObservation};
+    use repository::{MaintenanceHoldCommand,MaintenanceDisposition,ReplayIntentStatus,TerminalOutcome};
+    let phase=std::env::var("RSUITE_REPLAY_RECOVERY_PHASE").unwrap();
+    let nats=std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
+    let pg=std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
+    let a=scope(2);
+    let owner=pool(pg,"replay_recovery_a").await;
+    let repo=InboxRepository::new(a,"identity").unwrap();
+    let recovery=ScopedRecovery::new(connect(nats,"recovery-a").await,a,recovery_pin("a")).unwrap();
+    let raw:Vec<String>=serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_A").unwrap()).unwrap();
+    let pin=[&raw[0][..],&raw[1][..],&raw[2][..]];
+    let original=event(a,238);
+    let hold=MaintenanceHoldCommand { hold_id:[239;16],generation:1 };
+    let command=PendingReplayCommand { hold,sequence:1,event_id:[238;16] };
+    match phase.as_str() {
+        "intent"=>{
+            assert_eq!(recovery.reserve_publication(&repo,&owner,&original).await.unwrap(),1);
+            assert_eq!(recovery.open_maintenance_hold(&repo,&owner,hold).await.unwrap(),MaintenanceDisposition::Held);
+            recovery.preflight_pending_replay(&repo,&owner,command).await.unwrap();
+            repo.authorize_pending_replay(&owner,&original,hold,0,1,pin).await.unwrap();
+            assert_eq!(recovery.inspect_interrupted_replay(&repo,&owner,&original,command).await.unwrap(),
+                ReplayRecoveryStatus::Pending(PendingTerminalObservation::Pending {
+                    position:PendingSequenceStatus::Unallocated { sequence:1,source_high:0 },
+                    terminal:TerminalOutcome::Missing }));
+            assert_eq!(recovery.reconcile_interrupted_replay(&repo,&owner,&original,command).await.unwrap_err(),RecoveryError::InvalidEvidence);
+            assert!(recovery.preflight_pending_replay(&repo,&owner,command).await.is_err());
+        }
+        "sent"=>{
+            // The fixture supervisor owns the independently serialized
+            // operator send; the prior process has already exited.
+            assert_eq!(repo.inspect_replay_status(&owner,&original,hold,1,pin).await.unwrap(),ReplayIntentStatus::Pending);
+            let mut producer=ScopedProducer::new(connect(nats,"producer-a").await,a);
+            assert_eq!(producer.publish_expected(&original,1).await.unwrap().sequence(),1);
+            assert_eq!(repo.inspect_replay_status(&owner,&original,hold,1,pin).await.unwrap(),ReplayIntentStatus::Pending);
+            // Exit without confirmation. No producer capability will be
+            // constructed in the next process.
+        }
+        "reconcile"=>{
+            assert_eq!(recovery.inspect_interrupted_replay(&repo,&owner,&original,command).await.unwrap(),
+                ReplayRecoveryStatus::Pending(PendingTerminalObservation::Pending {
+                    position:PendingSequenceStatus::ExactRetainedPublication { sequence:1,source_high:1 },
+                    terminal:TerminalOutcome::Missing }));
+            assert_eq!(recovery.reconcile_interrupted_replay(&repo,&owner,&original,command).await.unwrap(),1);
+            assert_eq!(recovery.reconcile_interrupted_replay(&repo,&owner,&original,command).await.unwrap(),1);
+            assert_eq!(repo.inspect_replay_status(&owner,&original,hold,1,pin).await.unwrap(),ReplayIntentStatus::Confirmed);
+            assert!(repo.inspect_admission_blockers(&owner,pin).await.unwrap().maintenance_held);
+            assert_eq!(recovery.release_maintenance_hold(&repo,&owner,hold).await.unwrap_err(),RecoveryError::InvalidEvidence);
+            let mut consumer=ScopedConsumer::new(connect(nats,"consumer-a").await,a);
+            let delivery=next(&mut consumer).await;
+            assert_eq!(delivery.stream_sequence(),1);
+            commit_delivery(&repo,&owner,delivery,effect).await.unwrap().acknowledge().await.unwrap();
+            drop(consumer);
+            assert!(recovery.inspect_drain().await.unwrap().is_drained());
+            assert_eq!(recovery.release_maintenance_hold(&repo,&owner,hold).await.unwrap(),MaintenanceDisposition::Released);
+            assert!(repo.inspect_admission_blockers(&owner,pin).await.unwrap().is_clear());
+        }
+        "finalized"=>{
+            assert_eq!(recovery.inspect_drain().await.unwrap_err(),RecoveryError::IncarnationMismatch);
+            assert_eq!(recovery.inspect_interrupted_replay(&repo,&owner,&original,command).await.unwrap(),ReplayRecoveryStatus::Confirmed);
+            assert_eq!(recovery.reconcile_interrupted_replay(&repo,&owner,&original,command).await.unwrap(),1);
+            let counts:(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM identity.pending_replay_intent),
+                (SELECT count(*) FROM identity.admission_confirmation)").fetch_one(&owner).await.unwrap();
+            assert_eq!(counts,(1,1));
+            assert_eq!(state(&owner).await,(1,1));
+        }
+        _=>panic!("unknown replay fixture phase"),
+    }
+}

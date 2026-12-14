@@ -537,11 +537,8 @@ def saturation_contract(port):
 
 
 
-def admitted_producer_contract(port, fixture, pg_port, workspace, command, suffix="a"): 
+def setup_admission_fixture(port, fixture, suffix, database):
     org = ORG_A if suffix == "a" else ORG_B
-    database = "admission_" + suffix
-    test = ("real_admitted_producer_and_uncertain_publication_reconciliation" if suffix == "a"
-            else "real_admission_cancellation_fences_late_publish")
     # Fresh broker and independent database: the normal recovery fixture
     # already owns its pinned checkpoint and must never be repinned.
     with connection(port, f"admin-{suffix}", f"fixture-admin-{suffix}") as admin:
@@ -572,6 +569,15 @@ def admitted_producer_contract(port, fixture, pg_port, workspace, command, suffi
         SELECT organization_id,'identity',:'events',:'exhaustion',:'durable'
         FROM r_suite.organization_identity;""",
         variables=dict(zip(("events", "exhaustion", "durable"), pin)))
+    return pin
+
+
+def admitted_producer_contract(port, fixture, pg_port, workspace, command, suffix="a"):
+    org = ORG_A if suffix == "a" else ORG_B
+    database = "admission_" + suffix
+    test = ("real_admitted_producer_and_uncertain_publication_reconciliation" if suffix == "a"
+            else "real_admission_cancellation_fences_late_publish")
+    pin = setup_admission_fixture(port, fixture, suffix, database)
     subprocess.run([*command, test],
                    cwd=workspace, check=True, timeout=120,
                    env={**os.environ, f"RSUITE_RECOVERY_PIN_{suffix.upper()}": json.dumps(pin),
@@ -642,6 +648,34 @@ def admitted_producer_contract(port, fixture, pg_port, workspace, command, suffi
                                 "RSUITE_NATS_FIXTURE_PORT": str(port), "RSUITE_INBOX_FIXTURE_PORT": pg_port})
 
 
+def interrupted_replay_contract(port, fixture, pg_port, workspace, command):
+    # Independent broker and database, not the existing recovery checkpoint.
+    pin = setup_admission_fixture(port, fixture, "a", "replay_recovery_a")
+    def phase(name):
+        subprocess.run([*command, "real_interrupted_replay_exact_confirmation"],
+                       cwd=workspace, check=True, timeout=120,
+                       env={**os.environ, "RSUITE_RECOVERY_PIN_A": json.dumps(pin),
+                            "RSUITE_REPLAY_RECOVERY_PHASE": name,
+                            "RSUITE_NATS_FIXTURE_PORT": str(port),
+                            "RSUITE_INBOX_FIXTURE_PORT": pg_port})
+    phase("intent")
+    with connection(port, "admin-a", "fixture-admin-a") as admin:
+        assert admin.api("STREAM.INFO")["state"]["last_seq"] == 0
+    phase("sent")
+    with connection(port, "admin-a", "fixture-admin-a") as admin:
+        assert admin.api("STREAM.INFO")["state"]["last_seq"] == 1
+    phase("reconcile")
+    with connection(port, "admin-a", "fixture-admin-a") as admin:
+        assert admin.api("STREAM.INFO")["state"]["last_seq"] == 1
+        assert admin.request("$JS.API.CONSUMER.INFO.EVENTS.IDENTITY", b"")["ack_floor"]["stream_seq"] == 1
+        # The old source incarnation is no longer available. A committed
+        # replay confirmation must be observable without it.
+        assert admin.api("STREAM.DELETE")["success"]
+        create_stream(admin, ORG_A)
+        create_consumer(admin, ORG_A)
+        assert admin.api("STREAM.INFO")["created"] != pin[0]
+    phase("finalized")
+    print("Interrupted replay: intent, exact send, recovery-only confirmation, drain/release and broker-loss observation verified.", flush=True)
 
 
 def compile_candidate(command, workspace):
@@ -744,6 +778,7 @@ def run(workspace, bundle, evidence):
     recovery_broker = name + "-recovery"
     saturation_broker = name + "-saturation"
     admission_broker = name + "-admission"
+    replay_broker = name + "-replay"
     try:
         port = start_broker(name)
         with connection(port, "admin-a", "fixture-admin-a") as a, connection(
@@ -946,6 +981,7 @@ def run(workspace, bundle, evidence):
         admission_port = start_broker(admission_broker)
         admitted_producer_contract(admission_port, fixture, pg_port, workspace, inbox_command)
         admitted_producer_contract(admission_port, fixture, pg_port, workspace, inbox_command, suffix="b")
+        interrupted_replay_contract(start_broker(replay_broker), fixture, pg_port, workspace, inbox_command)
         fence = credential_fence_contract(name + "-credential-fence", sha256(original), sha256(derived))
         if lockfile.read_bytes() != derived:
             raise ValueError("locked fixture modified test lock")
@@ -960,8 +996,11 @@ def run(workspace, bundle, evidence):
         subprocess.run(["docker", "logs", recovery_broker], check=False)
         subprocess.run(["docker", "logs", saturation_broker], check=False)
         subprocess.run(["docker", "logs", admission_broker], check=False)
+        subprocess.run(["docker", "logs", replay_broker], check=False)
         raise
     finally:
+        subprocess.run(["docker", "rm", "-f", "-v", replay_broker], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["docker", "rm", "-f", "-v", admission_broker], check=False,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["docker", "rm", "-f", "-v", saturation_broker], check=False,

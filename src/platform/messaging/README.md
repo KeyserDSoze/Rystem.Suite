@@ -2130,3 +2130,15 @@ their pinned statement. Corruption is denied, never repaired implicitly.
 The invariant is scoped to the current generation, not a full historical
 audit scan. Historical per-intent reads retain exact boundary validation.
 These are disposable candidate contracts, not production migrations.
+
+
+## Process-separated replay recovery proof (#296)
+
+An independent disposable broker/database runs four Rust process
+invocations: durable intent without send, one exact expected-sequence
+send without confirmation, recovery-only exact confirmation followed by
+real consumer drain and explicit maintenance release, and database-only
+confirmation after replacement of the old source incarnation. The
+fixture asserts one intent, one confirmation, one domain effect, and no
+additional publication. This is a controlled process-exit simulation,
+not an assertion that arbitrary real-world failures are resolved.
