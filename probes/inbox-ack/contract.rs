@@ -779,11 +779,15 @@ async fn real_admission_cancellation_fences_late_publish() {
     assert_eq!(recovery.reserve_publication(&repo, &owner, &pending).await.unwrap(), 1);
     assert_eq!(recovery.cancel_fenced_pending(&repo, &other).await.unwrap_err(), RecoveryError::Inbox(InboxError::ScopeMismatch));
     assert_eq!(recovery.cancel_fenced_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Unavailable);
+    assert_eq!(recovery.inspect_pending_sequence(&repo, &owner).await.unwrap(),
+        recovery::PendingSequenceStatus::Unallocated { sequence: 1, source_high: 0 });
     // Deliberately simulate a conflicting publisher, outside the trusted
     // admission boundary. This consumes the reserved sequence, not a fake
     // control event or an automatic fence publication.
     assert_eq!(producer.publish_expected(&occupied, 1).await.unwrap().sequence(), 1);
     assert_eq!(recovery.inspect_pending(&repo, &owner).await.unwrap(), PendingAdmissionObservation::DistinctRetainedOccupant { sequence: 1 });
+    assert_eq!(recovery.inspect_pending_sequence(&repo, &owner).await.unwrap(),
+        recovery::PendingSequenceStatus::DistinctRetainedOccupant { sequence: 1, source_high: 1 });
     let before_cancel: (i64, i64, Vec<u8>) = sqlx::query_as("SELECT admission_floor, admission_sequence, admission_frame FROM identity.recovery_checkpoint")
         .fetch_one(&owner).await.unwrap();
     assert_eq!(before_cancel, (0, 1, pending.encode()));
@@ -969,4 +973,36 @@ async fn real_maintenance_rotation() {
     assert_eq!(fresh.publish_admitted(&repo, &owner, &mut producer, &event(a, 234)).await.unwrap(), 1);
     // A committed activation remains observable even after the broker is nonempty.
     assert_eq!(repo.inspect_activation(&owner, receipt.pin()).await.unwrap(), activated);
+}
+
+
+#[tokio::test]
+async fn real_pending_allocated_hole() {
+    use recovery::{ScopedRecovery, RecoveryError, PendingSequenceStatus};
+    let nats = std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
+    let pg = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
+    let phase = std::env::var("RSUITE_PENDING_HOLE_PHASE").unwrap();
+    let b = scope(3);
+    let owner = pool(pg, "admission_b").await;
+    let other = pool(pg, "admission_a").await;
+    let repo = InboxRepository::new(b, "identity").unwrap();
+    let recovery = ScopedRecovery::new(connect(nats, "recovery-b").await, b, recovery_pin("b")).unwrap();
+    let pending = event(b, 236);
+    if phase == "reserve" {
+        assert_eq!(recovery.inspect_pending_sequence(&repo, &owner).await.unwrap(), PendingSequenceStatus::Idle);
+        assert_eq!(recovery.reserve_publication(&repo, &owner, &pending).await.unwrap(), 3);
+        assert_eq!(recovery.inspect_pending_sequence(&repo, &owner).await.unwrap(),
+            PendingSequenceStatus::Unallocated { sequence: 3, source_high: 2 });
+        return;
+    }
+    assert_eq!(phase, "hole");
+    assert_eq!(recovery.inspect_pending_sequence(&repo, &other).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::ScopeMismatch));
+    assert_eq!(recovery.inspect_pending_sequence(&repo, &owner).await.unwrap(),
+        PendingSequenceStatus::AllocatedMissing { sequence: 3, source_high: 3 });
+    assert_eq!(recovery.reconcile_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Unavailable);
+    assert_eq!(recovery.cancel_fenced_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Unavailable);
+    let retained: (i64, Vec<u8>) = sqlx::query_as("SELECT admission_sequence,admission_frame FROM identity.recovery_checkpoint")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(retained, (3, pending.encode()));
 }

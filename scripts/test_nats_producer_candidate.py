@@ -391,6 +391,23 @@ def admitted_producer_contract(port, fixture, pg_port, workspace, command, suffi
         assert info["state"]["messages"] == 2 and info["state"]["last_seq"] == 2
         assert admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["state"]["messages"] == 0
     print(f"Real admitted Rust publication contract {test} verified.")
+    if suffix == "b":
+        # Fault injection after the original fixture has completed. Preserve
+        # one source slot, reserve sequence 3, then allocate and delete it.
+        with connection(port, "admin-b", "fixture-admin-b") as admin:
+            assert admin.request("$JS.API.STREAM.MSG.DELETE.EVENTS", b'{"seq":1}')["success"]
+        def pending_hole(phase):
+            subprocess.run([*command, "real_pending_allocated_hole"],
+                           cwd=workspace, check=True, timeout=120,
+                           env={**os.environ, "RSUITE_RECOVERY_PIN_B": json.dumps(pin),
+                                "RSUITE_PENDING_HOLE_PHASE": phase,
+                                "RSUITE_NATS_FIXTURE_PORT": str(port), "RSUITE_INBOX_FIXTURE_PORT": pg_port})
+        pending_hole("reserve")
+        with connection(port, "producer-b", "fixture-producer-b") as producer:
+            publish(producer, org, 237, b"allocated-hole-fixture", 3)
+        with connection(port, "admin-b", "fixture-admin-b") as admin:
+            assert admin.request("$JS.API.STREAM.MSG.DELETE.EVENTS", b'{"seq":3}')["success"]
+        pending_hole("hole")
     if suffix == "a":
         subprocess.run([*command, "real_maintenance_lifecycle"],
                        cwd=workspace, check=True, timeout=120,
