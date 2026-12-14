@@ -554,6 +554,11 @@ def saturation_review_contract(f):
                         f"WHERE consumer='{consumer}'),(SELECT count(*) FROM identity.recovery_review "
                         f"WHERE consumer='{consumer}') FROM identity.recovery_checkpoint WHERE consumer='{consumer}';")
 
+    def revalidate(**kwargs):
+        return review(**kwargs).removesuffix(");") + ",true);"
+
+    assert snapshot() == "1|1|1|1|0"
+    f.sql(a, revalidate(), fail="55000")
     assert snapshot() == "1|1|1|1|0"
     assert f.sql(a, "BEGIN; " + review() + " ROLLBACK;") == "recorded"
     assert snapshot() == "1|1|1|1|0"
@@ -569,7 +574,11 @@ def saturation_review_contract(f):
         f.sql(a, "SELECT * FROM identity.recovery_review;", role=role, fail="42501")
     assert f.sql(a, review()) == "recorded"
     assert f.sql(a, review()) == "duplicate"
+    assert f.sql(a, revalidate()) == "duplicate"
+    f.sql(a, revalidate(review_id=194), fail="55000")
+    f.sql(a, revalidate(numbers=(191,)), fail="23505")
     f.sql(a, review(numbers=(191,)), fail="23505")
+    assert snapshot() == "1|1|1|1|1"
     assert f.sql(a, f"SELECT source_high,array_to_string(outcomes,',') FROM identity.recovery_review "
                     f"WHERE consumer='{consumer}';") == "2|quarantined,applied"
     for operation in ("UPDATE identity.recovery_review SET review_cursor=review_cursor",
