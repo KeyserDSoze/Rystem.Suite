@@ -2513,6 +2513,117 @@ impl InboxRepository {
         Ok(found)
     }
 
+    /// Read a recorded observation, not the current broker/terminal state.
+    pub async fn inspect_missing_publication_review(&self,pool:&PgPool,envelope:&EventEnvelope,
+        hold:MaintenanceHoldCommand,sequence:u64,review_id:[u8;16],pin:[&str;3],retired:bool)
+        ->Result<Option<(u64,ReplayIntentStatus,TerminalOutcome)>,InboxError>
+    {
+        if review_id==[0;16] || hold.hold_id==[0;16] || hold.generation==0 || sequence==0 {
+            return Err(InboxError::InvalidTerminalDecision);
+        }
+        let bounded=|n:u64|i64::try_from(n).map_err(|_|InboxError::InvalidTerminalDecision);
+        let generation=bounded(hold.generation)?;
+        let sequence=bounded(sequence)?;
+        let frame=envelope.encode();
+        self.validate_frame(&envelope.subject(),&frame)?;
+        let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let row:Option<(Option<i64>,Option<i64>,Option<String>,Option<String>,Option<Vec<u8>>,
+            Option<i64>,Option<bool>,Option<String>,bool)>=sqlx::query_as(
+            "WITH boundary AS (
+                SELECT c.organization_id,c.consumer,c.generation,c.events_created,c.exhaustion_created,
+                    c.consumer_created,c.admission_floor,c.admission_sequence,c.admission_event,c.admission_frame
+                FROM identity.recovery_checkpoint c
+                WHERE NOT $8 AND c.organization_id=$1::uuid AND c.consumer=$2 AND c.generation=$3
+                UNION ALL
+                SELECT t.organization_id,t.consumer,t.generation,t.events_created,t.exhaustion_created,
+                    t.consumer_created,t.admission_floor,NULL::bigint,NULL::uuid,NULL::bytea
+                FROM identity.recovery_retired t JOIN identity.recovery_checkpoint c
+                    ON c.organization_id=t.organization_id AND c.consumer=t.consumer AND c.generation>t.generation
+                WHERE $8 AND t.organization_id=$1::uuid AND t.consumer=$2 AND t.generation=$3
+                    AND t.pruned_through=t.last_advisory
+             )
+             SELECT x.generation,x.source_sequence,x.hold_id::text,x.event_id::text,x.frame,
+                x.source_high,x.replay_intent,x.terminal,
+                CASE WHEN x.review_id IS NULL THEN true ELSE coalesce(
+                    x.generation=b.generation AND x.events_created=b.events_created
+                    AND x.exhaustion_created=b.exhaustion_created AND x.consumer_created=b.consumer_created
+                    AND x.source_high>=x.source_sequence-1
+                    AND h.generation>0 AND h.generation<=b.generation
+                    AND ((h.generation=b.generation AND h.events_created=b.events_created
+                        AND h.exhaustion_created=b.exhaustion_created AND h.consumer_created=b.consumer_created)
+                        OR EXISTS (SELECT 1 FROM identity.recovery_retired t
+                            WHERE t.organization_id=b.organization_id AND t.consumer=b.consumer
+                              AND t.generation=h.generation AND t.generation<b.generation
+                              AND t.events_created=h.events_created AND t.exhaustion_created=h.exhaustion_created
+                              AND t.consumer_created=h.consumer_created AND t.pruned_through=t.last_advisory))
+                    AND ((r.hold_id IS NULL AND c.maintenance_hold_id=x.hold_id)
+                        OR (r.generation>=b.generation AND r.generation<=c.generation
+                            AND c.maintenance_hold_id IS DISTINCT FROM x.hold_id
+                            AND ((r.generation=c.generation AND r.events_created=c.events_created
+                              AND r.exhaustion_created=c.exhaustion_created AND r.consumer_created=c.consumer_created)
+                              OR EXISTS (SELECT 1 FROM identity.recovery_retired t
+                                WHERE t.organization_id=b.organization_id AND t.consumer=b.consumer
+                                  AND t.generation=r.generation AND t.generation<c.generation
+                                  AND t.events_created=r.events_created AND t.exhaustion_created=r.exhaustion_created
+                                  AND t.consumer_created=r.consumer_created AND t.pruned_through=t.last_advisory))))
+                    AND (NOT x.replay_intent OR i.source_sequence IS NOT NULL)
+                    AND (i.source_sequence IS NULL OR (i.hold_id=x.hold_id AND i.event_id=x.event_id
+                        AND i.frame=x.frame AND i.events_created=b.events_created
+                        AND i.exhaustion_created=b.exhaustion_created AND i.consumer_created=b.consumer_created))
+                    AND ((NOT $8 AND b.admission_sequence=x.source_sequence AND b.admission_event=x.event_id
+                          AND b.admission_frame=x.frame AND x.source_sequence>b.admission_floor
+                          AND c.maintenance_hold_id=x.hold_id AND a.source_sequence IS NULL AND k.source_sequence IS NULL)
+                        OR (x.source_sequence<=b.admission_floor
+                          AND (b.admission_sequence IS NULL OR b.admission_sequence>x.source_sequence)
+                          AND ((a.source_sequence IS NOT NULL AND k.source_sequence IS NULL
+                            AND a.event_id=x.event_id AND a.frame=x.frame AND a.events_created=b.events_created
+                            AND a.exhaustion_created=b.exhaustion_created AND a.consumer_created=b.consumer_created)
+                            OR (k.source_sequence IS NOT NULL AND a.source_sequence IS NULL
+                            AND k.pending_event=x.event_id AND k.pending_frame=x.frame AND k.events_created=b.events_created
+                            AND k.exhaustion_created=b.exhaustion_created AND k.consumer_created=b.consumer_created)))),
+                    false) END
+             FROM boundary b
+             JOIN identity.recovery_checkpoint c ON c.organization_id=b.organization_id AND c.consumer=b.consumer
+             LEFT JOIN identity.held_missing_publication_review x ON x.organization_id=b.organization_id
+                AND x.consumer=b.consumer AND x.review_id=$4::uuid
+             LEFT JOIN identity.maintenance_hold h ON h.organization_id=x.organization_id
+                AND h.consumer=x.consumer AND h.hold_id=x.hold_id
+             LEFT JOIN identity.maintenance_release r ON r.organization_id=x.organization_id
+                AND r.consumer=x.consumer AND r.hold_id=x.hold_id
+             LEFT JOIN identity.pending_replay_intent i ON i.organization_id=x.organization_id
+                AND i.consumer=x.consumer AND i.generation=x.generation AND i.source_sequence=x.source_sequence
+             LEFT JOIN identity.admission_confirmation a ON a.organization_id=x.organization_id
+                AND a.consumer=x.consumer AND a.generation=x.generation AND a.source_sequence=x.source_sequence
+             LEFT JOIN identity.admission_cancellation k ON k.organization_id=x.organization_id
+                AND k.consumer=x.consumer AND k.generation=x.generation AND k.source_sequence=x.source_sequence
+             WHERE b.events_created=$5 AND b.exhaustion_created=$6 AND b.consumer_created=$7
+                AND identity.maintenance_openings_consistent(c.organization_id,c.consumer,c.maintenance_hold_id)
+                AND ($8 OR identity.replay_intents_consistent(c.organization_id,c.consumer,c.generation))",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(generation).bind(uuid(&review_id))
+            .bind(pin[0]).bind(pin[1]).bind(pin[2]).bind(retired)
+            .fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
+        let (g,seq,h,id,stored,high,intent,terminal,valid)=row.ok_or(InboxError::TerminalConflict)?;
+        let found=match (g,seq,h,id,stored,high,intent,terminal) {
+            (None,None,None,None,None,None,None,None) if valid=>None,
+            (Some(g),Some(seq),Some(h),Some(id),Some(f),Some(high),Some(intent),Some(terminal))=>{
+                if g!=generation || seq!=sequence || h!=uuid(&hold.hold_id)
+                    || id!=uuid(envelope.id().as_bytes()) || f!=frame { return Err(InboxError::Collision); }
+                if !valid || high<sequence-1 { return Err(InboxError::TerminalConflict); }
+                let terminal=match terminal.as_str() {
+                    "missing"=>TerminalOutcome::Missing,
+                    "applied"=>TerminalOutcome::Applied,
+                    "quarantined"=>TerminalOutcome::Quarantined,
+                    _=>return Err(InboxError::TerminalConflict),
+                };
+                Some((high as u64,if intent {ReplayIntentStatus::Pending} else {ReplayIntentStatus::Absent},terminal))
+            }
+            _=>return Err(InboxError::TerminalConflict),
+        };
+        tx.commit().await.map_err(|_|InboxError::Storage)?;
+        Ok(found)
+    }
+
     /// Append a missing-publication review, without changing admission.
     pub async fn record_missing_publication_review(&self,pool:&PgPool,envelope:&EventEnvelope,
         hold:MaintenanceHoldCommand,sequence:u64,review_id:[u8;16],source_high:u64,

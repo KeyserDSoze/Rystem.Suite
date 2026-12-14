@@ -2578,3 +2578,14 @@ The append-only review records an observation, not proof of nonpublication,
 permission to finalize or a durable claim that the broker remains absent.
 No automatic send, cancellation or release follows from review. Historical
 review inspection is intentionally separate.
+
+## Current and retired missing-review receipts (#343)
+
+Named immutable review evidence can be read from either the exact current
+or a fully retired generation without a broker request. The snapshot
+checks the original hold, pin, frame, sequence, recorded intent when
+present, and a still-pending reservation or exact durable finalization.
+A later terminal receipt does not rewrite the earlier observation. Missing
+review IDs return absence only at a valid requested boundary. The separate
+current and retired fixture phases check the receipt after actual broker
+replacement and rotation. No read authorizes a send or release.

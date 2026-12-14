@@ -2235,6 +2235,42 @@ impl ScopedRecovery {
             actual.source_high,actual.intent,actual.terminal,self.pin.values()).await.map_err(RecoveryError::Inbox)
     }
 
+    /// Read immutable evidence from the named current generation without
+    /// consulting NATS. A historical diagnostic is not a live recommendation.
+    pub async fn inspect_held_missing_review(&self,repo:&InboxRepository,pool:&PgPool,
+        event:&EventEnvelope,command:PendingReplayCommand,review_id:[u8;16])
+        ->Result<Option<MissingPublicationDiagnostic>,RecoveryError>
+    {
+        self.inspect_missing_review_at(repo,pool,event,command,review_id,false).await
+    }
+
+    /// Read only a fully retired generation's immutable review.
+    pub async fn inspect_retired_held_missing_review(&self,repo:&InboxRepository,pool:&PgPool,
+        event:&EventEnvelope,command:PendingReplayCommand,review_id:[u8;16])
+        ->Result<Option<MissingPublicationDiagnostic>,RecoveryError>
+    {
+        self.inspect_missing_review_at(repo,pool,event,command,review_id,true).await
+    }
+
+    async fn inspect_missing_review_at(&self,repo:&InboxRepository,pool:&PgPool,
+        event:&EventEnvelope,command:PendingReplayCommand,review_id:[u8;16],retired:bool)
+        ->Result<Option<MissingPublicationDiagnostic>,RecoveryError>
+    {
+        if repo.consumer()!="identity" || event.scope()!=self.scope { return Err(RecoveryError::InvalidEvidence); }
+        if repo.scope()!=self.scope { return Err(RecoveryError::Inbox(InboxError::ScopeMismatch)); }
+        if event.id().as_bytes()!=&command.event_id { return Err(RecoveryError::Inbox(InboxError::Collision)); }
+        let receipt=repo.inspect_missing_publication_review(pool,event,command.hold,command.sequence,
+            review_id,self.pin.values(),retired).await.map_err(RecoveryError::Inbox)?;
+        let Some((source_high,intent,terminal))=receipt else { return Ok(None); };
+        let sequence=command.sequence;
+        let position=if source_high>=sequence {
+            PendingSequenceStatus::AllocatedMissing{sequence,source_high}
+        } else {
+            PendingSequenceStatus::Unallocated{sequence,source_high}
+        };
+        Ok(Some(classify_missing_publication(intent,PendingTerminalObservation::Pending{position,terminal})?))
+    }
+
     /// Observe the exact retired admission boundary, never the current
     /// checkpoint as authority to replay or cancel. No broker request.
     pub async fn inspect_retired_held_pending(&self,repo:&InboxRepository,pool:&PgPool,
