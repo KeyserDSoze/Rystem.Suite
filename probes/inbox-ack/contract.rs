@@ -1507,6 +1507,7 @@ async fn real_gap_suffix_observation() {
     let seal=GapSealCommand{hold,review_id,fence_id:[251;16],cursor:0};
     let command=GapRangeSealCommand{seal,missing_advisory_high:2};
     let reviewed=ReviewedRotation::GapRange(command);
+    use repository::{MixedGapProgressState,MixedGapProgressSlot};
     if phase=="terminal" {
         for (number,payload) in [(247,b"suffix-first".as_slice()),(248,b"suffix-second".as_slice()),(252,b"suffix-drain".as_slice())] {
             let frame=EventEnvelope::new(EventId::new([number;16]).unwrap(),b,
@@ -1531,6 +1532,11 @@ async fn real_gap_suffix_observation() {
         let receipt=repo.inspect_retired_gap_resolution(&owner,1,old_pin).await.unwrap().unwrap();
         assert_eq!((receipt.cursor,receipt.missing_advisory,receipt.missing_advisory_high,receipt.source_high),(0,1,2,3));
         assert!(receipt.mixed_suffix);
+        let history=repo.inspect_mixed_gap_progress(&owner,command,old_pin,true).await.unwrap().unwrap();
+        assert_eq!(history.state,MixedGapProgressState::Retired);
+        assert_eq!(history.slots,vec![MixedGapProgressSlot::Missing,
+            MixedGapProgressSlot::Retained{source_sequence:2,observed_absent:true}]);
+        assert_eq!(repo.inspect_mixed_gap_progress(&owner,command,old_pin,false).await.unwrap_err(),InboxError::TerminalConflict);
         assert!(repo.inspect_admission_blockers(&owner,pin).await.unwrap().activation_pending);
         assert_eq!(fresh.activate_gap_generation(&repo,&owner,seal).await.unwrap_err(),RecoveryError::Inbox(InboxError::Collision));
         assert_eq!(fresh.activate_gap_range_generation(&repo,&owner,command).await.unwrap(),ActivationDisposition::Activated);
@@ -1542,7 +1548,20 @@ async fn real_gap_suffix_observation() {
         assert_eq!(state(&owner).await,(3,3));
         return;
     }
+    let original:Vec<String>=serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_B").unwrap()).unwrap();
+    let pin=[&original[0][..],&original[1][..],&original[2][..]];
+    if phase=="unrecorded" {
+        let progress=repo.inspect_mixed_gap_progress(&owner,command,pin,false).await.unwrap().unwrap();
+        assert_eq!(progress.state,MixedGapProgressState::Held);
+        assert_eq!(progress.slots,vec![MixedGapProgressSlot::Missing,
+            MixedGapProgressSlot::Retained{source_sequence:2,observed_absent:false}]);
+        assert_eq!(recovery.inspect_gap_range_retirement(&repo,&owner,command).await.unwrap(),
+            GapRangeRetirementReadiness::CleanupObservationsPending{remaining:1});
+        assert_eq!(recovery.resolve_reviewed_gap_range(&repo,&owner,command).await.unwrap_err(),RecoveryError::InvalidEvidence);
+        return;
+    }
     if phase=="retained" {
+        assert_eq!(repo.inspect_mixed_gap_progress(&owner,command,pin,false).await.unwrap(),None);
         assert_eq!(recovery.inspect_gap_suffix(&repo,&owner).await.unwrap_err(),RecoveryError::InvalidEvidence);
         assert!(matches!(recovery.latch_next_gap(&repo,&owner).await.unwrap(),
             GapLatch::Latched { advisory_sequence:1,high_watermark:2,.. }));
@@ -1589,8 +1608,14 @@ async fn real_gap_suffix_observation() {
         assert_eq!(recovery.record_mixed_gap_manifest(&repo,&other,command).await.unwrap_err(),RecoveryError::Inbox(InboxError::ScopeMismatch));
         assert_eq!(recovery.record_mixed_gap_manifest(&repo,&owner,command).await.unwrap(),ReviewDisposition::Recorded);
         assert_eq!(recovery.record_mixed_gap_manifest(&repo,&owner,command).await.unwrap(),ReviewDisposition::Duplicate);
+        let progress=repo.inspect_mixed_gap_progress(&owner,command,pin,false).await.unwrap().unwrap();
+        assert_eq!(progress.state,MixedGapProgressState::Held);
+        assert_eq!(progress.slots,vec![MixedGapProgressSlot::Missing,
+            MixedGapProgressSlot::Retained{source_sequence:2,observed_absent:false}]);
+        assert_eq!(repo.inspect_mixed_gap_progress(&other,command,pin,false).await.unwrap_err(),InboxError::ScopeMismatch);
         let wrong=GapRangeSealCommand{seal:GapSealCommand{fence_id:[254;16],..seal},..command};
         assert_eq!(recovery.record_mixed_gap_manifest(&repo,&owner,wrong).await.unwrap_err(),RecoveryError::Inbox(InboxError::Collision));
+        assert_eq!(repo.inspect_mixed_gap_progress(&owner,wrong,pin,false).await.unwrap_err(),InboxError::Collision);
     }
     assert_eq!(recovery.inspect_gap_retirement(&repo,&owner,GapRetirementCommand{hold,review_id}).await.unwrap(),
         GapRetirementReadiness::BrokerNotDrained);
@@ -1603,10 +1628,14 @@ async fn real_gap_suffix_observation() {
     assert_eq!(state(&owner).await,(3,3));
     if phase=="missing" {
         assert_eq!(recovery.record_mixed_gap_manifest(&repo,&owner,command).await.unwrap_err(),RecoveryError::InvalidEvidence);
+        assert_eq!(repo.inspect_mixed_gap_progress(&owner,command,pin,false).await.unwrap().unwrap().slots,
+            vec![MixedGapProgressSlot::Missing,MixedGapProgressSlot::Retained{source_sequence:2,observed_absent:true}]);
         assert_eq!(recovery.inspect_gap_range_retirement(&repo,&owner,command).await.unwrap(),
             GapRangeRetirementReadiness::EvidenceReady{generation:1,cursor:0,source_high:3,missing_advisory_high:2});
         assert_eq!(recovery.resolve_reviewed_gap_range(&repo,&owner,command).await.unwrap(),SealDisposition::Sealed);
         assert_eq!(recovery.resolve_reviewed_gap_range(&repo,&owner,command).await.unwrap(),SealDisposition::Duplicate);
+        assert_eq!(repo.inspect_mixed_gap_progress(&owner,command,pin,false).await.unwrap().unwrap().state,
+            MixedGapProgressState::Sealed);
         assert_eq!(recovery.resolve_reviewed_gap(&repo,&owner,seal).await.unwrap_err(),RecoveryError::Inbox(InboxError::Collision));
         let cursor:i64=sqlx::query_scalar("SELECT last_advisory FROM identity.recovery_checkpoint").fetch_one(&owner).await.unwrap();
         let journal:i64=sqlx::query_scalar("SELECT count(*) FROM identity.recovery_journal").fetch_one(&owner).await.unwrap();

@@ -886,8 +886,9 @@ def mixed_gap_manifest_contract(f):
     assert f.sql(a,f"SELECT last_advisory,sealed FROM identity.recovery_checkpoint WHERE consumer='{consumer}';")=="1|f"
     assert f.sql(a,f"SELECT count(*) FROM identity.recovery_journal WHERE consumer='{consumer}';")=="1"
     for op in ("UPDATE identity.recovery_mixed_gap_manifest SET generation=generation",
-               "DELETE FROM identity.recovery_mixed_gap_manifest","TRUNCATE identity.recovery_mixed_gap_manifest"):
+               "DELETE FROM identity.recovery_mixed_gap_manifest","TRUNCATE identity.recovery_mixed_gap_manifest CASCADE"):
         f.sql(a,op+";",fail="55000")
+    f.sql(a,"TRUNCATE identity.recovery_mixed_gap_manifest;",fail="0A000")
     assert f.sql(a,source_review(event_id(220)))=="recorded"
     f.sql(a,seal(review_id=event_id(220)),fail="23505")
     f.sql(a,seal(ref=event_id(219)),fail="23505")

@@ -818,6 +818,7 @@ def gap_suffix_contract(port, fixture, pg_port, workspace, command):
             plan=inspect_mixed_cleanup_plan(maintenance,isolated,ORG_B,pin,**boundary)
             assert plan.slots==((1,"originally_missing"),(2,"absence_unrecorded"))
             assert plan.next_action=="observe_absence" and plan.next_sequence==2
+            phase("unrecorded")
             # New connection and no local receipt carried across the restart.
         with connection(port, "maintenance-b", "fixture-maintenance-b") as restarted:
             assert observe_mixed_gap_absence(restarted,isolated,ORG_B,pin,2,**refs)=="recorded"
