@@ -49,9 +49,9 @@ def setup(port):
             print(f"Tenant {suffix}: max-delivery advisory retained", flush=True)
 
 
-def expect_invalid(fn, *args):
+def expect_invalid(fn, *args, **kwargs):
     try:
-        fn(*args)
+        fn(*args, **kwargs)
     except ValueError:
         return
     raise AssertionError("invalid recovery evidence accepted")
