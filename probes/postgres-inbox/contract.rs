@@ -493,6 +493,7 @@ async fn real_retired_admission_finalization_receipts() {
         .execute(&owner).await.unwrap();
     assert_eq!(repo.inspect_retired_replay_intent(&owner,&first,hold,1,old).await.unwrap_err(),InboxError::TerminalConflict);
     repo.confirm_admission(&owner,&first,1,old).await.unwrap();
+    assert!(!repo.inspect_held_admission_confirmation(&owner,&first,hold,1,old).await.unwrap());
     assert_eq!(repo.inspect_replay_status(&owner,&first,hold,1,old).await.unwrap(),ReplayIntentStatus::Confirmed);
     repo.release_maintenance_hold(&owner,hold,old).await.unwrap();
     assert_eq!(repo.reserve_admission(&owner,&pending,0,1,1,1,8,old).await.unwrap(),2);
@@ -768,4 +769,7 @@ async fn real_held_confirmation_requires_exact_current_hold() {
     assert_eq!(repo.confirm_held_admission(&owner,&frame,hold,1,pin).await.unwrap_err(),InboxError::TerminalConflict);
     assert!(matches!(repo.inspect_admission_finalization(&owner,&frame,1,1,pin).await.unwrap(),repository::AdmissionFinalization::Confirmed));
     assert!(repo.inspect_admission_blockers(&owner,pin).await.unwrap().maintenance_held);
+    repo.release_maintenance_hold(&owner,hold,pin).await.unwrap();
+    assert!(repo.inspect_held_admission_confirmation(&owner,&frame,hold,1,pin).await.unwrap());
+    assert!(!repo.inspect_admission_blockers(&owner,pin).await.unwrap().maintenance_held);
 }

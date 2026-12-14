@@ -1182,9 +1182,12 @@ def admission_contract(f):
     assert f.sql(a, "SELECT " + confirm() + ";") == "confirmed"
     assert state(a) == "1|0|f"
     assert f.sql(a, f"SELECT generation,source_sequence,event_id FROM identity.admission_confirmation WHERE consumer='{consumer}';") == "1|1|" + event_id(161)
+    assert f.sql(a, f"SELECT count(*) FROM identity.held_admission_confirmation WHERE consumer='{consumer}';") == "0"
     for operation in ("UPDATE identity.admission_confirmation SET source_sequence=source_sequence",
-                      "DELETE FROM identity.admission_confirmation","TRUNCATE identity.admission_confirmation"):
+                      "DELETE FROM identity.admission_confirmation","TRUNCATE identity.admission_confirmation CASCADE"):
         f.sql(a, operation + ";", fail="55000")
+    # Bare TRUNCATE now also encounters the receipt foreign key.
+    f.sql(a, "TRUNCATE identity.admission_confirmation;", fail="0A000")
     for role in ("outbox_a_writer", "outbox_a_relay"):
         f.sql(a,"SELECT * FROM identity.admission_confirmation;",role=role,fail="42501")
     f.sql(a, "SELECT " + confirm() + ";", fail="55000")
@@ -1320,6 +1323,9 @@ def maintenance_hold_contract(f):
         f.sql(a,confirm_held(),role=role,fail="42501")
     assert f.sql(a,"BEGIN; "+confirm_held()+" ROLLBACK;")=="confirmed"
     assert f.sql(a,f"SELECT count(*) FROM identity.admission_confirmation WHERE consumer='{consumer}';")=="0"
+    assert f.sql(a,f"SELECT count(*) FROM identity.held_admission_confirmation WHERE consumer='{consumer}';")=="0"
+    for role in ("outbox_a_writer","outbox_a_relay"):
+        f.sql(a,"SELECT * FROM identity.held_admission_confirmation;",role=role,fail="42501")
     assert held()==hold_id
     assert held()==hold_id
     assert f.sql(a,opening())=="duplicate"
