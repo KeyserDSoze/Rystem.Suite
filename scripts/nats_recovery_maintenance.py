@@ -242,21 +242,38 @@ class AdmissionStatus:
     incident_latched: bool
     admission_allowed: bool
     activation_pending: bool = False
+    maintenance_held: bool = False
+    pending_reservation: bool = False
 
 
-def activation_pending(fixture, org, pin):
+def admission_blockers(fixture, org, pin):
     checkpoint(fixture, org, pin)
-    raw = fixture.sql(DB[org], """SELECT identity.recovery_activation_pending(
-        c.organization_id,c.consumer,c.generation)
+    raw = fixture.sql(DB[org], """SELECT json_build_object(
+        'activation_pending',identity.recovery_activation_pending(c.organization_id,c.consumer,c.generation),
+        'maintenance_held',c.maintenance_hold_id IS NOT NULL,
+        'pending_reservation',c.admission_event IS NOT NULL,
+        'incident_latched',EXISTS(SELECT 1 FROM identity.recovery_incident i
+            WHERE i.organization_id=c.organization_id AND i.consumer=c.consumer
+              AND i.generation=c.generation))
         FROM identity.recovery_checkpoint c
         JOIN r_suite.organization_identity m ON m.singleton AND m.organization_id=c.organization_id
         WHERE c.consumer='identity' AND NOT c.sealed
           AND c.events_created=:'events' AND c.exhaustion_created=:'exhaustion'
           AND c.consumer_created=:'durable';""",
         variables=dict(zip(("events", "exhaustion", "durable"), pin)))
-    if raw not in ("t", "f"):
-        raise ValueError("activation hold unavailable")
-    return raw == "t"
+    try:
+        blockers = json.loads(raw)
+    except ValueError as error:
+        raise ValueError("admission blockers unavailable") from error
+    keys = {"activation_pending", "maintenance_held", "pending_reservation", "incident_latched"}
+    if (not isinstance(blockers, dict) or set(blockers) != keys
+            or any(type(value) is not bool for value in blockers.values())):
+        raise ValueError("invalid admission blockers")
+    return blockers
+
+
+def activation_pending(fixture, org, pin):
+    return admission_blockers(fixture, org, pin)["activation_pending"]
 
 
 def admission_status(client, fixture, org, pin):
@@ -266,6 +283,8 @@ def admission_status(client, fixture, org, pin):
     # A new saturation between snapshots must not be reported as allowed.
     if capacity.saturated:
         reasons = observe_incident(client, fixture, org, pin)
-    held = activation_pending(fixture, org, pin)
-    return AdmissionStatus(capacity, bool(reasons),
-                           capacity.admission_allowed and not reasons and not held, held)
+    blockers = admission_blockers(fixture, org, pin)
+    incident = bool(reasons) or blockers["incident_latched"]
+    return AdmissionStatus(
+        capacity, incident, capacity.admission_allowed and not incident and not any(blockers.values()),
+        blockers["activation_pending"], blockers["maintenance_held"], blockers["pending_reservation"])
