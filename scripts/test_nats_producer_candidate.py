@@ -1121,7 +1121,8 @@ def run(workspace, bundle, evidence):
                  "retired_held_finalization_policy_is_observation_only",
                  "held_missing_publication_diagnostic_is_conservative",
                  "relay_scheduler_backs_off_only_safe_observations_and_stops_stickily",
-                 "relay_metrics_classify_ticks_without_payloads"):
+                 "relay_metrics_classify_ticks_without_payloads",
+                 "relay_session_is_bounded_and_cooperatively_stopped"):
         subprocess.run([*inbox_command,pure,"--","--exact"],cwd=workspace,check=True,timeout=30)
     executables = [item["executable"] for item in map(json.loads, build.splitlines())
                    if item.get("reason") == "compiler-artifact"

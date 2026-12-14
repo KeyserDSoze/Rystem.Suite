@@ -135,3 +135,12 @@ class OutboxAdmissionBoundary(unittest.TestCase):
         self.assertLess(body.index("return Ok(RelayTick::Recovered"), body.index("repo.inspect_admission_blockers("))
         self.assertLess(body.index("return Ok(RelayTick::Blocked"), body.index("self.publish_next_outbox_once("))
         self.assertNotIn("verify_incarnation(", body)
+
+    def test_session_never_cancels_inflight_tick(self):
+        source = (ROOT / "probes/inbox-ack/recovery.rs").read_text(encoding="utf-8")
+        body = source.split("pub(crate) async fn drive_relay_session", 1)[1]
+        body = body.split("\n}", 1)[0]
+        self.assertIn("let result=tick().await", body)
+        self.assertIn("metrics.record(&result)", body)
+        self.assertNotIn("tokio::select!", body)
+        self.assertNotIn("tokio::spawn", body)

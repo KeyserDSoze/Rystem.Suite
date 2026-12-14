@@ -2448,6 +2448,11 @@ async fn real_outbox_admission_completion_recovery() {
             assert_eq!(blockers.generation,2);
             assert!(blockers.pending_reservation && !blockers.is_clear());
             assert!(!blockers.sealed && !blockers.maintenance_held);
+            let (_stop,receiver)=tokio::sync::watch::channel(false);
+            let report=recovery.run_relay_session(&outbox,&inbox,&owner,&mut producer,
+                recovery::RelayRunConfig::new(30,10,20,3).unwrap(),receiver).await;
+            assert_eq!(report.exit,recovery::RelayRunExit::Policy(recovery::RelayStopReason::AdmissionBlocked));
+            assert_eq!((report.metrics.ticks,report.metrics.blocked),(1,1));
             assert!(outbox.inspect_publication(&owner,&unproven).await.unwrap().is_none());
             assert!(outbox.inspect_publication(&owner,&uncertain).await.unwrap().is_none());
             use outbox_completion::{inspect_backlog_page,BacklogLeaseState,BacklogEvidence};
@@ -2568,4 +2573,76 @@ fn relay_metrics_classify_ticks_without_payloads() {
     metrics.idle=u64::MAX;
     metrics.record(&Ok(RelayTick::Idle));
     assert_eq!((metrics.ticks,metrics.idle),(u64::MAX,u64::MAX));
+}
+
+
+#[tokio::test]
+async fn relay_session_is_bounded_and_cooperatively_stopped() {
+    use recovery::{drive_relay_session,RelayRunConfig,RelayRunExit,RelayStopReason,RelayTick,RelayTickError,
+        FirstPublicationTickError,OutboxRelayError,RecoveryError};
+    use tokio::sync::watch;
+    assert!(RelayRunConfig::new(0,1,1,1).is_err());
+    assert!(RelayRunConfig::new(301,1,1,1).is_err());
+    assert!(RelayRunConfig::new(30,0,1,1).is_err());
+    assert!(RelayRunConfig::new(30,1,1,0).is_err());
+    assert!(RelayRunConfig::new(30,1,1,10001).is_err());
+    let config=RelayRunConfig::new(30,1,2,3).unwrap();
+    let (_tx,rx)=watch::channel(true);
+    let report=drive_relay_session(config,rx,async || -> Result<RelayTick,RelayTickError> {
+        panic!("pre-signalled session must not tick")
+    }).await;
+    assert_eq!(report.exit,RelayRunExit::Shutdown);
+    assert_eq!(report.metrics.ticks,0);
+    let (tx,rx)=watch::channel(false);
+    drop(tx);
+    let report=drive_relay_session(config,rx,async || -> Result<RelayTick,RelayTickError> {
+        panic!("closed signal must not tick")
+    }).await;
+    assert_eq!(report.exit,RelayRunExit::Shutdown);
+    let (_tx,rx)=watch::channel(false);
+    let mut count=0u64;
+    let report=drive_relay_session(config,rx,async || {
+        count+=1;
+        Ok(RelayTick::Published{sequence:count})
+    }).await;
+    assert_eq!(report.exit,RelayRunExit::TickBudget);
+    assert_eq!((count,report.metrics.ticks,report.metrics.published),(3,3,3));
+    // Stop sent during an in-flight tick cannot cancel that future.
+    let (tx,rx)=watch::channel(false);
+    let mut finished=false;
+    let report=drive_relay_session(config,rx,async || {
+        tx.send(true).unwrap();
+        tokio::task::yield_now().await;
+        finished=true;
+        Ok(RelayTick::Published{sequence:1})
+    }).await;
+    assert!(finished);
+    assert_eq!(report.exit,RelayRunExit::Shutdown);
+    assert_eq!(report.metrics.published,1);
+    // Policy errors retain precedence over shutdown and budget exhaustion.
+    let (tx,rx)=watch::channel(false);
+    let report=drive_relay_session(RelayRunConfig::new(30,1,1,1).unwrap(),rx,async || {
+        tx.send(true).unwrap();
+        Err(RelayTickError::Publication(FirstPublicationTickError::Publication(
+            OutboxRelayError::UncertainPublication{sequence:1,error:RecoveryError::Unavailable})))
+    }).await;
+    assert_eq!(report.exit,RelayRunExit::Policy(RelayStopReason::UncertainPublication));
+    assert_eq!(report.metrics.uncertain_publication,1);
+    // Wake a long inter-tick wait; no additional work should be selected.
+    let (tx,rx)=watch::channel(false);
+    let (started_tx,mut started_rx)=watch::channel(false);
+    let signal=async {
+        started_rx.changed().await.unwrap();
+        tokio::task::yield_now().await;
+        tx.send(true).unwrap();
+    };
+    let run=drive_relay_session(RelayRunConfig::new(30,300000,300000,3).unwrap(),rx,async || {
+        started_tx.send(true).unwrap();
+        Ok(RelayTick::Idle)
+    });
+    let (report,())=tokio::time::timeout(Duration::from_secs(2),async {
+        tokio::join!(run,signal)
+    }).await.unwrap();
+    assert_eq!(report.exit,RelayRunExit::Shutdown);
+    assert_eq!(report.metrics.ticks,1);
 }
