@@ -2555,3 +2555,14 @@ reserved publication occurred. The diagnostic does not run replay capacity
 policy or authorize a send, cancellation, hold release or synthetic event.
 Repeated reads are bounded and reject observed changes; external fencing
 remains necessary for any separately authorized action.
+
+## Authoritative held attribution invariant (#341)
+
+Current attributed confirmations and cancellations must match the durable
+admission floor, exact generation pin, original replay intent when present,
+and valid maintenance opening/release lifecycle. Contradictory finalization
+or invalid attribution fails closed through the existing replay lifecycle
+guard, including admission, release, seal and rotation. Ordinary receipts
+without a hold attribution remain supported. The exact current/retired held
+receipt projection also rejects a conflicting intent hold. No automatic
+repair, production enrollment or privilege expansion is introduced.

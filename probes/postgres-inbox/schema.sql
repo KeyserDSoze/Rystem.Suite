@@ -2489,6 +2489,63 @@ $body$;
 REVOKE ALL ON FUNCTION identity.activate_gap_generation(uuid,text,uuid,uuid,uuid,bigint,bigint,text,text,text,bigint) FROM PUBLIC;
 
 
+-- All explicitly attributed current finalizations must agree with the
+-- exact durable checkpoint, original intent (when present) and hold
+-- lifecycle. Ordinary unattributed receipts remain supported.
+CREATE FUNCTION identity.held_attributions_consistent(p_org uuid,p_consumer text,p_generation bigint)
+RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+    WITH attribution AS (
+        SELECT organization_id,consumer,generation,source_sequence,hold_id,true AS confirmed
+        FROM identity.held_admission_confirmation
+        WHERE organization_id=p_org AND consumer=p_consumer AND generation=p_generation
+        UNION ALL
+        SELECT organization_id,consumer,generation,source_sequence,hold_id,false
+        FROM identity.held_admission_cancellation
+        WHERE organization_id=p_org AND consumer=p_consumer AND generation=p_generation
+    )
+    SELECT EXISTS (
+        SELECT 1 FROM identity.recovery_checkpoint c
+        JOIN r_suite.organization_identity m ON m.singleton AND m.organization_id=c.organization_id
+        WHERE c.organization_id=p_org AND c.consumer=p_consumer AND c.generation=p_generation
+          AND NOT EXISTS (
+            SELECT 1 FROM attribution x
+            LEFT JOIN identity.admission_confirmation a ON a.organization_id=x.organization_id
+                AND a.consumer=x.consumer AND a.generation=x.generation AND a.source_sequence=x.source_sequence
+            LEFT JOIN identity.admission_cancellation k ON k.organization_id=x.organization_id
+                AND k.consumer=x.consumer AND k.generation=x.generation AND k.source_sequence=x.source_sequence
+            LEFT JOIN identity.maintenance_hold h ON h.organization_id=x.organization_id
+                AND h.consumer=x.consumer AND h.hold_id=x.hold_id
+            LEFT JOIN identity.maintenance_release r ON r.organization_id=x.organization_id
+                AND r.consumer=x.consumer AND r.hold_id=x.hold_id
+            LEFT JOIN identity.pending_replay_intent i ON i.organization_id=x.organization_id
+                AND i.consumer=x.consumer AND i.generation=x.generation AND i.source_sequence=x.source_sequence
+            WHERE NOT coalesce(
+                x.source_sequence>0 AND x.source_sequence<=c.admission_floor
+                AND (c.admission_sequence IS NULL OR c.admission_sequence>x.source_sequence)
+                AND h.generation>0 AND h.generation<=c.generation
+                AND ((h.generation=c.generation AND h.events_created=c.events_created
+                    AND h.exhaustion_created=c.exhaustion_created AND h.consumer_created=c.consumer_created)
+                    OR EXISTS (SELECT 1 FROM identity.recovery_retired t
+                        WHERE t.organization_id=c.organization_id AND t.consumer=c.consumer
+                          AND t.generation=h.generation AND t.generation<c.generation
+                          AND t.events_created=h.events_created AND t.exhaustion_created=h.exhaustion_created
+                          AND t.consumer_created=h.consumer_created AND t.pruned_through=t.last_advisory))
+                AND ((r.hold_id IS NULL AND c.maintenance_hold_id=x.hold_id
+                    AND identity.maintenance_openings_consistent(c.organization_id,c.consumer,c.maintenance_hold_id))
+                    OR (r.generation=c.generation AND r.events_created=c.events_created
+                        AND r.exhaustion_created=c.exhaustion_created AND r.consumer_created=c.consumer_created
+                        AND c.maintenance_hold_id IS DISTINCT FROM x.hold_id))
+                AND (i.source_sequence IS NULL OR i.hold_id=x.hold_id)
+                AND ((x.confirmed AND a.source_sequence IS NOT NULL AND k.source_sequence IS NULL
+                        AND a.events_created=c.events_created AND a.exhaustion_created=c.exhaustion_created
+                        AND a.consumer_created=c.consumer_created)
+                    OR (NOT x.confirmed AND k.source_sequence IS NOT NULL AND a.source_sequence IS NULL
+                        AND k.events_created=c.events_created AND k.exhaustion_created=c.exhaustion_created
+                        AND k.consumer_created=c.consumer_created)),false))
+    )
+$body$;
+REVOKE ALL ON FUNCTION identity.held_attributions_consistent(uuid,text,bigint) FROM PUBLIC;
+
 -- Every intent in the current generation must have exactly one lifecycle
 -- state. The pending pointer may not disappear or move past an unresolved
 -- intent. Ordinary reservations without an intent remain permitted.
@@ -2498,6 +2555,7 @@ RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog 
         SELECT 1 FROM identity.recovery_checkpoint c
         JOIN r_suite.organization_identity m ON m.singleton AND m.organization_id=c.organization_id
         WHERE c.organization_id=p_org AND c.consumer=p_consumer AND c.generation=p_generation
+          AND identity.held_attributions_consistent(p_org,p_consumer,p_generation)
           AND NOT EXISTS (
             SELECT 1 FROM identity.pending_replay_intent i
             JOIN identity.maintenance_hold h ON h.organization_id=i.organization_id

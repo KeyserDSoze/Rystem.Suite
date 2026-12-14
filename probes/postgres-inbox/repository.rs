@@ -2463,6 +2463,10 @@ impl InboxRepository {
                                   AND t.generation=r.generation AND t.generation<c.generation
                                   AND t.events_created=r.events_created AND t.exhaustion_created=r.exhaustion_created
                                   AND t.consumer_created=r.consumer_created AND t.pruned_through=t.last_advisory))))
+                    AND NOT EXISTS (SELECT 1 FROM identity.pending_replay_intent i
+                        WHERE i.organization_id=b.organization_id AND i.consumer=b.consumer
+                          AND i.generation=b.generation AND i.source_sequence=x.source_sequence
+                          AND i.hold_id IS DISTINCT FROM x.hold_id)
                     AND NOT EXISTS (SELECT 1 FROM identity.admission_cancellation k
                         WHERE NOT $9 AND k.organization_id=b.organization_id AND k.consumer=b.consumer
                           AND k.generation=b.generation AND k.source_sequence=x.source_sequence)
