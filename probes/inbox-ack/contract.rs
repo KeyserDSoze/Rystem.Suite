@@ -1530,6 +1530,7 @@ async fn real_gap_suffix_observation() {
         let old_pin=[&old_raw[0][..],&old_raw[1][..],&old_raw[2][..]];
         let receipt=repo.inspect_retired_gap_resolution(&owner,1,old_pin).await.unwrap().unwrap();
         assert_eq!((receipt.cursor,receipt.missing_advisory,receipt.missing_advisory_high,receipt.source_high),(0,1,2,3));
+        assert!(receipt.mixed_suffix);
         assert!(repo.inspect_admission_blockers(&owner,pin).await.unwrap().activation_pending);
         assert_eq!(fresh.activate_gap_generation(&repo,&owner,seal).await.unwrap_err(),RecoveryError::Inbox(InboxError::Collision));
         assert_eq!(fresh.activate_gap_range_generation(&repo,&owner,command).await.unwrap(),ActivationDisposition::Activated);
@@ -1585,6 +1586,11 @@ async fn real_gap_suffix_observation() {
         assert_eq!(recovery.inspect_gap_range_retirement(&repo,&owner,command).await.unwrap(),
             GapRangeRetirementReadiness::RetainedAdvisories);
         assert_eq!(recovery.resolve_reviewed_gap_range(&repo,&owner,command).await.unwrap_err(),RecoveryError::InvalidEvidence);
+        assert_eq!(recovery.record_mixed_gap_manifest(&repo,&other,command).await.unwrap_err(),RecoveryError::Inbox(InboxError::ScopeMismatch));
+        assert_eq!(recovery.record_mixed_gap_manifest(&repo,&owner,command).await.unwrap(),ReviewDisposition::Recorded);
+        assert_eq!(recovery.record_mixed_gap_manifest(&repo,&owner,command).await.unwrap(),ReviewDisposition::Duplicate);
+        let wrong=GapRangeSealCommand{seal:GapSealCommand{fence_id:[254;16],..seal},..command};
+        assert_eq!(recovery.record_mixed_gap_manifest(&repo,&owner,wrong).await.unwrap_err(),RecoveryError::Inbox(InboxError::Collision));
     }
     assert_eq!(recovery.inspect_gap_retirement(&repo,&owner,GapRetirementCommand{hold,review_id}).await.unwrap(),
         GapRetirementReadiness::BrokerNotDrained);
@@ -1596,6 +1602,7 @@ async fn real_gap_suffix_observation() {
     assert_eq!(counts,(0,0,0));
     assert_eq!(state(&owner).await,(3,3));
     if phase=="missing" {
+        assert_eq!(recovery.record_mixed_gap_manifest(&repo,&owner,command).await.unwrap_err(),RecoveryError::InvalidEvidence);
         assert_eq!(recovery.inspect_gap_range_retirement(&repo,&owner,command).await.unwrap(),
             GapRangeRetirementReadiness::EvidenceReady{generation:1,cursor:0,source_high:3,missing_advisory_high:2});
         assert_eq!(recovery.resolve_reviewed_gap_range(&repo,&owner,command).await.unwrap(),SealDisposition::Sealed);

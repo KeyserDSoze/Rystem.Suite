@@ -804,6 +804,68 @@ def gap_range_contract(f):
     print("Explicit bounded all-missing gap range seal, unchanged cursor, activation and historical interval verified.")
 
 
+def mixed_gap_manifest_contract(f):
+    a,b="outbox_a","outbox_b"
+    consumer="mixed-gap-projection"
+    key=f"'{ORG_A}','{consumer}'"
+    old=",".join(f"'{v}'" for v in PIN)
+    new=",".join(f"'{v}'" for v in NEW_PIN)
+    hold,review,fence=event_id(214),event_id(215),event_id(216)
+    f.sql(a,f"INSERT INTO identity.recovery_checkpoint(organization_id,consumer,events_created,exhaustion_created,consumer_created) VALUES ({key},{old});")
+    assert f.sql(a,"SELECT "+checkpoint(ORG_A,217,1,consumer=consumer,sequence=1)+";")=="stored"
+    assert f.sql(a,"SELECT "+register(ORG_A,218,consumer=consumer)+";")=="new"
+    assert f.sql(a,f"SELECT identity.record_recovery_incident({key},1,4,'gap',{old});")=="recorded"
+    def source_review(ref=review):
+        return (f"SELECT identity.record_gap_review({key},'{ref}',1,1,1,4,4,{old},"
+                f"ARRAY['{event_id(217)}','{event_id(218)}'],"
+                f"ARRAY['{envelope(ORG_A,217).hex()}','{envelope(ORG_A,218).hex()}']);")
+    assert f.sql(a,source_review())=="recorded"
+    raw=b'{"type":"io.nats.jetstream.advisory.v1.max_deliver","stream":"EVENTS","consumer":"IDENTITY","deliveries":5,"stream_seq":2}'
+    payload=raw.hex()
+    def manifest(sources="0,2,0",bodies=None,ref=fence,review_id=review,hold_id=hold,pin=PIN,org=ORG_A):
+        pins=",".join(f"'{v}'" for v in pin)
+        if bodies is None: bodies=f"'','{payload}',''"
+        return (f"SELECT identity.record_mixed_gap_manifest('{org}','{consumer}','{review_id}','{ref}','{hold_id}',1,1,4,"
+                f"{pins},ARRAY[{sources}]::bigint[],ARRAY[{bodies}]::text[]);")
+    def seal(ref=fence,review_id=review):
+        return f"SELECT identity.resolve_gap_range_and_seal({key},'{review_id}','{ref}','{hold}',1,1,4,{old});"
+    f.sql(a,manifest(),fail="55000")
+    assert f.sql(a,f"SELECT identity.open_maintenance_hold({key},'{hold}',1,{old});")=="held"
+    for sources,bodies in (("0,0,0","'','',''"),("2,0,0",f"'{payload}','',''"),("0,2,2",f"'','{payload}','{payload}'"),
+                           ("0,3,0",f"'','{payload}',''"),("0,1,0",f"'','{payload}',''"),
+                           ("0,2,0","'','ff',''"),("0,2,0",f"'{payload}','{payload}',''")):
+        f.sql(a,manifest(sources=sources,bodies=bodies),fail="23514")
+    f.sql(a,manifest(org=ORG_B),fail="23503")
+    f.sql(a,manifest(pin=NEW_PIN),fail="55000")
+    f.sql(a,"BEGIN ISOLATION LEVEL REPEATABLE READ; "+manifest(),fail="25000")
+    for role in ("outbox_a_writer","outbox_a_relay"):
+        f.sql(a,manifest(),role=role,fail="42501")
+        f.sql(a,"SELECT * FROM identity.recovery_mixed_gap_manifest;",role=role,fail="42501")
+    assert f.sql(a,"BEGIN; "+manifest()+" ROLLBACK;")=="recorded"
+    assert f.sql(a,f"SELECT count(*) FROM identity.recovery_mixed_gap_manifest WHERE consumer='{consumer}';")=="0"
+    assert f.sql(a,manifest())=="recorded"
+    assert f.sql(a,manifest())=="duplicate"
+    f.sql(a,manifest(ref=event_id(219)),fail="23505")
+    f.sql(a,manifest(sources="0,0,2",bodies=f"'','','{payload}'"),fail="23505")
+    assert f.sql(a,f"SELECT last_advisory,sealed FROM identity.recovery_checkpoint WHERE consumer='{consumer}';")=="1|f"
+    assert f.sql(a,f"SELECT count(*) FROM identity.recovery_journal WHERE consumer='{consumer}';")=="1"
+    for op in ("UPDATE identity.recovery_mixed_gap_manifest SET generation=generation",
+               "DELETE FROM identity.recovery_mixed_gap_manifest","TRUNCATE identity.recovery_mixed_gap_manifest"):
+        f.sql(a,op+";",fail="55000")
+    assert f.sql(a,source_review(event_id(220)))=="recorded"
+    f.sql(a,seal(review_id=event_id(220)),fail="23505")
+    f.sql(a,seal(ref=event_id(219)),fail="23505")
+    assert f.sql(a,seal())=="sealed"
+    assert f.sql(a,seal())=="duplicate"
+    assert f.sql(a,f"SELECT mixed_suffix,missing_advisory_high FROM identity.recovery_gap_resolution WHERE consumer='{consumer}';")=="t|4"
+    assert f.sql(a,f"SELECT identity.rotate_recovery_checkpoint({key},1,{old},{new});")=="rotated"
+    assert f.sql(a,f"SELECT identity.activate_gap_generation({key},'{review}','{fence}','{hold}',1,1,{new},4);")=="activated"
+    assert f.sql(a,f"SELECT identity.recovery_activation_pending({key},2);")=="f"
+    assert f.sql(a,f"SELECT array_to_string(source_sequences,',') FROM identity.recovery_mixed_gap_manifest WHERE consumer='{consumer}';")=="0,2,0"
+    assert f.sql(b,f"SELECT count(*) FROM identity.recovery_mixed_gap_manifest WHERE consumer='{consumer}';")=="0"
+    print("Immutable mixed gap manifest, reference collision, unchanged journal and retirement provenance verified.")
+
+
 def saturation_resolution_contract(f):
     a, b = "outbox_a", "outbox_b"
     consumer = "resolution-projection"
@@ -1373,6 +1435,7 @@ def main():
         saturation_review_contract(f)
         gap_review_contract(f)
         gap_range_contract(f)
+        mixed_gap_manifest_contract(f)
         saturation_resolution_contract(f)
         admission_contract(f)
         cancellation_contract(f)

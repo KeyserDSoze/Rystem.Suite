@@ -16,7 +16,7 @@ import tomllib
 from nats_events_contract import (ORG_A, ORG_B, Client, check_state, connection, create_stream,
                                   create_consumer, publish, pull, confirm_ack, raw_request, route, PULL)
 from nats_exhaustion_contract import setup as setup_exhaustion, expect_invalid
-from nats_recovery_maintenance import cleanup_committed, inspect_next, capacity_snapshot, observe_incident, admission_status, admission_blockers
+from nats_recovery_maintenance import cleanup_mixed_gap_advisory, cleanup_committed, inspect_next, capacity_snapshot, observe_incident, admission_status, admission_blockers
 from nats_exhaustion import ADVISORY, validate_advisory
 from probe_nats import MANIFEST
 from probe_postgres_workspace import ROOT
@@ -778,8 +778,23 @@ def gap_suffix_contract(port, fixture, pg_port, workspace, command):
         wait_until(lambda: admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["state"]["messages"] == 2)
         wait_until(lambda: admin.request("$JS.API.CONSUMER.INFO.EVENTS.IDENTITY", b"")["ack_floor"]["stream_seq"] == 3)
         assert admin.request("$JS.API.STREAM.MSG.DELETE.EXHAUSTION", b'{"seq":1}')["success"]
-        phase("retained")
-        assert admin.request("$JS.API.STREAM.MSG.DELETE.EXHAUSTION", b'{"seq":2}')["success"]
+        # No privileged deletion of the reviewed retained position. The
+        # maintenance role must use the exact committed mixed manifest.
+        class MixedFixture:
+            def sql(self, db, *args, **kwargs):
+                assert db == "outbox_b"
+                return fixture.sql("gap_suffix_b", *args, **kwargs)
+        isolated=MixedFixture()
+        with connection(port, "maintenance-b", "fixture-maintenance-b") as maintenance:
+            refs={"review": "fa"*16, "fence": "fb"*16, "hold": "f9"*16}
+            expect_invalid(cleanup_mixed_gap_advisory, maintenance, isolated, ORG_B, pin, 2, **refs)
+            phase("retained")
+            expect_invalid(cleanup_committed, maintenance, isolated, ORG_B, pin, 2)
+            expect_invalid(cleanup_mixed_gap_advisory, maintenance, isolated, ORG_B, pin, 1, **refs)
+            expect_invalid(cleanup_mixed_gap_advisory, maintenance, isolated, ORG_B, pin, 2,
+                           **{**refs,"fence":"fe"*16})
+            assert cleanup_mixed_gap_advisory(maintenance, isolated, ORG_B, pin, 2, **refs)=="deleted"
+            assert cleanup_mixed_gap_advisory(maintenance, isolated, ORG_B, pin, 2, **refs)=="already_absent"
         phase("missing")
     with connection(port, "admin-b", "fixture-admin-b") as admin:
         config = admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["config"]
