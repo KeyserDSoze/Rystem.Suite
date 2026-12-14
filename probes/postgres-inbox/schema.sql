@@ -1178,6 +1178,9 @@ BEGIN
     IF NOT identity.maintenance_openings_consistent(p_org,p_consumer,c.maintenance_hold_id) THEN
         RAISE EXCEPTION 'inconsistent maintenance opening evidence' USING ERRCODE='55000';
     END IF;
+    IF NOT identity.replay_intents_consistent(p_org,p_consumer,c.generation) THEN
+        RAISE EXCEPTION 'inconsistent current replay intent lifecycle' USING ERRCODE='55000';
+    END IF;
     SELECT q.* INTO h FROM identity.maintenance_hold q
         WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.hold_id=p_hold;
     IF FOUND THEN

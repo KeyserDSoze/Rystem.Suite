@@ -2608,3 +2608,14 @@ then verified. Already-finalized plans are not executable steps, although
 separate exact read-only recovery remains available. No producer capability,
 retry, implicit release or action chaining is introduced. External
 producer/topology serialization remains required through the commit.
+
+## Hold opening and cross-adapter attribution guard (#346)
+
+Opening or observing an exact duplicate maintenance hold now checks the
+shared replay and held-attribution invariant under the checkpoint lock,
+like release and other authoritative operations. A valid-looking hold
+pointer cannot conceal inconsistent current attribution. The disposable
+SQLx fixtures exercise duplicate and new opening refusal; both independent
+NATS/PG finalization fixtures check that the existing Python admission
+blocker projection also rejects a corrupted floor and observes restored
+fixture evidence. No repair or privilege expansion is provided.
