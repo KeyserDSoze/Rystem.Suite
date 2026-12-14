@@ -510,6 +510,7 @@ async fn real_retired_admission_finalization_receipts() {
         FROM r_suite.organization_identity").bind(old[0]).bind(old[1]).bind(old[2])
         .bind(fresh[0]).bind(fresh[1]).bind(fresh[2]).execute(&owner).await.unwrap();
     assert!(matches!(repo.inspect_retired_admission(&owner,&first,1,1,old).await.unwrap(),RetiredAdmission::Confirmed));
+    assert!(!repo.inspect_retired_held_admission_confirmation(&owner,&first,hold,1,old).await.unwrap());
     assert!(repo.inspect_retired_replay_intent(&owner,&first,hold,1,old).await.unwrap());
     assert_eq!(repo.inspect_retired_replay_status(&owner,&first,hold,1,old).await.unwrap(),ReplayIntentStatus::Confirmed);
     assert_eq!(repo.inspect_retired_replay_status(&owner,&pending,cancel_hold,2,old).await.unwrap(),ReplayIntentStatus::Cancelled);
@@ -769,7 +770,26 @@ async fn real_held_confirmation_requires_exact_current_hold() {
     assert_eq!(repo.confirm_held_admission(&owner,&frame,hold,1,pin).await.unwrap_err(),InboxError::TerminalConflict);
     assert!(matches!(repo.inspect_admission_finalization(&owner,&frame,1,1,pin).await.unwrap(),repository::AdmissionFinalization::Confirmed));
     assert!(repo.inspect_admission_blockers(&owner,pin).await.unwrap().maintenance_held);
-    repo.release_maintenance_hold(&owner,hold,pin).await.unwrap();
-    assert!(repo.inspect_held_admission_confirmation(&owner,&frame,hold,1,pin).await.unwrap());
-    assert!(!repo.inspect_admission_blockers(&owner,pin).await.unwrap().maintenance_held);
+    assert_eq!(repo.inspect_retired_held_admission_confirmation(&owner,&frame,hold,1,pin).await.unwrap_err(),InboxError::TerminalConflict);
+    let fresh=["2026-11-08T00:00:00Z","2026-11-08T00:00:01Z","2026-11-08T00:00:02Z"];
+    sqlx::query("SELECT identity.seal_recovery_checkpoint(organization_id,'rust-held-confirmation',0,$1,$2,$3)
+        FROM r_suite.organization_identity").bind(pin[0]).bind(pin[1]).bind(pin[2]).execute(&owner).await.unwrap();
+    sqlx::query("SELECT identity.rotate_recovery_checkpoint(organization_id,'rust-held-confirmation',0,$1,$2,$3,$4,$5,$6)
+        FROM r_suite.organization_identity").bind(pin[0]).bind(pin[1]).bind(pin[2])
+        .bind(fresh[0]).bind(fresh[1]).bind(fresh[2]).execute(&owner).await.unwrap();
+    assert!(repo.inspect_retired_held_admission_confirmation(&owner,&frame,hold,1,pin).await.unwrap());
+    assert_eq!(repo.inspect_held_admission_confirmation(&owner,&frame,hold,1,pin).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.inspect_retired_held_admission_confirmation(&other,&frame,hold,1,pin).await.unwrap_err(),InboxError::ScopeMismatch);
+    assert_eq!(repo.inspect_retired_held_admission_confirmation(&owner,&frame,hold,1,fresh).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.inspect_retired_held_admission_confirmation(&owner,&frame,MaintenanceHoldCommand{hold_id:[249;16],..hold},1,pin)
+        .await.unwrap_err(),InboxError::Collision);
+    assert_eq!(repo.inspect_retired_held_admission_confirmation(&owner,&event(a,251,b"wrong"),hold,1,pin)
+        .await.unwrap_err(),InboxError::Collision);
+    assert!(!repo.inspect_retired_held_admission_confirmation(&owner,&frame,hold,2,pin).await.unwrap());
+    repo.release_maintenance_hold(&owner,MaintenanceHoldCommand{generation:2,..hold},fresh).await.unwrap();
+    assert!(repo.inspect_retired_held_admission_confirmation(&owner,&frame,hold,1,pin).await.unwrap());
+    assert!(!repo.inspect_admission_blockers(&owner,fresh).await.unwrap().maintenance_held);
+    sqlx::query("UPDATE identity.recovery_retired SET admission_floor=0 WHERE consumer='rust-held-confirmation' AND generation=1")
+        .execute(&owner).await.unwrap();
+    assert_eq!(repo.inspect_retired_held_admission_confirmation(&owner,&frame,hold,1,pin).await.unwrap_err(),InboxError::TerminalConflict);
 }
