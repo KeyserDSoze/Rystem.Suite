@@ -2457,6 +2457,7 @@ async fn real_outbox_admission_completion_recovery() {
             assert_eq!(evidence.database.outcome,recovery::RelayPostSessionOutcome::Finished(report));
             assert!(evidence.database.blockers.is_clear());
             assert_eq!(evidence.pending,None);
+            assert_eq!(evidence.next_review().unwrap(),recovery::RelayRecoveryReview::InspectBacklog);
             let after:Vec<(Vec<u8>,i64,String)>=sqlx::query_as(
                 "SELECT uuid_send(event_id),generation,state FROM identity.event_outbox ORDER BY event_id")
                 .fetch_all(&owner).await.unwrap();
@@ -2589,6 +2590,7 @@ async fn real_outbox_admission_completion_recovery() {
             assert_eq!(evidence.pending,Some(recovery::PendingTerminalObservation::Pending{
                 position:recovery::PendingSequenceStatus::Unallocated{sequence:5,source_high:4},
                 terminal:repository::TerminalOutcome::Missing}));
+            assert_eq!(evidence.next_review().unwrap(),recovery::RelayRecoveryReview::InspectUnallocatedReservation);
             assert!(inspect_admission_completion(&owner,&confirmed).await.unwrap().is_none());
             assert_eq!(inspect_admission_evidence(&owner,&uncertain).await.unwrap(),AdmissionEvidence::Pending);
             let after_review:Vec<(Vec<u8>,i64,String)>=sqlx::query_as(
@@ -2941,4 +2943,63 @@ async fn relay_supervisor_never_restarts_a_started_session() {
         panic!("inter-tick abandonment must not restart")
     }).await.unwrap_err(),RelaySupervisorError::AlreadyStarted);
     assert_eq!(supervisor.interruption(),Some(RelayInterruption::BetweenTicks));
+}
+
+
+#[test]
+fn relay_post_session_review_policy_is_conservative() {
+    use recovery::{classify_relay_recovery_review,RelayRecoveryReview as Review,
+        PendingSequenceStatus as Position,PendingTerminalObservation as Observation,RecoveryError};
+    use repository::{AdmissionBlockers,TerminalOutcome as Terminal};
+    let mut blockers=AdmissionBlockers{generation:2,cursor:0,sealed:false,
+        incident_latched:false,activation_pending:false,maintenance_held:false,pending_reservation:false};
+    assert_eq!(classify_relay_recovery_review(&blockers,None).unwrap(),Review::InspectBacklog);
+    let unallocated=Position::Unallocated{sequence:5,source_high:4};
+    let missing=Position::AllocatedMissing{sequence:5,source_high:5};
+    let exact=Position::ExactRetainedPublication{sequence:5,source_high:5};
+    let distinct=Position::DistinctRetainedOccupant{sequence:5,source_high:5};
+    let pending=|position,terminal|Some(Observation::Pending{position,terminal});
+    assert_eq!(classify_relay_recovery_review(&blockers,pending(exact,Terminal::Missing)),
+        Err(RecoveryError::InvalidEvidence));
+    blockers.pending_reservation=true;
+    for (position,terminal,expected) in [
+        (unallocated,Terminal::Missing,Review::InspectUnallocatedReservation),
+        (unallocated,Terminal::Applied,Review::InspectConflictingTerminalEvidence),
+        (unallocated,Terminal::Quarantined,Review::InspectConflictingTerminalEvidence),
+        (missing,Terminal::Missing,Review::InspectMissingPublication),
+        (missing,Terminal::Applied,Review::InspectMissingPublicationWithTerminal),
+        (missing,Terminal::Quarantined,Review::InspectMissingPublicationWithTerminal),
+        (exact,Terminal::Missing,Review::InspectRetainedConfirmation),
+        (exact,Terminal::Applied,Review::InspectRetainedConfirmation),
+        (exact,Terminal::Quarantined,Review::InspectRetainedConfirmation),
+        (distinct,Terminal::Missing,Review::InspectDistinctOccupant),
+        (distinct,Terminal::Applied,Review::InspectConflictingTerminalEvidence),
+        (distinct,Terminal::Quarantined,Review::InspectConflictingTerminalEvidence),
+    ] {
+        assert_eq!(classify_relay_recovery_review(&blockers,pending(position,terminal)).unwrap(),expected);
+    }
+    for observation in [None,Some(Observation::Idle),
+        pending(Position::Idle,Terminal::Missing),
+        pending(Position::Unallocated{sequence:0,source_high:0},Terminal::Missing),
+        pending(Position::Unallocated{sequence:5,source_high:5},Terminal::Missing),
+        pending(Position::Unallocated{sequence:1,source_high:u64::MAX},Terminal::Missing),
+        pending(Position::AllocatedMissing{sequence:5,source_high:4},Terminal::Missing),
+        pending(Position::ExactRetainedPublication{sequence:0,source_high:5},Terminal::Missing),
+        pending(Position::DistinctRetainedOccupant{sequence:5,source_high:4},Terminal::Missing),
+        pending(Position::ExactRetainedPublication{sequence:5,source_high:u64::MAX},Terminal::Missing)] {
+        assert_eq!(classify_relay_recovery_review(&blockers,observation),Err(RecoveryError::InvalidEvidence));
+    }
+    for flag in 0..4 {
+        let mut held=blockers;
+        match flag {0=>held.sealed=true,1=>held.incident_latched=true,
+            2=>held.activation_pending=true,_=>held.maintenance_held=true}
+        assert_eq!(classify_relay_recovery_review(&held,pending(exact,Terminal::Missing)).unwrap(),
+            Review::InspectMaintenanceBoundary);
+        assert_eq!(classify_relay_recovery_review(&held,None),Err(RecoveryError::InvalidEvidence));
+        held.pending_reservation=false;
+        assert_eq!(classify_relay_recovery_review(&held,None).unwrap(),Review::InspectMaintenanceBoundary);
+    }
+    blockers.pending_reservation=false;
+    blockers.generation=0;
+    assert_eq!(classify_relay_recovery_review(&blockers,None),Err(RecoveryError::InvalidEvidence));
 }

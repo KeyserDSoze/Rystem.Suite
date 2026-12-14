@@ -260,3 +260,10 @@ class OutboxAdmissionBoundary(unittest.TestCase):
         self.assertIn("RelayPostSessionError::ObservationChanged",body)
         self.assertIn("RelayPostSessionError::PendingEvidence",body)
         self.assertNotRegex(body,r"\b(relay_tick|reconcile_pending|recover_next_confirmed|publish_expected|claim_for_recovery|confirm_retained_publication|cancel_fenced_pending)\b")
+
+    def test_post_session_recovery_review_policy_has_no_capabilities(self):
+        source = (ROOT / "probes/inbox-ack/recovery.rs").read_text(encoding="utf-8")
+        body = source.split("pub(crate) fn classify_relay_recovery_review(",1)[1].split("\n}",1)[0]
+        self.assertIn("RelayRecoveryReview",body)
+        self.assertIn("blockers.pending_reservation",body)
+        self.assertNotRegex(body,r"\b(PgPool|Client|ScopedProducer|await|relay_tick|reconcile_pending|publish_expected|cancel_fenced_pending)\b")
