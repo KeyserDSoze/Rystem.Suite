@@ -234,3 +234,16 @@ class OutboxAdmissionBoundary(unittest.TestCase):
         self.assertLess(driver.index("*phase=RelayInterruption::TickOutcomeUnknown"),driver.index("let result=tick().await"))
         self.assertLess(driver.index("metrics.record(&result)"),driver.index("*phase=RelayInterruption::BetweenTicks"))
         self.assertLess(driver.index("*phase=RelayInterruption::BetweenTicks"),driver.index("wait_relay_delay("))
+
+    def test_post_session_review_is_bounded_database_only(self):
+        source = (ROOT / "probes/inbox-ack/recovery.rs").read_text(encoding="utf-8")
+        body = source.split("pub async fn inspect_relay_post_session(",1)[1].split("\n    }",1)[0]
+        self.assertLess(body.index("supervisor.scope"),body.index("repo.inspect_admission_blockers("))
+        self.assertLess(body.index("supervisor.pin"),body.index("repo.inspect_admission_blockers("))
+        self.assertLess(body.index("RelayPostSessionError::NotStarted"),body.index("repo.inspect_admission_blockers("))
+        self.assertLess(body.index("RelayPostSessionError::InvalidLimit"),body.index("repo.inspect_admission_blockers("))
+        self.assertEqual(body.count("repo.inspect_admission_blockers("),2)
+        self.assertLess(body.index("repo.inspect_admission_blockers("),body.index("inspect_backlog_page("))
+        self.assertLess(body.index("inspect_backlog_page("),body.rindex("repo.inspect_admission_blockers("))
+        self.assertIn("RelayPostSessionError::ObservationChanged",body)
+        self.assertNotRegex(body,r"\b(relay_tick|verify_incarnation|recover_next_confirmed|publish_expected|reconcile_pending|claim_for_recovery)\b")

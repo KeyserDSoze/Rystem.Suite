@@ -2516,6 +2516,56 @@ async fn real_outbox_admission_completion_recovery() {
             assert_eq!(pinned_supervisor.state(),recovery::RelaySupervisorState::Ready);
             assert!(outbox.inspect_publication(&owner,&confirmed).await.unwrap().is_none());
             assert!(inspect_admission_completion(&owner,&confirmed).await.unwrap().is_none());
+            use recovery::{RelayPostSessionOutcome,RelayPostSessionError,RelayInterruption};
+            use outbox_completion::{BacklogLeaseState,BacklogEvidence};
+            // Rejected or unstarted invocations have no post-session review.
+            assert_eq!(recovery.inspect_relay_post_session(&outbox,&inbox,&owner,&pinned_supervisor,32).await.unwrap_err(),
+                RelayPostSessionError::NotStarted);
+            let (_stop,receiver)=recovery::relay_shutdown_channel();
+            {
+                let reviewed_pin=recovery_pin("a");
+                let session=pinned_supervisor.run(a,&reviewed_pin,receiver,async || {
+                    std::future::pending::<Result<RelayTick,RelayTickError>>().await
+                });
+                tokio::pin!(session);
+                tokio::select! {
+                    biased;
+                    _=&mut session=>panic!("pending tick unexpectedly completed"),
+                    _=tokio::task::yield_now()=>{},
+                }
+            }
+            let before_review:Vec<(Vec<u8>,i64,String)>=sqlx::query_as(
+                "SELECT uuid_send(event_id),generation,state FROM identity.event_outbox ORDER BY event_id")
+                .fetch_all(&owner).await.unwrap();
+            assert_eq!(wrong_recovery.inspect_relay_post_session(&outbox,&inbox,&owner,&pinned_supervisor,32).await.unwrap_err(),
+                RelayPostSessionError::IncarnationMismatch);
+            assert_eq!(recovery.inspect_relay_post_session(&foreign,&inbox,&owner,&pinned_supervisor,32).await.unwrap_err(),
+                RelayPostSessionError::ScopeMismatch);
+            let foreign_supervisor=recovery::RelaySupervisor::new(scope(3),recovery_pin("a"),
+                recovery::RelayRunConfig::new(30,10,20,1).unwrap()).unwrap();
+            assert_eq!(recovery.inspect_relay_post_session(&outbox,&inbox,&owner,&foreign_supervisor,32).await.unwrap_err(),
+                RelayPostSessionError::ScopeMismatch);
+            for limit in [0,33] {
+                assert_eq!(recovery.inspect_relay_post_session(&outbox,&inbox,&owner,&pinned_supervisor,limit).await.unwrap_err(),
+                    RelayPostSessionError::InvalidLimit);
+            }
+            // Even credentials without topology permissions can review database evidence.
+            let review_db_only=recovery::ScopedRecovery::new(connect(nats,"producer-a").await,a,recovery_pin("a")).unwrap();
+            let review=review_db_only.inspect_relay_post_session(&outbox,&inbox,&owner,&pinned_supervisor,32).await.unwrap();
+            assert_eq!(review.outcome,RelayPostSessionOutcome::Abandoned{
+                interruption:RelayInterruption::TickOutcomeUnknown,metrics:recovery::RelayMetrics::default()});
+            assert!(review.blockers.pending_reservation);
+            assert!(review.backlog.entries().iter().any(|entry| entry.event_id==confirmed.id()
+                && entry.evidence==BacklogEvidence::Current && entry.lease_state==BacklogLeaseState::Expired));
+            assert!(review.backlog.entries().iter().any(|entry| entry.event_id==uncertain.id()
+                && entry.evidence==BacklogEvidence::Pending));
+            assert!(review.backlog.continuation().is_none());
+            assert!(inspect_admission_completion(&owner,&confirmed).await.unwrap().is_none());
+            assert_eq!(inspect_admission_evidence(&owner,&uncertain).await.unwrap(),AdmissionEvidence::Pending);
+            let after_review:Vec<(Vec<u8>,i64,String)>=sqlx::query_as(
+                "SELECT uuid_send(event_id),generation,state FROM identity.event_outbox ORDER BY event_id")
+                .fetch_all(&owner).await.unwrap();
+            assert_eq!(before_review,after_review);
             let recovered=match recovery.relay_tick(&outbox,&inbox,&owner,&mut producer,30).await.unwrap() {
                 RelayTick::Recovered(receipt)=>receipt,
                 _=>panic!("recovery must take precedence"),
@@ -2539,12 +2589,17 @@ async fn real_outbox_admission_completion_recovery() {
             assert_eq!(report.exit,recovery::RelayRunExit::Policy(recovery::RelayStopReason::AdmissionBlocked));
             assert_eq!((report.metrics.ticks,report.metrics.blocked),(1,1));
             assert_eq!(supervisor.state(),recovery::RelaySupervisorState::Finished(report));
+            let review=no_topology.inspect_relay_post_session(&outbox,&inbox,&owner,&supervisor,2).await.unwrap();
+            assert_eq!(review.outcome,RelayPostSessionOutcome::Finished(report));
+            assert_eq!(review.blockers,blockers);
+            assert_eq!(review.backlog.entries().len(),2);
+            assert!(review.backlog.continuation().is_some());
             let (_stop,receiver)=recovery::relay_shutdown_channel();
             assert_eq!(recovery.run_supervised_relay(&outbox,&inbox,&owner,&mut producer,&mut supervisor,receiver).await.unwrap_err(),
                 recovery::RelaySupervisorError::AlreadyStarted);
             assert!(outbox.inspect_publication(&owner,&unproven).await.unwrap().is_none());
             assert!(outbox.inspect_publication(&owner,&uncertain).await.unwrap().is_none());
-            use outbox_completion::{inspect_backlog_page,BacklogLeaseState,BacklogEvidence};
+            use outbox_completion::inspect_backlog_page;
             let before:Vec<(Vec<u8>,i64,String)>=sqlx::query_as(
                 "SELECT uuid_send(event_id),generation,state FROM identity.event_outbox ORDER BY event_id")
                 .fetch_all(&owner).await.unwrap();
