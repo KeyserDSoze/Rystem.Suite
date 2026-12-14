@@ -271,6 +271,17 @@ pub enum MaintenanceNextAction {
     Completed,
 }
 
+/// Outcome of exactly one explicitly selected maintenance transition.
+/// No subsequent action is executed or implied by this result.
+#[derive(Debug)]
+pub enum MaintenanceStepOutcome {
+    SaturationSeal(MaintenanceSeal),
+    GapSeal(SealDisposition),
+    Rotation(RotationRecovery),
+    Activation(ActivationDisposition),
+    Release(MaintenanceDisposition),
+}
+
 /// A new committed seal or a read-only observation of the exact prior commit.
 /// Neither variant is an operational rotation or publication authorization.
 #[derive(Debug)]
@@ -1121,6 +1132,54 @@ impl ScopedRecovery {
                     if g==generation && k==cursor && missing_advisory_high==c.missing_advisory_high=>Ok(Next::Seal),
                 _=>Err(RecoveryError::InvalidEvidence),
             },
+        }
+    }
+
+    /// Execute only the explicitly selected next mutation. The planner is
+    /// repeated immediately before dispatch; the existing strict scoped
+    /// operation still checks its own evidence. The caller must enforce
+    /// independent external serialization through commit. This does not
+    /// open a hold, replace topology, delete advisories or chain actions.
+    pub async fn execute_reviewed_maintenance_step(&self,fresh:Option<&ScopedRecovery>,repo:&InboxRepository,
+        pool:&PgPool,command:ReviewedMaintenanceCommand,expected:MaintenanceNextAction)
+        ->Result<MaintenanceStepOutcome,RecoveryError>
+    {
+        use MaintenanceNextAction as Next;
+        if !matches!(expected,Next::Seal | Next::Rotate | Next::Activate | Next::Release) {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        let (generation,_)=command.validate()?;
+        if self.inspect_reviewed_maintenance_plan(fresh,repo,pool,command).await?!=expected {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        match expected {
+            Next::Seal=>match command.rotation {
+                ReviewedRotation::Saturation(c)=>Ok(MaintenanceStepOutcome::SaturationSeal(
+                    self.resolve_reviewed_saturation(repo,pool,c).await?)),
+                ReviewedRotation::Gap(c)=>Ok(MaintenanceStepOutcome::GapSeal(
+                    self.resolve_reviewed_gap(repo,pool,c).await?)),
+                ReviewedRotation::GapRange(c)=>Ok(MaintenanceStepOutcome::GapSeal(
+                    self.resolve_reviewed_gap_range(repo,pool,c).await?)),
+            },
+            Next::Rotate=>{
+                let fresh=fresh.ok_or(RecoveryError::InvalidEvidence)?;
+                Ok(MaintenanceStepOutcome::Rotation(self.recover_reviewed_rotation(fresh,repo,pool,command.rotation).await?))
+            }
+            Next::Activate=>{
+                let fresh=fresh.ok_or(RecoveryError::InvalidEvidence)?;
+                let result=match command.rotation {
+                    ReviewedRotation::Saturation(c)=>fresh.activate_rotated_generation(repo,pool,c).await?,
+                    ReviewedRotation::Gap(c)=>fresh.activate_gap_generation(repo,pool,c).await?,
+                    ReviewedRotation::GapRange(c)=>fresh.activate_gap_range_generation(repo,pool,c).await?,
+                };
+                Ok(MaintenanceStepOutcome::Activation(result))
+            }
+            Next::Release=>{
+                let fresh=fresh.ok_or(RecoveryError::InvalidEvidence)?;
+                let release=MaintenanceHoldCommand{generation:generation+1,..command.hold};
+                Ok(MaintenanceStepOutcome::Release(fresh.release_maintenance_hold(repo,pool,release).await?))
+            }
+            _=>Err(RecoveryError::InvalidEvidence),
         }
     }
 
