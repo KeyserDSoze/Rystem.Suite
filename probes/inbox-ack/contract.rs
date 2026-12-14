@@ -1226,6 +1226,9 @@ async fn real_pending_allocated_hole() {
     use repository::ReviewDisposition;
     assert_eq!(recovery.record_held_missing_review(&repo,&owner,&pending,command,review_id,missing).await.unwrap(),ReviewDisposition::Recorded);
     assert_eq!(recovery.record_held_missing_review(&repo,&owner,&pending,command,review_id,missing).await.unwrap(),ReviewDisposition::Duplicate);
+    assert_eq!(recovery.inspect_held_missing_review(&repo,&owner,&pending,command,review_id).await.unwrap(),Some(missing));
+    assert_eq!(recovery.inspect_held_missing_review(&repo,&owner,&pending,command,[243;16]).await.unwrap(),None);
+    assert!(recovery.inspect_held_missing_review(&repo,&other,&pending,command,review_id).await.is_err());
     assert!(recovery.record_held_missing_review(&repo,&owner,&pending,command,[0;16],missing).await.is_err());
     assert!(recovery.record_held_missing_review(&repo,&other,&pending,command,[242;16],missing).await.is_err());
     assert!(recovery.inspect_held_missing_publication(&repo,&other,&pending,command).await.is_err());
@@ -1257,6 +1260,8 @@ async fn real_pending_allocated_hole() {
     assert_eq!(recovery.record_held_missing_review(&repo,&owner,&pending,command,review_id,applied).await.unwrap_err(),
         RecoveryError::Inbox(InboxError::Collision));
     assert_eq!(recovery.record_held_missing_review(&repo,&owner,&pending,command,[242;16],applied).await.unwrap(),ReviewDisposition::Recorded);
+    assert_eq!(recovery.inspect_held_missing_review(&repo,&owner,&pending,command,review_id).await.unwrap(),Some(missing));
+    assert_eq!(recovery.inspect_held_missing_review(&repo,&owner,&pending,command,[242;16]).await.unwrap(),Some(applied));
     let receipts:Vec<(i64,bool,String)>=sqlx::query_as("SELECT source_high,replay_intent,terminal
         FROM identity.held_missing_publication_review ORDER BY review_id").fetch_all(&owner).await.unwrap();
     assert_eq!(receipts,vec![(3,true,"missing".to_owned()),(3,true,"applied".to_owned())]);
@@ -1514,15 +1519,20 @@ async fn real_held_confirmation_without_intent() {
     let original=event(a,238);
     let hold=MaintenanceHoldCommand{hold_id:[239;16],generation:1};
     let command=PendingReplayCommand{hold,sequence:1,event_id:[238;16]};
+    let review_id=[241;16];
+    let expected=recovery::MissingPublicationDiagnostic{sequence:1,source_high:0,intent:ReplayIntentStatus::Absent,
+        terminal:repository::TerminalOutcome::Missing,reason:recovery::MissingPublicationReason::UnallocatedWithoutIntent};
     match phase.as_str() {
         "sent"=>{
             assert_eq!(recovery.reserve_publication(&repo,&owner,&original).await.unwrap(),1);
-            // Ordinary admitted producer publishes, then the operator
-            // independently fences producers and opens the hold.
+            // Fixture supervisor serializes producer and hold work.
+            assert_eq!(recovery.open_maintenance_hold(&repo,&owner,hold).await.unwrap(),MaintenanceDisposition::Held);
+            assert_eq!(recovery.record_held_missing_review(&repo,&owner,&original,command,review_id,expected)
+                .await.unwrap(),repository::ReviewDisposition::Recorded);
+            assert_eq!(recovery.inspect_held_missing_review(&repo,&owner,&original,command,review_id).await.unwrap(),Some(expected));
             let mut producer=ScopedProducer::new(connect(nats,"producer-a").await,a);
             assert_eq!(producer.publish_expected(&original,1).await.unwrap().sequence(),1);
             drop(producer);
-            assert_eq!(recovery.open_maintenance_hold(&repo,&owner,hold).await.unwrap(),MaintenanceDisposition::Held);
         }
         "confirm"=>{
             assert_eq!(repo.inspect_replay_status(&owner,&original,hold,1,pin).await.unwrap(),ReplayIntentStatus::Absent);
@@ -1546,6 +1556,8 @@ async fn real_held_confirmation_without_intent() {
         "finalized"=>{
             assert_eq!(recovery.inspect_drain().await.unwrap_err(),RecoveryError::IncarnationMismatch);
             assert_eq!(recovery.inspect_interrupted_replay(&repo,&owner,&original,command).await.unwrap(),ReplayRecoveryStatus::NoIntent);
+            assert_eq!(recovery.inspect_held_missing_review(&repo,&owner,&original,command,review_id).await.unwrap(),Some(expected));
+            assert!(recovery.inspect_retired_held_missing_review(&repo,&owner,&original,command,review_id).await.is_err());
             assert_eq!(recovery.inspect_held_pending_plan(&repo,&owner,&original,command).await.unwrap(),HeldPendingAction::Confirmed);
             assert_eq!(recovery.confirm_held_pending(&repo,&owner,&original,command).await.unwrap(),1);
             assert!(repo.inspect_admission_blockers(&owner,pin).await.unwrap().maintenance_held);
@@ -1559,9 +1571,13 @@ async fn real_held_confirmation_without_intent() {
         }
         "retired"=>{
             assert_eq!(recovery.inspect_drain().await.unwrap_err(),RecoveryError::IncarnationMismatch);
+            assert_eq!(recovery.inspect_retired_held_missing_review(&repo,&owner,&original,command,review_id).await.unwrap(),Some(expected));
+            assert!(recovery.inspect_held_missing_review(&repo,&owner,&original,command,review_id).await.is_err());
             assert_eq!(recovery.inspect_retired_held_pending(&repo,&owner,&original,command).await.unwrap(),
                 recovery::RetiredHeldOutcome::Confirmed);
             let wrong_hold=PendingReplayCommand{hold:MaintenanceHoldCommand{hold_id:[240;16],..hold},..command};
+            assert_eq!(recovery.inspect_retired_held_missing_review(&repo,&owner,&original,wrong_hold,review_id).await.unwrap_err(),
+                RecoveryError::Inbox(InboxError::Collision));
             assert_eq!(recovery.inspect_retired_held_pending(&repo,&owner,&original,wrong_hold).await.unwrap_err(),
                 RecoveryError::Inbox(InboxError::Collision));
             assert!(recovery.inspect_held_pending_plan(&repo,&owner,&original,command).await.is_err());
