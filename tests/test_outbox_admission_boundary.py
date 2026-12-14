@@ -60,3 +60,13 @@ class OutboxAdmissionBoundary(unittest.TestCase):
         self.assertIn("complete_discovered_admission(", body)
         self.assertIn("inspect_admission_completion(", body)
         self.assertNotRegex(body, r"\b(ScopedProducer|publish_expected|reserve_outbox_admission|release|loop)\b")
+
+    def test_selective_recovery_claim_is_bounded_and_fenced(self):
+        source = SQL.read_text(encoding="utf-8")
+        body = source.split("CREATE FUNCTION identity.claim_confirmed_outbox(", 1)[1]
+        body = body.split("REVOKE ALL ON FUNCTION", 1)[0]
+        self.assertIn("LIMIT 1 FOR UPDATE OF o SKIP LOCKED", body)
+        self.assertIn("identity.admission_confirmation", body)
+        self.assertIn("identity.inspect_outbox_admission_evidence", body)
+        self.assertLess(body.index("FROM identity.recovery_checkpoint"), body.index("FROM identity.event_outbox"))
+        self.assertIn("generation=o.generation+1", body)
