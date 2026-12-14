@@ -260,6 +260,50 @@ pub(crate) fn classify_held_pending(intent:ReplayIntentStatus,observation:Pendin
     }
 }
 
+/// Missing publication evidence, not a permission or proof of nonpublication.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum MissingPublicationReason {
+    UnallocatedWithoutIntent,
+    UnallocatedWithIntent,
+    AllocatedWithoutTerminalReceipt,
+    AllocatedWithTerminalReceipt,
+    ConflictingTerminalEvidence,
+}
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct MissingPublicationDiagnostic {
+    pub sequence:u64,
+    pub source_high:u64,
+    pub intent:ReplayIntentStatus,
+    pub terminal:TerminalOutcome,
+    pub reason:MissingPublicationReason,
+}
+
+pub(crate) fn classify_missing_publication(intent:ReplayIntentStatus,observation:PendingTerminalObservation)
+    ->Result<MissingPublicationDiagnostic,RecoveryError>
+{
+    use MissingPublicationReason as Reason;
+    if !matches!(intent,ReplayIntentStatus::Absent|ReplayIntentStatus::Pending) {
+        return Err(RecoveryError::InvalidEvidence);
+    }
+    let PendingTerminalObservation::Pending{position,terminal}=observation else {
+        return Err(RecoveryError::InvalidEvidence);
+    };
+    let (sequence,source_high,reason)=match position {
+        PendingSequenceStatus::Unallocated{sequence,source_high}
+            if sequence>0 && source_high.checked_add(1)==Some(sequence)=>
+            (sequence,source_high,if terminal!=TerminalOutcome::Missing {Reason::ConflictingTerminalEvidence}
+                else if intent==ReplayIntentStatus::Pending {Reason::UnallocatedWithIntent}
+                else {Reason::UnallocatedWithoutIntent}),
+        PendingSequenceStatus::AllocatedMissing{sequence,source_high}
+            if sequence>0 && sequence<=source_high=>
+            (sequence,source_high,if terminal==TerminalOutcome::Missing {Reason::AllocatedWithoutTerminalReceipt}
+                else {Reason::AllocatedWithTerminalReceipt}),
+        _=>return Err(RecoveryError::InvalidEvidence),
+    };
+    Ok(MissingPublicationDiagnostic{sequence,source_high,intent,terminal,reason})
+}
+
 /// Diagnostic only. The independently enforced producer/topology barrier
 /// remains required before an explicit replay.
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -2138,6 +2182,43 @@ impl ScopedRecovery {
             }
         }
         Ok(action)
+    }
+
+    /// Diagnose an exact held missing position without invoking replay
+    /// capacity policy, issuing a send, cancelling or releasing a hold.
+    pub async fn inspect_held_missing_publication(&self,repo:&InboxRepository,pool:&PgPool,
+        event:&EventEnvelope,command:PendingReplayCommand)->Result<MissingPublicationDiagnostic,RecoveryError>
+    {
+        if repo.consumer()!="identity" || event.scope()!=self.scope { return Err(RecoveryError::InvalidEvidence); }
+        if repo.scope()!=self.scope { return Err(RecoveryError::Inbox(InboxError::ScopeMismatch)); }
+        if command.hold.hold_id==[0;16] || command.hold.generation==0 || command.hold.generation>i64::MAX as u64
+            || command.sequence==0 || command.sequence>i64::MAX as u64 || command.event_id==[0;16] {
+            return Err(RecoveryError::Inbox(InboxError::InvalidTerminalDecision));
+        }
+        if event.id().as_bytes()!=&command.event_id { return Err(RecoveryError::Inbox(InboxError::Collision)); }
+        let pin=self.pin.values();
+        let blockers=repo.inspect_admission_blockers(pool,pin).await.map_err(RecoveryError::Inbox)?;
+        let hold=repo.inspect_maintenance_receipt(pool,command.hold.hold_id,pin).await.map_err(RecoveryError::Inbox)?;
+        if blockers.generation!=command.hold.generation || blockers.sealed || !blockers.pending_reservation
+            || !blockers.maintenance_held || !matches!(&hold,MaintenanceReceipt::Open{current_generation,..}
+                if *current_generation==command.hold.generation) {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        if repo.pending_admission(pool,event,pin).await.map_err(RecoveryError::Inbox)?!=command.sequence {
+            return Err(RecoveryError::Inbox(InboxError::Collision));
+        }
+        let intent=repo.inspect_replay_status(pool,event,command.hold,command.sequence,pin).await.map_err(RecoveryError::Inbox)?;
+        let observation=self.inspect_pending_terminal(repo,pool).await?;
+        let diagnostic=classify_missing_publication(intent,observation)?;
+        if diagnostic.sequence!=command.sequence
+            || self.inspect_pending_terminal(repo,pool).await?!=observation
+            || repo.inspect_admission_blockers(pool,pin).await.map_err(RecoveryError::Inbox)?!=blockers
+            || repo.inspect_maintenance_receipt(pool,command.hold.hold_id,pin).await.map_err(RecoveryError::Inbox)?!=hold
+            || repo.inspect_replay_status(pool,event,command.hold,command.sequence,pin).await.map_err(RecoveryError::Inbox)?!=intent
+            || repo.pending_admission(pool,event,pin).await.map_err(RecoveryError::Inbox)?!=command.sequence {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        Ok(diagnostic)
     }
 
     /// Observe the exact retired admission boundary, never the current

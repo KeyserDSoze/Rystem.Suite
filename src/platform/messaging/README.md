@@ -2543,3 +2543,15 @@ Separate current-finalized and retired observation processes verify that
 historical evidence cannot authorize mutation of the successor, and that
 the hold remains active. These are isolated fixture-owner operations, not
 a production rotation or enrollment path.
+
+## Exact missing-publication diagnostic (#340)
+
+The scoped read-only diagnostic binds the held reservation and exact event,
+sequence, generation, replay intent and pinned broker observation. It
+distinguishes unallocated positions with or without a committed intent,
+allocated holes with or without a terminal receipt, and conflicting terminal
+evidence. Even an Applied or Quarantined receipt does not prove that the
+reserved publication occurred. The diagnostic does not run replay capacity
+policy or authorize a send, cancellation, hold release or synthetic event.
+Repeated reads are bounded and reject observed changes; external fencing
+remains necessary for any separately authorized action.
