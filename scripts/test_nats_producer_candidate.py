@@ -579,13 +579,28 @@ def run(workspace, bundle, evidence):
         with connection(recovery_port, "maintenance-a", "fixture-maintenance-a") as maintenance, connection(
             recovery_port, "admin-a", "fixture-admin-a"
         ) as admin:
+            def rust_saturation(phase):
+                subprocess.run([*inbox_command, "real_advisory_saturation_latch"],
+                               cwd=workspace, check=True, timeout=30,
+                               env={**os.environ, **pins, "RSUITE_NATS_FIXTURE_PORT": str(recovery_port),
+                                    "RSUITE_INBOX_FIXTURE_PORT": pg_port, "RSUITE_SATURATION_PHASE": phase})
             assert admission_status(maintenance, fixture, ORG_A, pin_a).admission_allowed
-            config = admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["config"]
+            rust_saturation("healthy")
+            info = admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")
+            config = info["config"]
+            original_bytes = config["max_bytes"]
+            original_count = config["max_msgs"]
+            config["max_bytes"] = info["state"]["bytes"] + config["max_msg_size"]
+            assert "error" not in admin.request("$JS.API.STREAM.UPDATE.EXHAUSTION", json.dumps(config).encode())
+            rust_saturation("bytes")
+            assert observe_incident(maintenance, fixture, ORG_A, pin_a) == ("saturated",)
+            config["max_bytes"] = original_bytes
             config["max_msgs"] = 1
             assert "error" not in admin.request("$JS.API.STREAM.UPDATE.EXHAUSTION", json.dumps(config).encode())
-            assert observe_incident(maintenance, fixture, ORG_A, pin_a) == ("saturated",)
-            config["max_msgs"] = 8
+            rust_saturation("count")
+            config["max_msgs"] = original_count
             assert "error" not in admin.request("$JS.API.STREAM.UPDATE.EXHAUSTION", json.dumps(config).encode())
+            rust_saturation("restored")
             status = admission_status(maintenance, fixture, ORG_A, pin_a)
             assert status.capacity.admission_allowed and status.incident_latched and not status.admission_allowed
         # Fixture deliberately continues processing retained evidence;

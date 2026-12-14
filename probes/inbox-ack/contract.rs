@@ -367,6 +367,49 @@ async fn real_exhaustion_discovery_to_resolution() {
 }
 
 
+// Invoked by the real fixture across finite byte/count pressure and recovery.
+#[tokio::test]
+async fn real_advisory_saturation_latch() {
+    use recovery::{ScopedRecovery, SaturationLatch, RecoveryError};
+    use repository::{IncidentDisposition, IncidentReason, IncidentObservation};
+    let nats = std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
+    let pg: u16 = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
+    let phase = std::env::var("RSUITE_SATURATION_PHASE").unwrap();
+    let owner = pool(pg, "outbox_a").await;
+    let other = pool(pg, "outbox_b").await;
+    let a = scope(2);
+    let repo = InboxRepository::new(a, "identity").unwrap();
+    let recovery = ScopedRecovery::new(connect(nats, "recovery-a").await, a, recovery_pin("a")).unwrap();
+    assert_eq!(recovery.latch_saturation(&repo, &other).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::ScopeMismatch));
+    let before = state(&owner).await;
+    let initial = recovery.inspect_incidents(&repo, &owner).await.unwrap();
+    let result = recovery.latch_saturation(&repo, &owner).await.unwrap();
+    match phase.as_str() {
+        "healthy" | "restored" => assert_eq!(result, SaturationLatch::NotObserved),
+        "bytes" => assert_eq!(result, SaturationLatch::Latched {
+            high_watermark: 1, disposition: IncidentDisposition::Recorded }),
+        "count" => assert_eq!(result, SaturationLatch::Latched {
+            high_watermark: 1, disposition: IncidentDisposition::Existing }),
+        _ => panic!("unexpected saturation fixture phase"),
+    }
+    let final_snapshot = recovery.inspect_incidents(&repo, &owner).await.unwrap();
+    assert_eq!((final_snapshot.generation, final_snapshot.current_cursor), (1, 1));
+    if phase == "healthy" {
+        assert!(final_snapshot.incidents.is_empty());
+    } else {
+        assert_eq!(final_snapshot.incidents, vec![IncidentObservation {
+            reason: IncidentReason::Saturated, observed_cursor: 1, observed_high: 1,
+        }]);
+    }
+    if phase != "bytes" { assert_eq!(initial, final_snapshot); }
+    assert_eq!(recovery.next_advisory(&repo, &owner).await.unwrap(), 2);
+    let journal: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.recovery_journal")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(journal, 1);
+    assert_eq!(state(&owner).await, before);
+}
+
 // Invoked after the existing cleanup fixture has deleted a real unprocessed advisory.
 #[tokio::test]
 async fn real_advisory_gap_observation() {
