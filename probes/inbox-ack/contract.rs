@@ -2505,10 +2505,14 @@ async fn real_outbox_admission_completion_recovery() {
             let no_topology=recovery::ScopedRecovery::new(connect(nats,"producer-a").await,a,recovery_pin("a")).unwrap();
             assert_eq!(no_topology.inspect_relay_readiness(&outbox,&inbox,&owner).await.unwrap(),RelayReadiness::Blocked(blockers));
             let (_stop,receiver)=tokio::sync::watch::channel(false);
-            let report=recovery.run_relay_session(&outbox,&inbox,&owner,&mut producer,
-                recovery::RelayRunConfig::new(30,10,20,3).unwrap(),receiver).await;
+            let mut supervisor=recovery::RelaySupervisor::new(a,recovery::RelayRunConfig::new(30,10,20,3).unwrap()).unwrap();
+            let report=recovery.run_supervised_relay(&outbox,&inbox,&owner,&mut producer,&mut supervisor,receiver).await.unwrap();
             assert_eq!(report.exit,recovery::RelayRunExit::Policy(recovery::RelayStopReason::AdmissionBlocked));
             assert_eq!((report.metrics.ticks,report.metrics.blocked),(1,1));
+            assert_eq!(supervisor.state(),recovery::RelaySupervisorState::Finished(report));
+            let (_stop,receiver)=tokio::sync::watch::channel(false);
+            assert_eq!(recovery.run_supervised_relay(&outbox,&inbox,&owner,&mut producer,&mut supervisor,receiver).await.unwrap_err(),
+                recovery::RelaySupervisorError::AlreadyStarted);
             assert!(outbox.inspect_publication(&owner,&unproven).await.unwrap().is_none());
             assert!(outbox.inspect_publication(&owner,&uncertain).await.unwrap().is_none());
             use outbox_completion::{inspect_backlog_page,BacklogLeaseState,BacklogEvidence};
@@ -2701,4 +2705,54 @@ async fn relay_session_is_bounded_and_cooperatively_stopped() {
     }).await.unwrap();
     assert_eq!(report.exit,RelayRunExit::Shutdown);
     assert_eq!(report.metrics.ticks,1);
+}
+
+
+#[tokio::test]
+async fn relay_supervisor_never_restarts_a_started_session() {
+    use recovery::{RelaySupervisor,RelaySupervisorState,RelaySupervisorError,RelayRunConfig,
+        RelayRunExit,RelayTick,RelayTickError};
+    use tokio::sync::watch;
+    let a=scope(2);
+    let config=RelayRunConfig::new(30,1,1,1).unwrap();
+    let mail=EventScope::new(a.organization(),Application::Mail);
+    assert!(matches!(RelaySupervisor::new(mail,config),Err(RelaySupervisorError::ScopeMismatch)));
+    let mut supervisor=RelaySupervisor::new(a,config).unwrap();
+    let (_tx,rx)=watch::channel(false);
+    assert_eq!(supervisor.run(scope(3),rx,async || -> Result<RelayTick,RelayTickError> {
+        panic!("foreign scope must not tick")
+    }).await.unwrap_err(),RelaySupervisorError::ScopeMismatch);
+    assert_eq!(supervisor.state(),RelaySupervisorState::Ready);
+    let (_tx,rx)=watch::channel(false);
+    let report=supervisor.run(a,rx,async || Ok(RelayTick::Idle)).await.unwrap();
+    assert_eq!(report.exit,RelayRunExit::TickBudget);
+    assert_eq!(report.metrics.ticks,1);
+    assert_eq!(supervisor.state(),RelaySupervisorState::Finished(report));
+    let (_tx,rx)=watch::channel(false);
+    assert_eq!(supervisor.run(a,rx,async || -> Result<RelayTick,RelayTickError> {
+        panic!("finished session must not restart")
+    }).await.unwrap_err(),RelaySupervisorError::AlreadyStarted);
+
+    // Explicitly simulate an abandoned future, not the normal shutdown path.
+    let mut supervisor=RelaySupervisor::new(a,config).unwrap();
+    let (_tx,rx)=watch::channel(false);
+    let mut entered=false;
+    {
+        let session=supervisor.run(a,rx,async || {
+            entered=true;
+            std::future::pending::<Result<RelayTick,RelayTickError>>().await
+        });
+        tokio::pin!(session);
+        tokio::select! {
+            biased;
+            _=&mut session=>panic!("pending tick unexpectedly completed"),
+            _=tokio::task::yield_now()=>{},
+        }
+    }
+    assert!(entered);
+    assert_eq!(supervisor.state(),RelaySupervisorState::Started);
+    let (_tx,rx)=watch::channel(false);
+    assert_eq!(supervisor.run(a,rx,async || -> Result<RelayTick,RelayTickError> {
+        panic!("abandoned session must not restart")
+    }).await.unwrap_err(),RelaySupervisorError::AlreadyStarted);
 }
