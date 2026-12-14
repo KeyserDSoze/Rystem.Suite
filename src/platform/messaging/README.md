@@ -2566,3 +2566,15 @@ guard, including admission, release, seal and rotation. Ordinary receipts
 without a hold attribution remain supported. The exact current/retired held
 receipt projection also rejects a conflicting intent hold. No automatic
 repair, production enrollment or privilege expansion is introduced.
+
+## Immutable missing-publication review (#342)
+
+A trusted operator may explicitly record the exact live missing-position
+diagnostic against a named review ID. The checkpoint lock revalidates the
+original frame, hold, pin, sequence and replay lifecycle; the terminal key
+lock revalidates the receipt before the audit insert. Identical current
+review evidence is idempotent and reuse with different evidence fails.
+The append-only review records an observation, not proof of nonpublication,
+permission to finalize or a durable claim that the broker remains absent.
+No automatic send, cancellation or release follows from review. Historical
+review inspection is intentionally separate.

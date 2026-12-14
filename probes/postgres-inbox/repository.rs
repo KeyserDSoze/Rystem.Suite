@@ -2513,6 +2513,48 @@ impl InboxRepository {
         Ok(found)
     }
 
+    /// Append a missing-publication review, without changing admission.
+    pub async fn record_missing_publication_review(&self,pool:&PgPool,envelope:&EventEnvelope,
+        hold:MaintenanceHoldCommand,sequence:u64,review_id:[u8;16],source_high:u64,
+        intent:ReplayIntentStatus,terminal:TerminalOutcome,pin:[&str;3])->Result<ReviewDisposition,InboxError>
+    {
+        if review_id==[0;16] || hold.hold_id==[0;16] || sequence==0 || source_high<sequence-1 {
+            return Err(InboxError::InvalidTerminalDecision);
+        }
+        let bounded=|n:u64|i64::try_from(n).map_err(|_|InboxError::InvalidTerminalDecision);
+        let generation=bounded(hold.generation)?;
+        if generation==0 { return Err(InboxError::InvalidTerminalDecision); }
+        let sequence=bounded(sequence)?;
+        let source_high=bounded(source_high)?;
+        let intent=match intent {
+            ReplayIntentStatus::Absent=>false,
+            ReplayIntentStatus::Pending=>true,
+            _=>return Err(InboxError::InvalidTerminalDecision),
+        };
+        let terminal=match terminal {
+            TerminalOutcome::Missing=>"missing",
+            TerminalOutcome::Applied=>"applied",
+            TerminalOutcome::Quarantined=>"quarantined",
+        };
+        let frame=envelope.encode();
+        self.validate_frame(&envelope.subject(),&frame)?;
+        let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let result:String=sqlx::query_scalar(
+            "SELECT identity.record_held_missing_publication_review($1::uuid,$2,$3::uuid,$4::uuid,$5,$6,$7,$8::uuid,$9,$10,$11,$12,$13,$14)",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(uuid(&review_id)).bind(uuid(&hold.hold_id))
+            .bind(generation).bind(sequence).bind(source_high).bind(uuid(envelope.id().as_bytes()))
+            .bind(&frame).bind(intent).bind(terminal).bind(pin[0]).bind(pin[1]).bind(pin[2])
+            .fetch_one(&mut *tx).await.map_err(registration_error)?;
+        let disposition=match result.as_str() {
+            "recorded"=>ReviewDisposition::Recorded,
+            "duplicate"=>ReviewDisposition::Duplicate,
+            _=>return Err(InboxError::Storage),
+        };
+        tx.commit().await.map_err(|_|InboxError::Storage)?;
+        Ok(disposition)
+    }
+
     /// Separate held confirmation. The checkpoint lock binds the
     /// exact active maintenance reference as well as frame and sequence.
     pub async fn confirm_held_admission(&self,pool:&PgPool,envelope:&EventEnvelope,

@@ -1729,6 +1729,102 @@ END;
 $body$;
 REVOKE ALL ON FUNCTION identity.authorize_pending_replay(uuid,text,uuid,bigint,bigint,bigint,uuid,bytea,text,text,text) FROM PUBLIC;
 
+-- An operator review is immutable diagnostic evidence, not finalization.
+CREATE TABLE identity.held_missing_publication_review (
+    organization_id uuid NOT NULL,
+    consumer text COLLATE "C" NOT NULL,
+    review_id uuid NOT NULL CHECK (review_id<>'00000000-0000-0000-0000-000000000000'),
+    generation bigint NOT NULL CHECK (generation>0),
+    hold_id uuid NOT NULL,
+    source_sequence bigint NOT NULL CHECK (source_sequence>0),
+    source_high bigint NOT NULL CHECK (source_high>=source_sequence-1),
+    event_id uuid NOT NULL CHECK (event_id<>'00000000-0000-0000-0000-000000000000'),
+    frame bytea NOT NULL CHECK (octet_length(frame) BETWEEN 53 AND 65636
+        AND substring(frame FROM 1 FOR 4)=decode('52534501','hex')
+        AND substring(frame FROM 5 FOR 16)=uuid_send(event_id)
+        AND substring(frame FROM 21 FOR 16)=uuid_send(organization_id)
+        AND substring(frame FROM 37 FOR 1)=decode('01','hex')),
+    replay_intent boolean NOT NULL,
+    terminal text COLLATE "C" NOT NULL CHECK (terminal IN ('missing','applied','quarantined')),
+    events_created text NOT NULL,
+    exhaustion_created text NOT NULL,
+    consumer_created text NOT NULL,
+    reviewed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (organization_id,consumer,review_id),
+    FOREIGN KEY (organization_id,consumer,hold_id)
+        REFERENCES identity.maintenance_hold(organization_id,consumer,hold_id)
+);
+REVOKE ALL ON identity.held_missing_publication_review FROM PUBLIC;
+CREATE TRIGGER held_missing_publication_review_append_only
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON identity.held_missing_publication_review
+    FOR EACH STATEMENT EXECUTE FUNCTION identity.reject_recovery_review_mutation();
+
+-- The trusted caller observes broker absence; SQL cannot attest it.
+-- Revalidate all durable inputs under checkpoint and terminal key locks.
+CREATE FUNCTION identity.record_held_missing_publication_review(
+    p_org uuid,p_consumer text,p_review uuid,p_hold uuid,p_generation bigint,
+    p_sequence bigint,p_high bigint,p_event uuid,p_frame bytea,p_intent boolean,p_terminal text,
+    p_events text,p_exhaustion text,p_durable text
+) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    c identity.recovery_checkpoint%ROWTYPE;
+    previous identity.held_missing_publication_review%ROWTYPE;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'missing review requires read committed' USING ERRCODE='25000';
+    END IF;
+    IF p_review IS NULL OR p_review='00000000-0000-0000-0000-000000000000'
+       OR p_hold IS NULL OR p_hold='00000000-0000-0000-0000-000000000000'
+       OR p_generation IS NULL OR p_generation<1 OR p_sequence IS NULL OR p_sequence<1
+       OR p_high IS NULL OR p_high<p_sequence-1 OR p_event IS NULL OR p_frame IS NULL
+       OR p_intent IS NULL OR p_terminal IS NULL OR p_terminal NOT IN ('missing','applied','quarantined') THEN
+        RAISE EXCEPTION 'invalid missing review evidence' USING ERRCODE='23514';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity
+                   WHERE singleton AND organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign recovery scope' USING ERRCODE='23503';
+    END IF;
+    SELECT q.* INTO c FROM identity.recovery_checkpoint q
+        WHERE q.organization_id=p_org AND q.consumer=p_consumer FOR UPDATE;
+    IF NOT FOUND OR c.sealed OR c.admission_sequence IS DISTINCT FROM p_sequence
+       OR c.admission_event IS DISTINCT FROM p_event OR c.admission_frame IS DISTINCT FROM p_frame
+       OR c.generation IS DISTINCT FROM p_generation OR c.maintenance_hold_id IS DISTINCT FROM p_hold
+       OR c.events_created IS DISTINCT FROM p_events OR c.exhaustion_created IS DISTINCT FROM p_exhaustion
+       OR c.consumer_created IS DISTINCT FROM p_durable
+       OR NOT identity.maintenance_openings_consistent(p_org,p_consumer,c.maintenance_hold_id)
+       OR NOT identity.replay_intents_consistent(p_org,p_consumer,c.generation) THEN
+        RAISE EXCEPTION 'missing review checkpoint mismatch' USING ERRCODE='55000';
+    END IF;
+    IF p_intent IS DISTINCT FROM (EXISTS (SELECT 1 FROM identity.pending_replay_intent i
+        WHERE i.organization_id=p_org AND i.consumer=p_consumer AND i.generation=p_generation
+          AND i.source_sequence=p_sequence))
+       OR identity.reconcile_inbox(p_org,p_consumer,p_event,p_frame,p_sequence) IS DISTINCT FROM p_terminal THEN
+        RAISE EXCEPTION 'missing review durable evidence changed' USING ERRCODE='55000';
+    END IF;
+    SELECT q.* INTO previous FROM identity.held_missing_publication_review q
+        WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.review_id=p_review;
+    IF FOUND THEN
+        IF previous.generation IS DISTINCT FROM p_generation OR previous.hold_id IS DISTINCT FROM p_hold
+           OR previous.source_sequence IS DISTINCT FROM p_sequence OR previous.source_high IS DISTINCT FROM p_high
+           OR previous.event_id IS DISTINCT FROM p_event OR previous.frame IS DISTINCT FROM p_frame
+           OR previous.replay_intent IS DISTINCT FROM p_intent OR previous.terminal IS DISTINCT FROM p_terminal
+           OR previous.events_created IS DISTINCT FROM p_events OR previous.exhaustion_created IS DISTINCT FROM p_exhaustion
+           OR previous.consumer_created IS DISTINCT FROM p_durable THEN
+            RAISE EXCEPTION 'missing review identity collision' USING ERRCODE='23505';
+        END IF;
+        RETURN 'duplicate';
+    END IF;
+    INSERT INTO identity.held_missing_publication_review(organization_id,consumer,review_id,generation,hold_id,
+        source_sequence,source_high,event_id,frame,replay_intent,terminal,events_created,exhaustion_created,consumer_created)
+    VALUES(p_org,p_consumer,p_review,p_generation,p_hold,p_sequence,p_high,p_event,p_frame,p_intent,p_terminal,
+        p_events,p_exhaustion,p_durable);
+    RETURN 'recorded';
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.record_held_missing_publication_review(uuid,text,uuid,uuid,bigint,bigint,bigint,uuid,bytea,boolean,text,text,text,text) FROM PUBLIC;
+
+
 
 -- A gap has no recoverable advisory identity. Preserve the last genuinely
 -- processed cursor, separately record the one missing position, and never

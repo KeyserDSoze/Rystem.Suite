@@ -2221,6 +2221,20 @@ impl ScopedRecovery {
         Ok(diagnostic)
     }
 
+    /// Record the independently reviewed diagnostic only when its exact
+    /// live observation still matches. This never finalizes admission.
+    pub async fn record_held_missing_review(&self,repo:&InboxRepository,pool:&PgPool,
+        event:&EventEnvelope,command:PendingReplayCommand,review_id:[u8;16],expected:MissingPublicationDiagnostic)
+        ->Result<ReviewDisposition,RecoveryError>
+    {
+        if review_id==[0;16] { return Err(RecoveryError::Inbox(InboxError::InvalidTerminalDecision)); }
+        let actual=self.inspect_held_missing_publication(repo,pool,event,command).await?;
+        if actual!=expected { return Err(RecoveryError::Inbox(InboxError::TerminalConflict)); }
+        self.verify_incarnation().await?;
+        repo.record_missing_publication_review(pool,event,command.hold,command.sequence,review_id,
+            actual.source_high,actual.intent,actual.terminal,self.pin.values()).await.map_err(RecoveryError::Inbox)
+    }
+
     /// Observe the exact retired admission boundary, never the current
     /// checkpoint as authority to replay or cancel. No broker request.
     pub async fn inspect_retired_held_pending(&self,repo:&InboxRepository,pool:&PgPool,
