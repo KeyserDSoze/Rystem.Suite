@@ -2589,3 +2589,11 @@ A later terminal receipt does not rewrite the earlier observation. Missing
 review IDs return absence only at a valid requested boundary. The separate
 current and retired fixture phases check the receipt after actual broker
 replacement and rotation. No read authorizes a send or release.
+
+## Existing-only missing review revalidation (#344)
+
+Revalidation compares an existing named current-generation receipt with
+two bounded live held diagnostics and a final receipt reread. Missing or
+stale evidence, a now-retained message, a retired generation or an invalid
+reference cannot pass. It never writes a replacement audit or authorizes
+an action; a matching observation is not an external broker fence.

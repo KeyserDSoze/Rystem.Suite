@@ -2244,6 +2244,23 @@ impl ScopedRecovery {
         self.inspect_missing_review_at(repo,pool,event,command,review_id,false).await
     }
 
+    /// Revalidate an existing review against the live held reservation.
+    /// No insert, finalization or permission to act follows from equality.
+    pub async fn revalidate_held_missing_review(&self,repo:&InboxRepository,pool:&PgPool,
+        event:&EventEnvelope,command:PendingReplayCommand,review_id:[u8;16])
+        ->Result<MissingPublicationDiagnostic,RecoveryError>
+    {
+        let receipt=self.inspect_held_missing_review(repo,pool,event,command,review_id).await?
+            .ok_or(RecoveryError::Inbox(InboxError::TerminalConflict))?;
+        let observed=self.inspect_held_missing_publication(repo,pool,event,command).await?;
+        if observed!=receipt
+            || self.inspect_held_missing_publication(repo,pool,event,command).await?!=receipt
+            || self.inspect_held_missing_review(repo,pool,event,command,review_id).await?!=Some(receipt) {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        Ok(receipt)
+    }
+
     /// Read only a fully retired generation's immutable review.
     pub async fn inspect_retired_held_missing_review(&self,repo:&InboxRepository,pool:&PgPool,
         event:&EventEnvelope,command:PendingReplayCommand,review_id:[u8;16])
