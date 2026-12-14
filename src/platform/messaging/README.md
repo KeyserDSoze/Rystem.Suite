@@ -2887,3 +2887,15 @@ broker read. ReadyToProbe describes the observed boundary only: it is not a
 lease, capacity guarantee, publication receipt or permission to admit. The
 method never claims, reserves, sends or mutates durable state. No production
 health endpoint, privilege change or runtime enrollment is introduced.
+
+## Single-use scoped relay supervision (#372)
+
+A local supervisor binds an Identity scope and validated session configuration.
+It transitions Ready to Started before awaiting the session and records the
+Finished report only after the driver returns. An already started or finished
+supervisor refuses another invocation. If the caller drops an in-flight future,
+Started is retained rather than permitting an implicit restart. Foreign scope
+is refused before starting. This is a local single-use lifecycle, not durable
+leader election, process fencing or production service supervision; the existing
+broker/database admission checks remain authoritative, and creating a new
+supervisor is an explicit caller decision. No automatic task spawn or restart.

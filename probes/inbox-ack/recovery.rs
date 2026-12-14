@@ -203,6 +203,54 @@ pub struct RelayRunReport {
     pub metrics:RelayMetrics,
 }
 
+/// Single-use local supervision. Started without a report means the
+/// invocation may have been abandoned; it cannot be automatically rearmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelaySupervisorState {
+    Ready,
+    Started,
+    Finished(RelayRunReport),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelaySupervisorError {
+    ScopeMismatch,
+    AlreadyStarted,
+}
+
+pub struct RelaySupervisor {
+    scope:EventScope,
+    config:RelayRunConfig,
+    state:RelaySupervisorState,
+}
+
+impl RelaySupervisor {
+    pub fn new(scope:EventScope,config:RelayRunConfig)->Result<Self,RelaySupervisorError> {
+        if scope.application()!=Application::Identity {
+            return Err(RelaySupervisorError::ScopeMismatch);
+        }
+        Ok(Self{scope,config,state:RelaySupervisorState::Ready})
+    }
+
+    pub fn state(&self)->RelaySupervisorState { self.state }
+
+    pub(crate) async fn run<F>(&mut self,scope:EventScope,
+        stop:tokio::sync::watch::Receiver<bool>,tick:F,
+    )->Result<RelayRunReport,RelaySupervisorError>
+    where F:std::ops::AsyncFnMut()->Result<RelayTick,RelayTickError> {
+        if scope!=self.scope {
+            return Err(RelaySupervisorError::ScopeMismatch);
+        }
+        if self.state!=RelaySupervisorState::Ready {
+            return Err(RelaySupervisorError::AlreadyStarted);
+        }
+        self.state=RelaySupervisorState::Started;
+        let report=drive_relay_session(self.config,stop,tick).await;
+        self.state=RelaySupervisorState::Finished(report);
+        Ok(report)
+    }
+}
+
 fn shutdown_requested(stop:&tokio::sync::watch::Receiver<bool>)->bool {
     *stop.borrow() || stop.has_changed().is_err()
 }
@@ -2368,6 +2416,22 @@ impl ScopedRecovery {
     )->RelayRunReport {
         drive_relay_session(config,stop,async || {
             self.relay_tick(outbox,repo,pool,producer,config.lease_seconds).await
+        }).await
+    }
+
+    /// Explicit single-use local supervisor for the scoped relay session.
+    /// No implicit restart, including after a dropped in-flight future.
+    pub async fn run_supervised_relay(&self,
+        outbox:&crate::outbox_repository::OutboxRepository,repo:&InboxRepository,pool:&PgPool,
+        producer:&mut ScopedProducer,supervisor:&mut RelaySupervisor,
+        stop:tokio::sync::watch::Receiver<bool>,
+    )->Result<RelayRunReport,RelaySupervisorError> {
+        if outbox.scope()!=self.scope || repo.scope()!=self.scope || repo.consumer()!="identity" {
+            return Err(RelaySupervisorError::ScopeMismatch);
+        }
+        let seconds=supervisor.config.lease_seconds;
+        supervisor.run(self.scope,stop,async || {
+            self.relay_tick(outbox,repo,pool,producer,seconds).await
         }).await
     }
 
