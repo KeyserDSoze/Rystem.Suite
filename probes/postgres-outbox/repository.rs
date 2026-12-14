@@ -23,6 +23,18 @@ pub struct OutboxRepository {
     organization: String,
 }
 
+/// Durable outbox state only, not a new broker receipt or lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublishedOutboxReceipt {
+    generation: i64,
+    sequence: u64,
+}
+
+impl PublishedOutboxReceipt {
+    pub fn generation(&self) -> i64 { self.generation }
+    pub fn sequence(&self) -> u64 { self.sequence }
+}
+
 pub struct ClaimedEvent {
     envelope: EventEnvelope,
     generation: i64,
@@ -180,6 +192,35 @@ impl OutboxRepository {
         .await
         .map_err(|_| RepositoryError::Storage)?;
         require_changed(changed)
+    }
+
+    /// Inspect exact durable completion without claiming or changing a row.
+    /// None is not evidence that no broker publication occurred.
+    pub async fn inspect_publication(
+        &self, pool: &PgPool, event: &EventEnvelope,
+    ) -> Result<Option<PublishedOutboxReceipt>, RepositoryError> {
+        self.check_scope(event)?;
+        let row: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT generation,broker_sequence FROM identity.inspect_outbox_publication($1::uuid,$2::uuid,$3)",
+        )
+        .bind(&self.organization)
+        .bind(uuid(event.id().as_bytes()))
+        .bind(event.encode())
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| {
+            if error.as_database_error().is_some_and(|db| db.is_unique_violation()) {
+                RepositoryError::ReceiptMismatch
+            } else {
+                RepositoryError::Storage
+            }
+        })?;
+        match row {
+            None => Ok(None),
+            Some((generation, sequence)) if generation>0 && sequence>0 =>
+                Ok(Some(PublishedOutboxReceipt { generation, sequence: sequence as u64 })),
+            _ => Err(RepositoryError::CorruptRecord),
+        }
     }
 
     fn check_scope(&self, event: &EventEnvelope) -> Result<(), RepositoryError> {

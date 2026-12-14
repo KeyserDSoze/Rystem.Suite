@@ -30,3 +30,10 @@ GRANT EXECUTE ON FUNCTION identity.claim_outbox(uuid,integer),
     identity.release_outbox(uuid,uuid,bigint,integer),
     identity.complete_outbox(uuid,uuid,bigint,bigint)
     TO :"relay", outbox_fixture_owner;
+
+-- Read only an exact caller-supplied event; no table access for the relay.
+ALTER FUNCTION identity.inspect_outbox_publication(uuid,uuid,bytea) OWNER TO :"executor";
+ALTER FUNCTION identity.inspect_outbox_publication(uuid,uuid,bytea) SECURITY DEFINER;
+REVOKE ALL ON FUNCTION identity.inspect_outbox_publication(uuid,uuid,bytea) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION identity.inspect_outbox_publication(uuid,uuid,bytea)
+    TO :"relay", outbox_fixture_owner;

@@ -84,3 +84,27 @@ LANGUAGE sql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $$
     SELECT EXISTS(SELECT 1 FROM changed)
 $$;
 REVOKE ALL ON FUNCTION identity.complete_outbox(uuid,uuid,bigint,bigint) FROM PUBLIC;
+
+
+-- Exact durable publication observation, not broker or consumer evidence.
+-- Absence does not establish that the event was never sent.
+CREATE FUNCTION identity.inspect_outbox_publication(p_org uuid,p_id uuid,p_frame bytea)
+RETURNS TABLE(generation bigint,broker_sequence bigint)
+LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $$
+DECLARE
+    stored identity.event_outbox%ROWTYPE;
+BEGIN
+    SELECT o.* INTO stored FROM identity.event_outbox o
+        WHERE o.organization_id=p_org AND o.event_id=p_id;
+    IF NOT FOUND THEN
+        RETURN;
+    END IF;
+    IF stored.frame IS DISTINCT FROM p_frame THEN
+        RAISE EXCEPTION 'outbox publication frame collision' USING ERRCODE='23505';
+    END IF;
+    IF stored.state='published' THEN
+        RETURN QUERY SELECT stored.generation,stored.broker_sequence;
+    END IF;
+END;
+$$;
+REVOKE ALL ON FUNCTION identity.inspect_outbox_publication(uuid,uuid,bytea) FROM PUBLIC;

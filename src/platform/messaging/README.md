@@ -2640,3 +2640,13 @@ A duplicate ACK remains a correlated response, not independent evidence
 that the retained broker message matches the request. Immutable event IDs,
 authenticated clients and retained-frame checks in the recovery boundary
 remain necessary. No dependency or production SQL migration is changed.
+
+## Exact durable outbox publication observation (#349)
+
+The isolated candidate relay may inspect a publication only with an exact
+caller-supplied canonical event. A narrow read routine returns the durable
+published lease generation and sequence without exposing the stored frame,
+claiming work or changing state. A same-ID altered request fails closed;
+missing, pending or leased rows return no published receipt, which does not
+establish broker nonpublication. The routine uses the isolated no-login
+executor and is not a production migration or privilege grant.
