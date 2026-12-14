@@ -132,6 +132,13 @@ pub struct GapRangeSealCommand {
     pub missing_advisory_high:u64,
 }
 
+/// Ordered original suffix slots; missing slots carry no source identity.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub enum MixedGapSlot {
+    Missing,
+    Retained { source_sequence:u64, advisory:Vec<u8> },
+}
+
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct GapResolutionReceipt {
     pub generation:u64,
@@ -139,6 +146,7 @@ pub struct GapResolutionReceipt {
     pub missing_advisory:u64,
     pub missing_advisory_high:u64,
     pub source_high:u64,
+    pub mixed_suffix:bool,
     pub review_id:String,
     pub fence_id:String,
     pub hold_id:String,
@@ -714,6 +722,51 @@ impl InboxRepository {
         Ok(result)
     }
 
+    /// Store the exact original mixed observation under the active hold.
+    /// The caller must independently verify original broker bytes and
+    /// source frames; the SQL transaction revalidates the terminal review.
+    pub async fn record_mixed_gap_manifest(&self,pool:&PgPool,command:GapRangeSealCommand,
+        slots:&[MixedGapSlot],pin:[&str;3])->Result<ReviewDisposition,InboxError>
+    {
+        let (generation,cursor,high)=gap_range_command_bounds(command)?;
+        if slots.len() as i64!=high-cursor || !matches!(slots.first(),Some(MixedGapSlot::Missing)) {
+            return Err(InboxError::InvalidTerminalDecision);
+        }
+        let mut sources=Vec::with_capacity(slots.len());
+        let mut bodies=Vec::with_capacity(slots.len());
+        let mut seen=std::collections::BTreeSet::new();
+        for slot in slots {
+            match slot {
+                MixedGapSlot::Missing=>{ sources.push(0i64); bodies.push(String::new()); }
+                MixedGapSlot::Retained{source_sequence,advisory}=>{
+                    if !(1..=32).contains(source_sequence) || !seen.insert(*source_sequence)
+                        || advisory.is_empty() || advisory.len()>4096 {
+                        return Err(InboxError::InvalidTerminalDecision);
+                    }
+                    sources.push(*source_sequence as i64);
+                    let mut hex=String::with_capacity(advisory.len()*2);
+                    for byte in advisory { write!(&mut hex,"{byte:02x}").expect("String write"); }
+                    bodies.push(hex);
+                }
+            }
+        }
+        if seen.is_empty() { return Err(InboxError::InvalidTerminalDecision); }
+        let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let status:String=sqlx::query_scalar(
+            "SELECT identity.record_mixed_gap_manifest($1::uuid,$2,$3::uuid,$4::uuid,$5::uuid,$6,$7,$8,$9,$10,$11,$12,$13)",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(uuid(&command.seal.review_id))
+            .bind(uuid(&command.seal.fence_id)).bind(uuid(&command.seal.hold.hold_id)).bind(generation)
+            .bind(cursor).bind(high).bind(pin[0]).bind(pin[1]).bind(pin[2])
+            .bind(&sources).bind(&bodies).fetch_one(&mut *tx).await.map_err(registration_error)?;
+        let result=match status.as_str() {
+            "recorded"=>ReviewDisposition::Recorded,"duplicate"=>ReviewDisposition::Duplicate,
+            _=>return Err(InboxError::Storage),
+        };
+        tx.commit().await.map_err(|_|InboxError::Storage)?;
+        Ok(result)
+    }
+
     /// Trusted owner explicit all-missing interval seal; caller must have
     /// established fresh broker drain and exact missing-range evidence.
     pub async fn resolve_gap_range_and_seal(&self,pool:&PgPool,command:GapRangeSealCommand,pin:[&str;3])
@@ -757,7 +810,7 @@ impl InboxRepository {
     {
         let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
         self.verify_marker(&mut tx).await?;
-        let row:Option<(i64,i64,Option<i64>,Option<i64>,Option<i64>,Option<String>,Option<String>,Option<String>,bool)>=sqlx::query_as(
+        let row:Option<(i64,i64,Option<i64>,Option<i64>,Option<i64>,Option<bool>,Option<String>,Option<String>,Option<String>,bool)>=sqlx::query_as(
             "WITH boundary AS (
                 SELECT c.organization_id,c.consumer,c.generation,c.events_created,c.exhaustion_created,
                     c.consumer_created,c.last_advisory,c.admission_floor,c.sealed,
@@ -774,7 +827,7 @@ impl InboxRepository {
                   AND NOT EXISTS (SELECT 1 FROM identity.recovery_journal j
                     WHERE j.organization_id=t.organization_id AND j.consumer=t.consumer AND j.generation=t.generation)
              )
-             SELECT b.generation,b.last_advisory,x.missing_advisory,x.missing_advisory_high,x.source_high,x.review_id::text,
+             SELECT b.generation,b.last_advisory,x.missing_advisory,x.missing_advisory_high,x.source_high,x.mixed_suffix,x.review_id::text,
                 x.fence_id::text,x.hold_id::text,
                 CASE WHEN x.generation IS NULL THEN true ELSE
                     b.sealed AND b.no_pending
@@ -793,17 +846,17 @@ impl InboxRepository {
              WHERE b.events_created=$3 AND b.exhaustion_created=$4 AND b.consumer_created=$5",
         ).bind(&self.organization).bind(self.consumer.as_str()).bind(pin[0]).bind(pin[1]).bind(pin[2])
             .bind(retired).fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
-        let (generation,cursor,missing,high,source,review,fence,hold,valid)=row.ok_or(InboxError::TerminalConflict)?;
+        let (generation,cursor,missing,high,source,mixed,review,fence,hold,valid)=row.ok_or(InboxError::TerminalConflict)?;
         if generation<=0 || cursor<0 || !valid { return Err(InboxError::TerminalConflict); }
-        let result=match (missing,high,source,review,fence,hold) {
-            (None,None,None,None,None,None)=>None,
-            (Some(missing),Some(high),Some(source),Some(review_id),Some(fence_id),Some(hold_id))
+        let result=match (missing,high,source,mixed,review,fence,hold) {
+            (None,None,None,None,None,None,None)=>None,
+            (Some(missing),Some(high),Some(source),Some(mixed_suffix),Some(review_id),Some(fence_id),Some(hold_id))
                 if missing.checked_sub(1)==Some(cursor) && missing>0
                     && high.checked_sub(missing).is_some_and(|n|(0..=31).contains(&n))
                     && (1..=32).contains(&source)=>
                 Some(GapResolutionReceipt { generation:generation as u64,cursor:cursor as u64,
                     missing_advisory:missing as u64,missing_advisory_high:high as u64,
-                    source_high:source as u64,review_id,fence_id,hold_id }),
+                    source_high:source as u64,mixed_suffix,review_id,fence_id,hold_id }),
             _=>return Err(InboxError::TerminalConflict),
         };
         tx.commit().await.map_err(|_|InboxError::Storage)?;

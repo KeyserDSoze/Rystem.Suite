@@ -587,7 +587,7 @@ async fn real_gap_resolution_current_retired_and_activation() {
     assert_eq!(repo.resolve_gap_and_seal(&owner,command,old).await.unwrap(),SealDisposition::Sealed);
     assert_eq!(repo.resolve_gap_and_seal(&owner,command,old).await.unwrap(),SealDisposition::Duplicate);
     assert_eq!(repo.resolve_gap_and_seal(&owner,GapSealCommand { fence_id:[252;16],..command },old).await.unwrap_err(),InboxError::Collision);
-    let receipt=GapResolutionReceipt { generation:1,cursor:1,missing_advisory:2,missing_advisory_high:2,source_high:1,
+    let receipt=GapResolutionReceipt { generation:1,cursor:1,missing_advisory:2,missing_advisory_high:2,source_high:1,mixed_suffix:false,
         review_id:"fafafafa-fafa-fafa-fafa-fafafafafafa".to_owned(),
         fence_id:"fbfbfbfb-fbfb-fbfb-fbfb-fbfbfbfbfbfb".to_owned(),
         hold_id:"f9f9f9f9-f9f9-f9f9-f9f9-f9f9f9f9f9f9".to_owned() };
