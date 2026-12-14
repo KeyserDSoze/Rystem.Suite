@@ -84,6 +84,17 @@ pub enum ReviewDisposition {
     Duplicate,
 }
 
+/// Durable evidence receipt, not a current broker observation or clearance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GapReviewReceipt {
+    pub generation: u64,
+    pub missing_advisory: u64,
+    pub advisory_high: u64,
+    pub source_high: u64,
+    pub observed_high: u64,
+    pub outcomes: Vec<TerminalOutcome>,
+}
+
 /// Database-only status for the exact current generation. A receipt is
 /// not authority to rotate, release admission or access broker state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -886,6 +897,58 @@ impl InboxRepository {
             encoded.push(hex);
         }
         Ok((ids, encoded))
+    }
+
+    /// Observe an exact receipt on the active pinned generation. A missing
+    /// receipt differs from an inconsistent checkpoint or persisted audit.
+    pub async fn inspect_gap_review(&self,pool:&PgPool,review_id:[u8;16],pin:[&str;3])
+        -> Result<Option<GapReviewReceipt>,InboxError>
+    {
+        if review_id==[0;16] { return Err(InboxError::InvalidTerminalDecision); }
+        let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let row: Option<(i64,Option<i64>,Option<i64>,Option<i64>,Option<i64>,Option<Vec<String>>,bool)> =
+            sqlx::query_as(
+                "SELECT c.generation,r.missing_advisory,r.advisory_high,r.source_high,r.observed_high,
+                    CASE WHEN r.source_high BETWEEN 1 AND 32 AND cardinality(r.outcomes)=r.source_high
+                         THEN r.outcomes ELSE NULL END,
+                    CASE WHEN r.review_id IS NULL THEN true ELSE coalesce(
+                        r.generation=c.generation AND r.missing_advisory-1=c.last_advisory
+                        AND r.events_created=c.events_created AND r.exhaustion_created=c.exhaustion_created
+                        AND r.consumer_created=c.consumer_created AND r.observed_cursor=c.last_advisory
+                        AND r.observed_cursor=i.observed_cursor AND r.observed_high=i.observed_high
+                        AND r.observed_at=i.observed_at AND r.advisory_high>=r.observed_high
+                        AND r.source_high>=c.admission_floor
+                        AND cardinality(r.event_ids)=r.source_high AND cardinality(r.frames_hex)=r.source_high,false)
+                    END
+                 FROM identity.recovery_checkpoint c
+                 LEFT JOIN identity.recovery_gap_review r ON r.organization_id=c.organization_id
+                   AND r.consumer=c.consumer AND r.review_id=$6::uuid
+                 LEFT JOIN identity.recovery_incident i ON i.organization_id=c.organization_id
+                   AND i.consumer=c.consumer AND i.generation=c.generation AND i.reason='gap'
+                 WHERE c.organization_id=$1::uuid AND c.consumer=$2 AND NOT c.sealed
+                   AND c.events_created=$3 AND c.exhaustion_created=$4 AND c.consumer_created=$5",
+            ).bind(&self.organization).bind(self.consumer.as_str()).bind(pin[0]).bind(pin[1]).bind(pin[2])
+                .bind(uuid(&review_id)).fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
+        let (generation,missing,high,source,observed,outcomes,valid)=row.ok_or(InboxError::TerminalConflict)?;
+        if generation<=0 || !valid { return Err(InboxError::TerminalConflict); }
+        let receipt=match (missing,high,source,observed,outcomes) {
+            (None,None,None,None,None)=>None,
+            (Some(missing),Some(high),Some(source),Some(observed),Some(outcomes))
+                if missing>0 && observed>=missing && high>=observed && (1..=32).contains(&source)
+                    && outcomes.len()==source as usize => {
+                let outcomes=outcomes.iter().map(|value|match value.as_str() {
+                    "applied"=>Ok(TerminalOutcome::Applied),
+                    "quarantined"=>Ok(TerminalOutcome::Quarantined),
+                    _=>Err(InboxError::TerminalConflict),
+                }).collect::<Result<Vec<_>,_>>()?;
+                Some(GapReviewReceipt { generation:generation as u64, missing_advisory:missing as u64,
+                    advisory_high:high as u64, source_high:source as u64, observed_high:observed as u64,outcomes })
+            }
+            _=>return Err(InboxError::TerminalConflict),
+        };
+        tx.commit().await.map_err(|_|InboxError::Storage)?;
+        Ok(receipt)
     }
 
     /// Store exact terminal source evidence for a gap, never a synthetic
