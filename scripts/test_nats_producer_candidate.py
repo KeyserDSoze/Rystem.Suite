@@ -84,6 +84,52 @@ def fixture_fence_config(original, phase):
     return a + "  TENANT_B {" + b
 
 
+def fixture_fence_evidence(original, before, fenced, after, candidate_sha, fixture_sha):
+    """Bound the artifact to the exact successful disposable proof and locks."""
+    def pins(value):
+        if not isinstance(value, (tuple, list)) or len(value) != 2:
+            raise ValueError("invalid fixture pin shape")
+        pairs = []
+        for pair in value:
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                raise ValueError("invalid fixture pin pair")
+            if any(not isinstance(pin, str) or re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z", pin
+            ) is None for pin in pair):
+                raise ValueError("invalid fixture creation pin")
+            pairs.append(tuple(pair))
+        return tuple(pairs)
+
+    expected = pins(before)
+    if pins(fenced) != expected or pins(after) != expected:
+        raise ValueError("fixture topology changed during credential reload")
+    if any(not isinstance(value, str) or re.fullmatch(r"[a-f0-9]{64}", value) is None
+           for value in (candidate_sha, fixture_sha)):
+        raise ValueError("invalid candidate lock digest")
+    return {
+        "format_version": 1,
+        "fixture_only": True,
+        "production_fence_attested": False,
+        "candidate_lock_sha256": candidate_sha,
+        "fixture_lock_sha256": fixture_sha,
+        "config_sha256": {
+            "original": sha256(original.encode()),
+            "fenced": sha256(fixture_fence_config(original, "fenced").encode()),
+            "fresh": sha256(fixture_fence_config(original, "fresh").encode()),
+        },
+        "pins": {tenant: {"events": pair[0], "consumer": pair[1]}
+                 for tenant, pair in zip(("tenant_a", "tenant_b"), expected)},
+        "observations": {
+            "old_credentials_rejected": True,
+            "old_connections_revoked": True,
+            "recovery_available": True,
+            "unaffected_tenant_functional": True,
+            "fresh_credentials_functional": True,
+            "old_credentials_still_rejected": True,
+        },
+    }
+
+
 def fixture_auth_denied(port, user, password):
     """Require an explicit authentication refusal, not an outage/timeout."""
     with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
@@ -119,7 +165,7 @@ def revoked_live_connection(client):
                                              or b"authentication" in response.lower()), response
 
 
-def credential_fence_contract(name):
+def credential_fence_contract(name, candidate_sha, fixture_sha):
     """Real disposable broker reload; does not establish a production fence."""
     original = (ROOT / "tests/fixtures/nats-events.conf").read_text()
     with tempfile.TemporaryDirectory(prefix="rsuite-fence-") as directory:
@@ -161,7 +207,8 @@ def credential_fence_contract(name):
                 revoked_live_connection(old_c)
                 for user in ("producer-a-v2", "consumer-a-v2"):
                     assert fixture_auth_denied(port, user, "fixture-" + user)
-                assert (pins(a), pins(b)) == original_pins
+                fenced_pins = pins(a), pins(b)
+                assert fenced_pins == original_pins
                 check_state(a, ORG_A, [(238, b"before-fence")])
                 with connection(port, "recovery-a", "fixture-recovery-a") as recovery:
                     assert recovery.request("$JS.API.STREAM.INFO.EVENTS", b"")["created"] == original_pins[0][0]
@@ -180,10 +227,13 @@ def credential_fence_contract(name):
                 ) as consumer:
                     publish(producer, ORG_A, 240, b"fresh-credentials", 2)
                     confirm_ack(consumer, pull(consumer, ORG_A, 240, b"fresh-credentials", 1, 2))
-                assert (pins(a), pins(b)) == original_pins
+                final_pins = pins(a), pins(b)
+                assert final_pins == original_pins
                 check_state(a, ORG_A, [(238, b"before-fence"), (240, b"fresh-credentials")])
                 check_state(b, ORG_B, [(239, b"unaffected-tenant")])
             print("Isolated tenant credential revocation, old connections, fresh credentials and unaffected tenant verified.")
+            return fixture_fence_evidence(original, original_pins, fenced_pins, final_pins,
+                                          candidate_sha, fixture_sha)
         except (OSError, RuntimeError, AssertionError, ValueError, subprocess.CalledProcessError):
             subprocess.run(["docker", "logs", name], check=False)
             raise
@@ -852,9 +902,12 @@ def run(workspace, bundle, evidence):
         admission_port = start_broker(admission_broker)
         admitted_producer_contract(admission_port, fixture, pg_port, workspace, inbox_command)
         admitted_producer_contract(admission_port, fixture, pg_port, workspace, inbox_command, suffix="b")
-        credential_fence_contract(name + "-credential-fence")
+        fence = credential_fence_contract(name + "-credential-fence", sha256(original), sha256(derived))
         if lockfile.read_bytes() != derived:
             raise ValueError("locked fixture modified test lock")
+        temporary = evidence / "credential-fence.json.tmp"
+        temporary.write_text(json.dumps(fence, sort_keys=True, indent=2) + "\n")
+        temporary.replace(evidence / "credential-fence.json")
         print("Real Rust scoped producer, ACK, duplicate and exact retained bytes verified.")
     except (OSError, RuntimeError, AssertionError, ValueError, subprocess.CalledProcessError):
         # Fixture logs contain no production data and expose broker ACL failures.
