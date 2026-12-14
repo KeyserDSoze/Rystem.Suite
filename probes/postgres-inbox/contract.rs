@@ -722,3 +722,35 @@ async fn real_gap_range_resolution_and_retirement() {
     assert_eq!(repo.inspect_retired_reviewed_rotation(&owner,ReviewedRotation::Gap(seal),old,fresh).await.unwrap_err(),InboxError::Collision);
     assert_eq!(repo.inspect_retired_reviewed_rotation(&owner,ReviewedRotation::GapRange(wrong),old,fresh).await.unwrap_err(),InboxError::Collision);
 }
+
+
+#[tokio::test]
+async fn real_held_confirmation_requires_exact_current_hold() {
+    use repository::MaintenanceHoldCommand;
+    let port=std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
+    let owner=pool(port,"outbox_a","outbox_fixture_owner","fixture-outbox-owner").await;
+    let other=pool(port,"outbox_b","outbox_fixture_owner","fixture-outbox-owner").await;
+    let a=scope(2,Application::Identity);
+    let repo=InboxRepository::new(a,"rust-held-confirmation").unwrap();
+    let pin=["2026-11-07T00:00:00Z","2026-11-07T00:00:01Z","2026-11-07T00:00:02Z"];
+    sqlx::query("INSERT INTO identity.recovery_checkpoint(organization_id,consumer,events_created,exhaustion_created,consumer_created)
+        SELECT organization_id,'rust-held-confirmation',$1,$2,$3 FROM r_suite.organization_identity")
+        .bind(pin[0]).bind(pin[1]).bind(pin[2]).execute(&owner).await.unwrap();
+    let frame=event(a,251,b"held-confirmation");
+    let hold=MaintenanceHoldCommand{hold_id:[250;16],generation:1};
+    sqlx::query("SELECT identity.reserve_recovery_admission(organization_id,'rust-held-confirmation',0,0,0,2,8,$1::uuid,$2,$3,$4,$5)
+        FROM r_suite.organization_identity").bind("fbfbfbfb-fbfb-fbfb-fbfb-fbfbfbfbfbfb")
+        .bind(frame.encode()).bind(pin[0]).bind(pin[1]).bind(pin[2]).execute(&owner).await.unwrap();
+    assert_eq!(repo.confirm_held_admission(&owner,&frame,hold,1,pin).await.unwrap_err(),InboxError::TerminalConflict);
+    repo.open_maintenance_hold(&owner,hold,pin).await.unwrap();
+    assert_eq!(repo.confirm_held_admission(&other,&frame,hold,1,pin).await.unwrap_err(),InboxError::ScopeMismatch);
+    assert_eq!(repo.confirm_held_admission(&owner,&frame,MaintenanceHoldCommand{hold_id:[249;16],..hold},1,pin)
+        .await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.confirm_held_admission(&owner,&frame,MaintenanceHoldCommand{generation:2,..hold},1,pin)
+        .await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.confirm_held_admission(&owner,&event(a,252,b"wrong"),hold,1,pin).await.unwrap_err(),InboxError::Collision);
+    repo.confirm_held_admission(&owner,&frame,hold,1,pin).await.unwrap();
+    assert_eq!(repo.confirm_held_admission(&owner,&frame,hold,1,pin).await.unwrap_err(),InboxError::TerminalConflict);
+    assert!(matches!(repo.inspect_admission_finalization(&owner,&frame,1,1,pin).await.unwrap(),repository::AdmissionFinalization::Confirmed));
+    assert!(repo.inspect_admission_blockers(&owner,pin).await.unwrap().maintenance_held);
+}

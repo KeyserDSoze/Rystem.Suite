@@ -1292,6 +1292,10 @@ def maintenance_hold_contract(f):
         return (f"SELECT identity.reserve_recovery_admission({key},0,{high},{high},2,8,'{event_id(248)}',"
                 f"decode('{envelope(ORG_A,248).hex()}','hex'),{pins});")
 
+    def confirm_held(id=hold_id,generation=1,pin=PIN,org=ORG_A,n=248,sequence=1):
+        pins=",".join(f"'{v}'" for v in pin)
+        return (f"SELECT identity.confirm_held_recovery_admission('{org}','{consumer}','{id}',{generation},"
+                f"'{event_id(n)}',decode('{envelope(ORG_A,n).hex()}','hex'),{sequence},{pins});")
     assert held()=="none"
     f.sql(a,opening(id=event_id(0)),fail="23514")
     f.sql(a,opening(generation=2),fail="55000")
@@ -1304,7 +1308,19 @@ def maintenance_hold_contract(f):
     assert f.sql(a,"BEGIN; "+opening()+" ROLLBACK;")=="held"
     assert held()=="none"
     assert f.sql(a,reserve())=="1"
+    f.sql(a,confirm_held(),fail="55000")
     assert f.sql(a,opening())=="held"
+    for bad in (confirm_held(id=event_id(249)),confirm_held(generation=2),confirm_held(pin=NEW_PIN)):
+        f.sql(a,bad,fail="55000")
+    f.sql(a,confirm_held(n=249),fail="23505")
+    f.sql(a,confirm_held(sequence=2),fail="23505")
+    f.sql(a,confirm_held(org=ORG_B),fail="23503")
+    f.sql(a,"BEGIN ISOLATION LEVEL REPEATABLE READ; "+confirm_held(),fail="25000")
+    for role in ("outbox_a_writer","outbox_a_relay"):
+        f.sql(a,confirm_held(),role=role,fail="42501")
+    assert f.sql(a,"BEGIN; "+confirm_held()+" ROLLBACK;")=="confirmed"
+    assert f.sql(a,f"SELECT count(*) FROM identity.admission_confirmation WHERE consumer='{consumer}';")=="0"
+    assert held()==hold_id
     assert held()==hold_id
     assert f.sql(a,opening())=="duplicate"
     f.sql(a,opening(id=event_id(249)),fail="23505")
@@ -1322,6 +1338,7 @@ def maintenance_hold_contract(f):
     assert f.sql(a,"BEGIN; "+intent()+" ROLLBACK;")=="authorized"
     assert f.sql(a,f"SELECT count(*) FROM identity.pending_replay_intent WHERE consumer='{consumer}';")=="0"
     assert f.sql(a,intent())=="authorized"
+    assert f.sql(a,"BEGIN; "+confirm_held()+" ROLLBACK;")=="confirmed"
     f.sql(a,intent(),fail="55000")
     assert f.sql(a,f"SELECT count(*) FROM identity.pending_replay_intent WHERE consumer='{consumer}';")=="1"
     for operation in ("UPDATE identity.pending_replay_intent SET generation=generation","DELETE FROM identity.pending_replay_intent","TRUNCATE identity.pending_replay_intent"):
