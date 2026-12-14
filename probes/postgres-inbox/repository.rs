@@ -2365,6 +2365,72 @@ impl InboxRepository {
         Ok(())
     }
 
+    /// Observe only an explicit held confirmation in the exact current
+    /// generation. Ordinary confirmation is not evidence of hold attribution.
+    pub async fn inspect_held_admission_confirmation(&self,pool:&PgPool,envelope:&EventEnvelope,
+        hold:MaintenanceHoldCommand,sequence:u64,pin:[&str;3])->Result<bool,InboxError>
+    {
+        if hold.hold_id==[0;16] { return Err(InboxError::InvalidTerminalDecision); }
+        let generation=i64::try_from(hold.generation).ok().filter(|n|*n>0)
+            .ok_or(InboxError::InvalidTerminalDecision)?;
+        let sequence=i64::try_from(sequence).ok().filter(|n|*n>0)
+            .ok_or(InboxError::InvalidTerminalDecision)?;
+        let frame=envelope.encode();
+        self.validate_frame(&envelope.subject(),&frame)?;
+        let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let row:Option<(Option<String>,Option<String>,Option<Vec<u8>>,bool)>=sqlx::query_as(
+            "SELECT x.hold_id::text,a.event_id::text,a.frame,
+                CASE WHEN x.hold_id IS NULL THEN true ELSE coalesce(
+                    a.source_sequence<=c.admission_floor
+                    AND (c.admission_sequence IS NULL OR c.admission_sequence>a.source_sequence)
+                    AND a.events_created=c.events_created AND a.exhaustion_created=c.exhaustion_created
+                    AND a.consumer_created=c.consumer_created
+                    AND h.generation>0 AND h.generation<=c.generation
+                    AND ((h.generation=c.generation AND h.events_created=c.events_created
+                          AND h.exhaustion_created=c.exhaustion_created AND h.consumer_created=c.consumer_created)
+                        OR EXISTS (SELECT 1 FROM identity.recovery_retired t
+                            WHERE t.organization_id=c.organization_id AND t.consumer=c.consumer
+                              AND t.generation=h.generation AND t.generation<c.generation
+                              AND t.events_created=h.events_created AND t.exhaustion_created=h.exhaustion_created
+                              AND t.consumer_created=h.consumer_created AND t.pruned_through=t.last_advisory))
+                    AND ((r.hold_id IS NULL AND c.maintenance_hold_id=x.hold_id)
+                        OR (r.generation=c.generation AND r.events_created=c.events_created
+                          AND r.exhaustion_created=c.exhaustion_created AND r.consumer_created=c.consumer_created
+                          AND c.maintenance_hold_id IS DISTINCT FROM x.hold_id))
+                    AND NOT EXISTS (SELECT 1 FROM identity.admission_cancellation k
+                        WHERE k.organization_id=c.organization_id AND k.consumer=c.consumer
+                          AND k.generation=c.generation AND k.source_sequence=x.source_sequence),false) END
+             FROM identity.recovery_checkpoint c
+             LEFT JOIN identity.held_admission_confirmation x ON x.organization_id=c.organization_id
+                AND x.consumer=c.consumer AND x.generation=c.generation AND x.source_sequence=$4
+             LEFT JOIN identity.admission_confirmation a ON a.organization_id=x.organization_id
+                AND a.consumer=x.consumer AND a.generation=x.generation AND a.source_sequence=x.source_sequence
+             LEFT JOIN identity.maintenance_hold h ON h.organization_id=x.organization_id
+                AND h.consumer=x.consumer AND h.hold_id=x.hold_id
+             LEFT JOIN identity.maintenance_release r ON r.organization_id=x.organization_id
+                AND r.consumer=x.consumer AND r.hold_id=x.hold_id
+             WHERE c.organization_id=$1::uuid AND c.consumer=$2 AND c.generation=$3
+                AND c.events_created=$5 AND c.exhaustion_created=$6 AND c.consumer_created=$7
+                AND identity.maintenance_openings_consistent(c.organization_id,c.consumer,c.maintenance_hold_id)",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(generation).bind(sequence)
+            .bind(pin[0]).bind(pin[1]).bind(pin[2]).fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
+        let (stored_hold,id,stored,valid)=row.ok_or(InboxError::TerminalConflict)?;
+        if !valid { return Err(InboxError::TerminalConflict); }
+        let found=match (stored_hold,id,stored) {
+            (None,None,None)=>false,
+            (Some(h),Some(id),Some(f))=>{
+                if h!=uuid(&hold.hold_id) || id!=uuid(envelope.id().as_bytes()) || f!=frame {
+                    return Err(InboxError::Collision);
+                }
+                true
+            }
+            _=>return Err(InboxError::TerminalConflict),
+        };
+        tx.commit().await.map_err(|_|InboxError::Storage)?;
+        Ok(found)
+    }
+
     /// Separate held confirmation. The checkpoint lock binds the
     /// exact active maintenance reference as well as frame and sequence.
     pub async fn confirm_held_admission(&self,pool:&PgPool,envelope:&EventEnvelope,

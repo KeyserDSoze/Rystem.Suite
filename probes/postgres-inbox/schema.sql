@@ -1430,6 +1430,25 @@ END;
 $body$;
 REVOKE ALL ON FUNCTION identity.confirm_recovery_admission(uuid,text,uuid,bytea,bigint,text,text,text) FROM PUBLIC;
 
+-- Only explicit held confirmation records this association; ordinary
+-- confirmation must not retroactively attribute an event to a hold.
+CREATE TABLE identity.held_admission_confirmation (
+    organization_id uuid NOT NULL,
+    consumer text COLLATE "C" NOT NULL,
+    generation bigint NOT NULL CHECK (generation>0),
+    source_sequence bigint NOT NULL CHECK (source_sequence>0),
+    hold_id uuid NOT NULL,
+    PRIMARY KEY (organization_id,consumer,generation,source_sequence),
+    FOREIGN KEY (organization_id,consumer,generation,source_sequence)
+        REFERENCES identity.admission_confirmation(organization_id,consumer,generation,source_sequence),
+    FOREIGN KEY (organization_id,consumer,hold_id)
+        REFERENCES identity.maintenance_hold(organization_id,consumer,hold_id)
+);
+REVOKE ALL ON identity.held_admission_confirmation FROM PUBLIC;
+CREATE TRIGGER held_admission_confirmation_append_only
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON identity.held_admission_confirmation
+    FOR EACH STATEMENT EXECUTE FUNCTION identity.reject_recovery_review_mutation();
+
 -- Held recovery is a separate trusted-owner operation. The exact hold
 -- and generation must still be active when the confirmation commits.
 -- Ordinary producer confirmation retains its original signature.
@@ -1462,8 +1481,11 @@ BEGIN
        OR NOT identity.replay_intents_consistent(p_org,p_consumer,c.generation) THEN
         RAISE EXCEPTION 'held admission checkpoint mismatch' USING ERRCODE='55000';
     END IF;
-    RETURN identity.confirm_recovery_admission(p_org,p_consumer,p_event,p_frame,p_sequence,
+    PERFORM identity.confirm_recovery_admission(p_org,p_consumer,p_event,p_frame,p_sequence,
         p_events,p_exhaustion,p_durable);
+    INSERT INTO identity.held_admission_confirmation(organization_id,consumer,generation,source_sequence,hold_id)
+    VALUES(p_org,p_consumer,p_generation,p_sequence,p_hold);
+    RETURN 'confirmed';
 END;
 $body$;
 REVOKE ALL ON FUNCTION identity.confirm_held_recovery_admission(uuid,text,uuid,bigint,uuid,bytea,bigint,text,text,text) FROM PUBLIC;

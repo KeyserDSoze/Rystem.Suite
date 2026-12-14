@@ -187,7 +187,7 @@ pub struct PendingReplayCommand {
 
 /// Held reservation recommendation only, never automatic send or
 /// cancellation. A finalized intent is linked to the exact original hold;
-/// a finalization without intent is not attributed to that hold.
+/// an explicit held confirmation has its own receipt even without intent.
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum HeldPendingAction {
     FirstReplayReview,
@@ -2036,6 +2036,8 @@ impl ScopedRecovery {
         let intent=repo.inspect_replay_status(pool,event,command.hold,command.sequence,pin).await.map_err(RecoveryError::Inbox)?;
         let finalization=repo.inspect_admission_finalization(pool,event,command.hold.generation,command.sequence,pin)
             .await.map_err(RecoveryError::Inbox)?;
+        let held_confirmation=repo.inspect_held_admission_confirmation(pool,event,command.hold,command.sequence,pin)
+            .await.map_err(RecoveryError::Inbox)?;
         let active=matches!(&hold,MaintenanceReceipt::Open{current_generation,..} if *current_generation==blockers.generation)
             && blockers.maintenance_held;
         let named_hold=active || matches!(&hold,MaintenanceReceipt::Released{released_generation,..}
@@ -2043,6 +2045,7 @@ impl ScopedRecovery {
         if !named_hold { return Err(RecoveryError::Inbox(InboxError::Collision)); }
         let action=match (&finalization,intent) {
             (AdmissionFinalization::Confirmed,ReplayIntentStatus::Confirmed)=>HeldPendingAction::Confirmed,
+            (AdmissionFinalization::Confirmed,ReplayIntentStatus::Absent) if held_confirmation=>HeldPendingAction::Confirmed,
             (AdmissionFinalization::Cancelled(_),ReplayIntentStatus::Cancelled)=>HeldPendingAction::Cancelled,
             (AdmissionFinalization::Confirmed|AdmissionFinalization::Cancelled(_),ReplayIntentStatus::Absent) if active=>
                 HeldPendingAction::FinalizedWithoutIntent,
@@ -2087,16 +2090,18 @@ impl ScopedRecovery {
             || repo.inspect_maintenance_receipt(pool,command.hold.hold_id,pin).await.map_err(RecoveryError::Inbox)?!=hold
             || repo.inspect_replay_status(pool,event,command.hold,command.sequence,pin).await.map_err(RecoveryError::Inbox)?!=intent
             || !repo.inspect_admission_finalization(pool,event,command.hold.generation,command.sequence,pin)
-                .await.map_err(RecoveryError::Inbox)?.same_evidence(&finalization) {
+                .await.map_err(RecoveryError::Inbox)?.same_evidence(&finalization)
+            || repo.inspect_held_admission_confirmation(pool,event,command.hold,command.sequence,pin)
+                .await.map_err(RecoveryError::Inbox)?!=held_confirmation {
             return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
         }
         Ok(action)
     }
 
     /// Confirmation-only explicit recovery under the named hold. The
-    /// exact committed intent is observable without broker access. For
-    /// an ordinary finalized reservation with no intent, the planner
-    /// exposes the receipt but does not attribute it to this hold.
+    /// exact committed intent or held-confirmation receipt is observable
+    /// without broker access. Ordinary unattributed finalization remains
+    /// a distinct observation, not an explicit held confirmation.
     pub async fn confirm_held_pending(&self,repo:&InboxRepository,pool:&PgPool,
         event:&EventEnvelope,command:PendingReplayCommand)->Result<u64,RecoveryError>
     {

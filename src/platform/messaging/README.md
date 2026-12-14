@@ -2468,3 +2468,16 @@ observation; wrong hold and event references cannot finalize the reservation.
 The source architecture test guards the shared boundary; combined real
 PostgreSQL/NATS CI remains required. External serialization remains required;
 no automatic resend, cancellation, hold release or dependency adoption.
+
+## Explicit held confirmation receipt (#335)
+
+The held checkpoint-lock operation atomically appends an immutable association
+between the exact admission confirmation and named maintenance opening. The
+ordinary operation does not create that association. Current-generation
+observation validates exact tenant, consumer, generation, pin, sequence,
+frame, opening and release evidence without contacting NATS. The planner can
+therefore recognize a committed explicit held confirmation even without a
+replay intent, while ordinary unattributed finalization remains distinct.
+This does not introduce historical rotated-generation receipt observation,
+resend, cancellation, release, or production enrollment. SQLx regression
+and combined real fixture verification remain mandatory.
