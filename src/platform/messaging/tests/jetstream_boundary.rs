@@ -73,6 +73,12 @@ fn publish_requires_correlated_valid_broker_ack() {
         assert_eq!(receipt.sequence(), 7);
         assert_eq!(receipt.is_duplicate(), duplicate);
         assert_eq!(receipt.event_id(), event.id());
+        assert!(receipt.matches_envelope(&event));
+        let altered = EventEnvelope::new(event.id(), own, event.kind().clone(),
+            event.version(), event.occurred_at(), b"changed").unwrap();
+        assert!(!receipt.matches_envelope(&altered));
+        assert!(!format!("{receipt:?}").contains("private-payload"));
+        assert!(!format!("{receipt:?}").contains("112, 114, 105, 118"));
         assert!(!format!("{receipt:?}").contains(request.message_id()));
     }
 }

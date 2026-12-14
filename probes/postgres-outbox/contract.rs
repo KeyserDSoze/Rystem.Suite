@@ -77,6 +77,13 @@ async fn real_transaction_and_fenced_repository() {
     for wrong in [receipt(b, 7, 42), receipt(a, 8, 42), receipt(a, 7, u64::MAX)] {
         assert_eq!(repo.complete(&relay, &second, &wrong).await, Err(RepositoryError::ReceiptMismatch));
     }
+    let altered = EventEnvelope::new(original.id(), a, original.kind().clone(),
+        original.version(), 101, b"changed repository fixture").unwrap();
+    for duplicate in [false, true] {
+        let wrong = JetStreamBoundary::new(a).prepare(&altered).unwrap()
+            .confirm(Some(("EVENTS", 42, duplicate))).unwrap();
+        assert_eq!(repo.complete(&relay, &second, &wrong).await, Err(RepositoryError::ReceiptMismatch));
+    }
     repo.release(&relay, &second, 0).await.unwrap();
     let third = repo.claim(&relay, 30).await.unwrap().unwrap();
     assert_eq!(third.generation(), 3);

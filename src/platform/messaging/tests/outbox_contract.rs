@@ -115,3 +115,23 @@ fn invalid_times_leave_record_unchanged() {
     assert_eq!(record.status(), OutboxStatus::Leased);
     record.release(&lease, 101, 101).unwrap();
 }
+
+#[test]
+fn same_id_altered_request_and_out_of_range_sequence_cannot_complete() {
+    let a = scope(2);
+    let mut record = OutboxRecord::new(a, event(a, 1), 100).unwrap();
+    let lease = record.claim(100, 10).unwrap();
+    let altered = EventEnvelope::new(
+        record.envelope().id(), a, record.envelope().kind().clone(),
+        record.envelope().version(), 101, b"changed payload",
+    ).unwrap();
+    let boundary = JetStreamBoundary::new(a);
+    for duplicate in [false, true] {
+        let wrong = boundary.prepare(&altered).unwrap().confirm(Some(("EVENTS", 42, duplicate))).unwrap();
+        assert_eq!(record.complete(&lease, 101, &wrong), Err(OutboxError::ReceiptMismatch));
+    }
+    let too_large = boundary.prepare(record.envelope()).unwrap().confirm(Some(("EVENTS", u64::MAX, false))).unwrap();
+    assert_eq!(record.complete(&lease, 101, &too_large), Err(OutboxError::ReceiptMismatch));
+    assert_eq!(record.status(), OutboxStatus::Leased);
+    record.complete(&lease, 101, &receipt(a, 1, true)).unwrap();
+}
