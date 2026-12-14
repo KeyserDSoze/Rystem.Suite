@@ -731,6 +731,10 @@ def outbox_admission_contract(port, fixture, pg_port, workspace, command):
     assert fixture.sql(database, "SELECT state,generation FROM identity.event_outbox;") == "leased|1"
     fixture.sql(database, "UPDATE identity.event_outbox SET lease_until=clock_timestamp()-interval '1 second';")
     phase("complete")
+    attribution = ("SELECT l.source_sequence FROM identity.event_outbox o CROSS JOIN LATERAL "
+                   "identity.inspect_outbox_admission_completion(o.organization_id,o.event_id,o.frame) l")
+    assert fixture.sql(database, attribution + ";") == "1"
+    fixture.sql(database, "BEGIN; " + duplicate + attribution + "; ROLLBACK;", fail="55000")
     with connection(port, "admin-a", "fixture-admin-a") as admin:
         assert admin.api("STREAM.INFO")["state"]["last_seq"] == 1
         assert admin.api("STREAM.INFO")["state"]["messages"] == 1

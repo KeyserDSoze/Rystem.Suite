@@ -51,3 +51,12 @@ class OutboxAdmissionBoundary(unittest.TestCase):
         self.assertEqual(offsets, sorted(offsets))
         self.assertEqual(body.count("producer.publish_expected("), 1)
         self.assertNotRegex(body, r"\b(loop|while|release|cancel_fenced_pending)\b")
+
+    def test_claim_recovery_has_no_send_or_release(self):
+        source = (ROOT / "probes/inbox-ack/outbox_completion.rs").read_text(encoding="utf-8")
+        body = source.split("pub async fn recover_claimed_admission(", 1)[1]
+        body = body.split("\n}", 1)[0]
+        self.assertIn("inspect_admission_evidence(", body)
+        self.assertIn("complete_discovered_admission(", body)
+        self.assertIn("inspect_admission_completion(", body)
+        self.assertNotRegex(body, r"\b(ScopedProducer|publish_expected|reserve_outbox_admission|release|loop)\b")
