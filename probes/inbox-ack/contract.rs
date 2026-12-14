@@ -2435,7 +2435,7 @@ async fn real_outbox_admission_completion_recovery() {
                 assert_eq!(recovery.relay_tick(&outbox,&inbox,&owner,&mut wrong,30).await.unwrap_err(),
                     RelayTickError::ScopeMismatch);
                 let mut supervisor=recovery::RelaySupervisor::new(a,recovery_pin("a"),recovery::RelayRunConfig::new(30,10,20,3).unwrap()).unwrap();
-                let (_stop,receiver)=tokio::sync::watch::channel(false);
+                let (_stop,receiver)=recovery::relay_shutdown_channel();
                 assert_eq!(recovery.run_supervised_relay(&outbox,&inbox,&owner,&mut wrong,&mut supervisor,receiver).await.unwrap_err(),
                     recovery::RelaySupervisorError::ScopeMismatch);
                 assert_eq!(supervisor.state(),recovery::RelaySupervisorState::Ready);
@@ -2510,7 +2510,7 @@ async fn real_outbox_admission_completion_recovery() {
             assert!(outbox.inspect_publication(&owner,&confirmed).await.unwrap().is_none());
             let mut pinned_supervisor=recovery::RelaySupervisor::new(a,recovery_pin("a"),
                 recovery::RelayRunConfig::new(30,10,20,1).unwrap()).unwrap();
-            let (_stop,receiver)=tokio::sync::watch::channel(false);
+            let (_stop,receiver)=recovery::relay_shutdown_channel();
             assert_eq!(wrong_recovery.run_supervised_relay(&outbox,&inbox,&owner,&mut producer,&mut pinned_supervisor,receiver).await.unwrap_err(),
                 recovery::RelaySupervisorError::IncarnationMismatch);
             assert_eq!(pinned_supervisor.state(),recovery::RelaySupervisorState::Ready);
@@ -2533,13 +2533,13 @@ async fn real_outbox_admission_completion_recovery() {
             // the blocked DB observation must return before using it.
             let no_topology=recovery::ScopedRecovery::new(connect(nats,"producer-a").await,a,recovery_pin("a")).unwrap();
             assert_eq!(no_topology.inspect_relay_readiness(&outbox,&inbox,&owner).await.unwrap(),RelayReadiness::Blocked(blockers));
-            let (_stop,receiver)=tokio::sync::watch::channel(false);
+            let (_stop,receiver)=recovery::relay_shutdown_channel();
             let mut supervisor=recovery::RelaySupervisor::new(a,recovery_pin("a"),recovery::RelayRunConfig::new(30,10,20,3).unwrap()).unwrap();
             let report=recovery.run_supervised_relay(&outbox,&inbox,&owner,&mut producer,&mut supervisor,receiver).await.unwrap();
             assert_eq!(report.exit,recovery::RelayRunExit::Policy(recovery::RelayStopReason::AdmissionBlocked));
             assert_eq!((report.metrics.ticks,report.metrics.blocked),(1,1));
             assert_eq!(supervisor.state(),recovery::RelaySupervisorState::Finished(report));
-            let (_stop,receiver)=tokio::sync::watch::channel(false);
+            let (_stop,receiver)=recovery::relay_shutdown_channel();
             assert_eq!(recovery.run_supervised_relay(&outbox,&inbox,&owner,&mut producer,&mut supervisor,receiver).await.unwrap_err(),
                 recovery::RelaySupervisorError::AlreadyStarted);
             assert!(outbox.inspect_publication(&owner,&unproven).await.unwrap().is_none());
@@ -2676,19 +2676,27 @@ async fn relay_session_is_bounded_and_cooperatively_stopped() {
     assert!(RelayRunConfig::new(30,1,1,0).is_err());
     assert!(RelayRunConfig::new(30,1,1,10001).is_err());
     let config=RelayRunConfig::new(30,1,2,3).unwrap();
-    let (_tx,rx)=watch::channel(true);
+    let (tx,rx)=recovery::relay_shutdown_channel();
+    let another=tx.clone();
+    tx.request_stop();
+    another.request_stop();
+    drop(tx);
     let report=drive_relay_session(config,rx,async || -> Result<RelayTick,RelayTickError> {
         panic!("pre-signalled session must not tick")
     }).await;
     assert_eq!(report.exit,RelayRunExit::Shutdown);
     assert_eq!(report.metrics.ticks,0);
-    let (tx,rx)=watch::channel(false);
+    let (tx,rx)=recovery::relay_shutdown_channel();
+    let another=tx.clone();
     drop(tx);
+    drop(another);
     let report=drive_relay_session(config,rx,async || -> Result<RelayTick,RelayTickError> {
         panic!("closed signal must not tick")
     }).await;
     assert_eq!(report.exit,RelayRunExit::Shutdown);
-    let (_tx,rx)=watch::channel(false);
+    let (tx,rx)=recovery::relay_shutdown_channel();
+    let _remaining=tx.clone();
+    drop(tx);
     let mut count=0u64;
     let report=drive_relay_session(config,rx,async || {
         count+=1;
@@ -2697,10 +2705,12 @@ async fn relay_session_is_bounded_and_cooperatively_stopped() {
     assert_eq!(report.exit,RelayRunExit::TickBudget);
     assert_eq!((count,report.metrics.ticks,report.metrics.published),(3,3,3));
     // Stop sent during an in-flight tick cannot cancel that future.
-    let (tx,rx)=watch::channel(false);
+    let (tx,rx)=recovery::relay_shutdown_channel();
+    let another=tx.clone();
     let mut finished=false;
     let report=drive_relay_session(config,rx,async || {
-        tx.send(true).unwrap();
+        tx.request_stop();
+        another.request_stop();
         tokio::task::yield_now().await;
         finished=true;
         Ok(RelayTick::Published{sequence:1})
@@ -2709,21 +2719,21 @@ async fn relay_session_is_bounded_and_cooperatively_stopped() {
     assert_eq!(report.exit,RelayRunExit::Shutdown);
     assert_eq!(report.metrics.published,1);
     // Policy errors retain precedence over shutdown and budget exhaustion.
-    let (tx,rx)=watch::channel(false);
+    let (tx,rx)=recovery::relay_shutdown_channel();
     let report=drive_relay_session(RelayRunConfig::new(30,1,1,1).unwrap(),rx,async || {
-        tx.send(true).unwrap();
+        tx.request_stop();
         Err(RelayTickError::Publication(FirstPublicationTickError::Publication(
             OutboxRelayError::UncertainPublication{sequence:1,error:RecoveryError::Unavailable})))
     }).await;
     assert_eq!(report.exit,RelayRunExit::Policy(RelayStopReason::UncertainPublication));
     assert_eq!(report.metrics.uncertain_publication,1);
     // Wake a long inter-tick wait; no additional work should be selected.
-    let (tx,rx)=watch::channel(false);
+    let (tx,rx)=recovery::relay_shutdown_channel();
     let (started_tx,mut started_rx)=watch::channel(false);
     let signal=async {
         started_rx.changed().await.unwrap();
         tokio::task::yield_now().await;
-        tx.send(true).unwrap();
+        tx.request_stop();
     };
     let run=drive_relay_session(RelayRunConfig::new(30,300000,300000,3).unwrap(),rx,async || {
         started_tx.send(true).unwrap();
@@ -2741,7 +2751,6 @@ async fn relay_session_is_bounded_and_cooperatively_stopped() {
 async fn relay_supervisor_never_restarts_a_started_session() {
     use recovery::{RelaySupervisor,RelaySupervisorState,RelaySupervisorError,RelayRunConfig,
         RelayRunExit,RelayTick,RelayTickError};
-    use tokio::sync::watch;
     let a=scope(2);
     let config=RelayRunConfig::new(30,1,1,1).unwrap();
     let mail=EventScope::new(a.organization(),Application::Mail);
@@ -2750,15 +2759,15 @@ async fn relay_supervisor_never_restarts_a_started_session() {
     let pin=recovery::Incarnation::new(stamp,stamp,stamp).unwrap();
     assert!(matches!(RelaySupervisor::new(mail,pin.clone(),config),Err(RelaySupervisorError::ScopeMismatch)));
     let mut supervisor=RelaySupervisor::new(a,pin.clone(),config).unwrap();
-    let (_tx,rx)=watch::channel(false);
+    let (_tx,rx)=recovery::relay_shutdown_channel();
     assert_eq!(supervisor.run(scope(3),&pin,rx,async || -> Result<RelayTick,RelayTickError> {
         panic!("foreign scope must not tick")
     }).await.unwrap_err(),RelaySupervisorError::ScopeMismatch);
     assert_eq!(supervisor.state(),RelaySupervisorState::Ready);
-    let (_tx,rx)=watch::channel(false);
+    let (_tx,rx)=recovery::relay_shutdown_channel();
     for parts in [[other_stamp,stamp,stamp],[stamp,other_stamp,stamp],[stamp,stamp,other_stamp]] {
         let wrong_pin=recovery::Incarnation::new(parts[0],parts[1],parts[2]).unwrap();
-        let (_tx,wrong_rx)=watch::channel(false);
+        let (_tx,wrong_rx)=recovery::relay_shutdown_channel();
         assert_eq!(supervisor.run(a,&wrong_pin,wrong_rx,async || -> Result<RelayTick,RelayTickError> {
             panic!("foreign incarnation must not tick")
         }).await.unwrap_err(),RelaySupervisorError::IncarnationMismatch);
@@ -2768,14 +2777,14 @@ async fn relay_supervisor_never_restarts_a_started_session() {
     assert_eq!(report.exit,RelayRunExit::TickBudget);
     assert_eq!(report.metrics.ticks,1);
     assert_eq!(supervisor.state(),RelaySupervisorState::Finished(report));
-    let (_tx,rx)=watch::channel(false);
+    let (_tx,rx)=recovery::relay_shutdown_channel();
     assert_eq!(supervisor.run(a,&pin,rx,async || -> Result<RelayTick,RelayTickError> {
         panic!("finished session must not restart")
     }).await.unwrap_err(),RelaySupervisorError::AlreadyStarted);
 
     // Explicitly simulate an abandoned future, not the normal shutdown path.
     let mut supervisor=RelaySupervisor::new(a,pin.clone(),config).unwrap();
-    let (_tx,rx)=watch::channel(false);
+    let (_tx,rx)=recovery::relay_shutdown_channel();
     let mut entered=false;
     {
         let session=supervisor.run(a,&pin,rx,async || {
@@ -2791,7 +2800,7 @@ async fn relay_supervisor_never_restarts_a_started_session() {
     }
     assert!(entered);
     assert_eq!(supervisor.state(),RelaySupervisorState::Started);
-    let (_tx,rx)=watch::channel(false);
+    let (_tx,rx)=recovery::relay_shutdown_channel();
     assert_eq!(supervisor.run(a,&pin,rx,async || -> Result<RelayTick,RelayTickError> {
         panic!("abandoned session must not restart")
     }).await.unwrap_err(),RelaySupervisorError::AlreadyStarted);

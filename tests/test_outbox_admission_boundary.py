@@ -204,3 +204,17 @@ class OutboxAdmissionBoundary(unittest.TestCase):
         self.assertLess(body.index("pin!=&self.pin"),body.index("self.state=RelaySupervisorState::Started"))
         call = source.split("pub async fn run_supervised_relay(",1)[1].split("\n    }",1)[0]
         self.assertIn("supervisor.run(self.scope,&self.pin,stop",call)
+
+    def test_shutdown_boundary_has_no_reset_or_raw_receiver(self):
+        source = (ROOT / "probes/inbox-ack/recovery.rs").read_text(encoding="utf-8")
+        self.assertIn("pub struct RelayShutdownHandle(tokio::sync::watch::Sender<bool>);",source)
+        self.assertIn("pub struct RelayStopSignal(tokio::sync::watch::Receiver<bool>);",source)
+        handle = source.split("impl RelayShutdownHandle {",1)[1].split("\n}",1)[0]
+        self.assertIn("send_replace(true)",handle)
+        self.assertNotIn("false",handle)
+        for signature in ("pub(crate) async fn drive_relay_session",
+                          "pub async fn run_relay_session(",
+                          "pub async fn run_supervised_relay("):
+            body = source.split(signature,1)[1].split("->",1)[0]
+            self.assertIn("stop:RelayStopSignal",body)
+            self.assertNotIn("watch::Receiver",body)
