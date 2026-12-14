@@ -3,7 +3,10 @@
 The caller must serialize topology replacement against maintenance and recovery.
 A committed cursor is the deletion boundary, not a broker ACK or drain proof.
 """
+import base64
 import json
+import re
+import subprocess
 from dataclasses import dataclass
 
 from nats_events_contract import ORG_A, ORG_B
@@ -127,6 +130,134 @@ def cleanup_committed(client, fixture, org, pin, sequence):
     if advisory(client, sequence) is not None:
         raise ValueError("advisory deletion not observed")
     return "deleted"
+
+
+def mixed_cleanup_evidence(fixture, org, pin, sequence, *, review, fence, hold):
+    """Owner-only exact immutable evidence. SQL errors are fail-closed."""
+    positive_sequence(sequence)
+    if org not in DB or not isinstance(pin, (list, tuple)) or len(pin) != 3:
+        raise ValueError("invalid cleanup scope")
+    refs = (review, fence, hold)
+    if any(not isinstance(ref, str) or not re.fullmatch(r"[0-9a-f]{32}", ref)
+           or ref == "0"*32 for ref in refs):
+        raise ValueError("invalid manifest reference")
+    try:
+        raw = fixture.sql(DB[org], """SELECT identity.inspect_mixed_gap_cleanup(
+            :'org'::uuid,'identity',:'review'::uuid,:'fence'::uuid,:'hold'::uuid,
+            :'sequence'::bigint,:'events',:'exhaustion',:'durable');""",
+            variables={"org": org, "review": review, "fence": fence, "hold": hold,
+                       "sequence": str(sequence), **dict(zip(("events","exhaustion","durable"),pin))})
+        row = json.loads(raw)
+    except (ValueError, AssertionError, subprocess.CalledProcessError) as error:
+        raise ValueError("mixed cleanup evidence unavailable") from error
+    if not isinstance(row, dict):
+        raise ValueError("invalid manifest evidence")
+    generation = bounded_int(row.get("generation"), 1)
+    cursor = bounded_int(row.get("cursor"))
+    high = bounded_int(row.get("high"))
+    source_high = bounded_int(row.get("source_high"), 1, 32)
+    source = bounded_int(row.get("source_sequence"), 1, source_high)
+    sources, bodies, frames = (row.get(k) for k in ("source_sequences","advisory_frames_hex","source_frames_hex"))
+    if not cursor < sequence <= high or not 2 <= high-cursor <= 32:
+        raise ValueError("invalid mixed cleanup boundary")
+    if (not all(isinstance(v,list) for v in (sources,bodies,frames))
+            or len(sources) != high-cursor or len(bodies) != len(sources)
+            or len(frames) != source_high or sources[0] != 0
+            or any(type(n) is not int or not 0 <= n <= source_high for n in sources)):
+        raise ValueError("invalid mixed cleanup slots")
+    def hex_bytes(value, maximum, minimum=1):
+        if (not isinstance(value,str) or not minimum*2 <= len(value) <= maximum*2
+                or len(value)%2 or not re.fullmatch(r"[0-9a-f]*",value)):
+            raise ValueError("invalid manifest bytes")
+        return bytes.fromhex(value)
+    decoded_bodies = [hex_bytes(body,4096,0 if n==0 else 1) for n,body in zip(sources,bodies)]
+    decoded_frames = [hex_bytes(frame,65636,53) for frame in frames]
+    if (any(bool(body) != bool(n) for n,body in zip(sources,decoded_bodies))
+            or len(set(n for n in sources if n)) != sum(bool(n) for n in sources)
+            or sources[sequence-cursor-1] != source
+            or decoded_bodies[sequence-cursor-1] != hex_bytes(row.get("advisory_hex"),4096)
+            or decoded_frames[source-1] != hex_bytes(row.get("source_hex"),65636,53)):
+        raise ValueError("mixed cleanup slot mismatch")
+    return (generation,cursor,high,source_high,tuple(sources),tuple(decoded_bodies),tuple(decoded_frames))
+
+
+def mixed_broker_snapshot(client, org, pin, evidence):
+    """Compare every retained suffix position with its original bytes.
+    Already-absent reviewed positions are observations, not proof of deletion.
+    """
+    _,cursor,high,source_high,sources,bodies,frames = evidence
+    events, exhaustion, consumer = topology_info(client,org,pin)
+    # Enforce the same finite retention and strict source drain semantics as
+    # the scoped recorder. No earlier advisory may remain in the stream.
+    for stream in (events,exhaustion):
+        config,state = stream["config"],stream["state"]
+        if (config.get("retention")!="limits" or config.get("discard")!="new"
+                or config.get("storage")!="file" or config.get("max_age")!=0
+                or config.get("num_replicas")!=1):
+            raise ValueError("unexpected cleanup retention policy")
+        maximum = bounded_int(config.get("max_msgs"),1)
+        bounded_int(state.get("messages"),0,maximum)
+        bounded_int(state.get("bytes"),0,bounded_int(config.get("max_bytes"),1))
+    es,xs = events["state"],exhaustion["state"]
+    if (bounded_int(es.get("last_seq"))!=source_high or bounded_int(es.get("messages"))!=source_high
+            or es.get("consumer_count")!=1 or xs.get("consumer_count")!=0
+            or bounded_int(xs.get("last_seq"))!=high
+            or consumer["config"].get("deliver_policy")!="all"
+            or any(bounded_int(consumer.get(k))!=0 for k in ("num_pending","num_ack_pending","num_waiting"))
+            or bounded_int(consumer.get("delivered",{}).get("stream_seq"))!=source_high
+            or bounded_int(consumer.get("ack_floor",{}).get("stream_seq"))!=source_high):
+        raise ValueError("mixed cleanup source not drained")
+    # Compare ALL original source frames, including originally missing
+    # positions' independently reviewed source range, not a guessed mapping.
+    from nats_exhaustion import retained, validate_frame
+    for pos,frame in enumerate(frames,1):
+        subject,actual = retained(client,"EVENTS",pos,65636)
+        validate_frame(org,subject,actual)
+        if actual != frame:
+            raise ValueError("mixed cleanup source changed")
+    present = []
+    for pos,(source,body) in enumerate(zip(sources,bodies),cursor+1):
+        message = advisory(client,pos)
+        if message is None:
+            continue
+        if not source:
+            raise ValueError("originally missing position became retained")
+        try:
+            actual = base64.b64decode(message["data"],validate=True)
+        except (ValueError,KeyError,TypeError) as error:
+            raise ValueError("invalid retained advisory") from error
+        if actual != body:
+            raise ValueError("mixed cleanup advisory changed")
+        event = discover(client,org,pos)
+        if event.sequence!=source or event.frame!=frames[source-1]:
+            raise ValueError("mixed cleanup retained source changed")
+        present.append(pos)
+    if bounded_int(xs.get("messages"))!=len(present):
+        raise ValueError("mixed cleanup advisory count changed")
+    return tuple(present)
+
+
+def cleanup_mixed_gap_advisory(client, fixture, org, pin, sequence, *, review, fence, hold):
+    """Delete one originally retained, terminal-reviewed slot. Requires an
+    independently serialized maintenance/topology barrier through deletion.
+    No cursor advance, seal, automatic deletion of other slots or ACK.
+    """
+    refs = {"review":review,"fence":fence,"hold":hold}
+    evidence = mixed_cleanup_evidence(fixture,org,pin,sequence,**refs)
+    present = mixed_broker_snapshot(client,org,pin,evidence)
+    if (mixed_cleanup_evidence(fixture,org,pin,sequence,**refs)!=evidence
+            or mixed_broker_snapshot(client,org,pin,evidence)!=present):
+        raise ValueError("mixed cleanup evidence changed")
+    if sequence not in present:
+        return "already_absent"
+    result = request(client,"$JS.API.STREAM.MSG.DELETE.EXHAUSTION",{"seq":sequence},allow_missing=True)
+    if result is not None and result.get("success") is not True:
+        raise ValueError("mixed advisory deletion unconfirmed")
+    remaining = tuple(pos for pos in present if pos!=sequence)
+    if (mixed_cleanup_evidence(fixture,org,pin,sequence,**refs)!=evidence
+            or mixed_broker_snapshot(client,org,pin,evidence)!=remaining):
+        raise ValueError("mixed cleanup outcome not observed")
+    return "already_absent" if result is None else "deleted"
 
 
 @dataclass(frozen=True)

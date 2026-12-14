@@ -2461,6 +2461,68 @@ END;
 $body$;
 REVOKE ALL ON FUNCTION identity.record_mixed_gap_manifest(uuid,text,uuid,uuid,uuid,bigint,bigint,bigint,text,text,text,bigint[],text[]) FROM PUBLIC;
 
+-- One explicit cleanup observation. It revalidates the original source
+-- review under the checkpoint lock but never writes an outcome or grants
+-- an external broker fence. Caller repeats this around the broker read.
+CREATE FUNCTION identity.inspect_mixed_gap_cleanup(
+    p_org uuid,p_consumer text,p_review uuid,p_fence uuid,p_hold uuid,p_sequence bigint,
+    p_events text,p_exhaustion text,p_durable text
+) RETURNS json
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    c identity.recovery_checkpoint%ROWTYPE;
+    m identity.recovery_mixed_gap_manifest%ROWTYPE;
+    r identity.recovery_gap_review%ROWTYPE;
+    slot integer;
+    source bigint;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'cleanup observation requires read committed' USING ERRCODE='25000';
+    END IF;
+    IF p_sequence IS NULL OR p_sequence<=0 OR p_review IS NULL OR p_fence IS NULL OR p_hold IS NULL THEN
+        RAISE EXCEPTION 'invalid mixed cleanup reference' USING ERRCODE='23514';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity WHERE singleton AND organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign recovery scope' USING ERRCODE='23503';
+    END IF;
+    SELECT q.* INTO c FROM identity.recovery_checkpoint q
+        WHERE q.organization_id=p_org AND q.consumer=p_consumer FOR UPDATE;
+    IF NOT FOUND OR c.sealed OR c.admission_event IS NOT NULL OR c.maintenance_hold_id IS DISTINCT FROM p_hold
+       OR c.events_created IS DISTINCT FROM p_events OR c.exhaustion_created IS DISTINCT FROM p_exhaustion
+       OR c.consumer_created IS DISTINCT FROM p_durable
+       OR NOT identity.maintenance_openings_consistent(p_org,p_consumer,c.maintenance_hold_id)
+       OR NOT identity.replay_intents_consistent(p_org,p_consumer,c.generation)
+       OR identity.recovery_activation_pending(p_org,p_consumer,c.generation)
+       OR EXISTS (SELECT 1 FROM identity.recovery_incident i WHERE i.organization_id=p_org
+                  AND i.consumer=p_consumer AND i.generation=c.generation AND i.reason<>'gap') THEN
+        RAISE EXCEPTION 'mixed cleanup checkpoint mismatch' USING ERRCODE='55000';
+    END IF;
+    SELECT q.* INTO m FROM identity.recovery_mixed_gap_manifest q
+        WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.generation=c.generation;
+    IF NOT FOUND OR NOT identity.mixed_gap_manifest_matches(p_org,p_consumer,c.generation,p_review,p_fence,p_hold,
+        c.last_advisory,m.advisory_high) OR p_sequence<=c.last_advisory OR p_sequence>m.advisory_high THEN
+        RAISE EXCEPTION 'mixed cleanup manifest mismatch' USING ERRCODE='55000';
+    END IF;
+    slot:=(p_sequence-c.last_advisory)::integer;
+    source:=m.source_sequences[slot];
+    IF source IS NULL OR source<=0 THEN
+        RAISE EXCEPTION 'mixed cleanup requires originally retained advisory' USING ERRCODE='55000';
+    END IF;
+    SELECT q.* INTO r FROM identity.recovery_gap_review q
+        WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.review_id=p_review;
+    IF NOT FOUND OR identity.record_gap_review(p_org,p_consumer,p_review,c.generation,c.last_advisory,
+        r.observed_cursor,r.observed_high,r.advisory_high,p_events,p_exhaustion,p_durable,
+        r.event_ids,r.frames_hex,true) IS DISTINCT FROM 'duplicate' THEN
+        RAISE EXCEPTION 'mixed cleanup source review mismatch' USING ERRCODE='55000';
+    END IF;
+    RETURN json_build_object('generation',c.generation,'cursor',c.last_advisory,'high',m.advisory_high,
+        'source_high',r.source_high,'source_sequence',source,'advisory_hex',m.advisory_frames_hex[slot],
+        'source_hex',r.frames_hex[source::integer],'source_sequences',m.source_sequences,
+        'advisory_frames_hex',m.advisory_frames_hex,'source_frames_hex',r.frames_hex);
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.inspect_mixed_gap_cleanup(uuid,text,uuid,uuid,uuid,bigint,text,text,text) FROM PUBLIC;
+
 CREATE TABLE identity.recovery_gap_resolution (
     organization_id uuid NOT NULL,
     consumer text COLLATE "C" NOT NULL,
