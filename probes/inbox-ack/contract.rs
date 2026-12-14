@@ -692,6 +692,9 @@ async fn real_admitted_producer_and_uncertain_publication_reconciliation() {
     assert_eq!(recovery.inspect_pending(&repo, &owner).await.unwrap(), PendingAdmissionObservation::ExactRetainedPublication { sequence: 2 });
     assert_eq!(recovery.inspect_pending_sequence(&repo, &owner).await.unwrap(),
         recovery::PendingSequenceStatus::ExactRetainedPublication { sequence: 2, source_high: 2 });
+    assert_eq!(recovery.inspect_pending_terminal(&repo,&owner).await.unwrap(),
+        recovery::PendingTerminalObservation::Pending { position:recovery::PendingSequenceStatus::ExactRetainedPublication {
+            sequence:2,source_high:2 },terminal:repository::TerminalOutcome::Missing });
     let changed = EventEnvelope::new(second.id(), a, EventKind::new("organization-updated").unwrap(),
         EventVersion::new(1).unwrap(), 101, b"different bytes").unwrap();
     sqlx::query("UPDATE identity.recovery_checkpoint SET admission_frame=$1")
@@ -998,11 +1001,17 @@ async fn real_pending_allocated_hole() {
     let repo = InboxRepository::new(b, "identity").unwrap();
     let recovery = ScopedRecovery::new(connect(nats, "recovery-b").await, b, recovery_pin("b")).unwrap();
     let pending = event(b, 236);
+    use recovery::PendingTerminalObservation;
+    use repository::TerminalOutcome;
     if phase == "reserve" {
+        assert_eq!(recovery.inspect_pending_terminal(&repo,&owner).await.unwrap(),PendingTerminalObservation::Idle);
         assert_eq!(recovery.inspect_pending_sequence(&repo, &owner).await.unwrap(), PendingSequenceStatus::Idle);
         assert_eq!(recovery.reserve_publication(&repo, &owner, &pending).await.unwrap(), 3);
         assert_eq!(recovery.inspect_pending_sequence(&repo, &owner).await.unwrap(),
             PendingSequenceStatus::Unallocated { sequence: 3, source_high: 2 });
+        assert_eq!(recovery.inspect_pending_terminal(&repo,&owner).await.unwrap(),
+            PendingTerminalObservation::Pending { position:PendingSequenceStatus::Unallocated { sequence:3,source_high:2 },
+                terminal:TerminalOutcome::Missing });
         return;
     }
     assert_eq!(phase, "hole");
@@ -1010,6 +1019,16 @@ async fn real_pending_allocated_hole() {
         RecoveryError::Inbox(InboxError::ScopeMismatch));
     assert_eq!(recovery.inspect_pending_sequence(&repo, &owner).await.unwrap(),
         PendingSequenceStatus::AllocatedMissing { sequence: 3, source_high: 3 });
+    assert_eq!(recovery.inspect_pending_terminal(&repo,&other).await.unwrap_err(),RecoveryError::Inbox(InboxError::ScopeMismatch));
+    assert_eq!(recovery.inspect_pending_terminal(&repo,&owner).await.unwrap(),
+        PendingTerminalObservation::Pending { position:PendingSequenceStatus::AllocatedMissing { sequence:3,source_high:3 },
+            terminal:TerminalOutcome::Missing });
+    // Separately authorized fixture handler supplies durable evidence;
+    // even Applied does not establish a retained publication or cancellation.
+    repo.process(&owner,&pending.subject(),&pending.encode(),effect).await.unwrap();
+    assert_eq!(recovery.inspect_pending_terminal(&repo,&owner).await.unwrap(),
+        PendingTerminalObservation::Pending { position:PendingSequenceStatus::AllocatedMissing { sequence:3,source_high:3 },
+            terminal:TerminalOutcome::Applied });
     assert_eq!(recovery.reconcile_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Unavailable);
     assert_eq!(recovery.cancel_fenced_pending(&repo, &owner).await.unwrap_err(), RecoveryError::Unavailable);
     let retained: (i64, Vec<u8>) = sqlx::query_as("SELECT admission_sequence,admission_frame FROM identity.recovery_checkpoint")
