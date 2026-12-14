@@ -322,6 +322,14 @@ pub(crate) fn classify_relay_recovery_review(
     Ok(review)
 }
 
+/// Explicit reviewed checkpoint/sequence, not a broker fence or receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayConfirmationReference {
+    pub generation:u64,
+    pub cursor:u64,
+    pub sequence:u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayPostSessionError {
     ScopeMismatch,
@@ -331,6 +339,7 @@ pub enum RelayPostSessionError {
     Database(InboxError),
     Backlog(crate::outbox_completion::AdmissionCompletionError),
     PendingEvidence(RecoveryError),
+    ReviewMismatch,
     ObservationChanged,
 }
 
@@ -2638,6 +2647,43 @@ impl ScopedRecovery {
             return Err(RelayPostSessionError::ObservationChanged);
         }
         Ok(RelayPostSessionEvidence{database:second,pending:Some(pending)})
+    }
+
+    /// Explicit one-step ordinary confirmation, never a send or outbox
+    /// completion. Independent broker/producer fencing must be held by the
+    /// caller through commit. Held maintenance uses its own named API.
+    pub async fn reconcile_reviewed_relay_publication(&self,
+        outbox:&crate::outbox_repository::OutboxRepository,repo:&InboxRepository,pool:&PgPool,
+        supervisor:&RelaySupervisor,event:&EventEnvelope,reference:RelayConfirmationReference,
+    )->Result<u64,RelayPostSessionError> {
+        if event.scope()!=self.scope {return Err(RelayPostSessionError::ScopeMismatch);}
+        if reference.generation==0 || reference.generation>i64::MAX as u64
+            || reference.cursor>i64::MAX as u64 || reference.sequence==0 || reference.sequence>i64::MAX as u64 {
+            return Err(RelayPostSessionError::ReviewMismatch);
+        }
+        let evidence=self.inspect_relay_post_session_evidence(outbox,repo,pool,supervisor,1).await?;
+        if evidence.database.blockers.generation!=reference.generation
+            || evidence.database.blockers.cursor!=reference.cursor
+            || evidence.next_review().map_err(RelayPostSessionError::PendingEvidence)?
+                !=RelayRecoveryReview::InspectRetainedConfirmation
+            || !matches!(evidence.pending,Some(PendingTerminalObservation::Pending{
+                position:PendingSequenceStatus::ExactRetainedPublication{sequence,..},..
+            }) if sequence==reference.sequence) {
+            return Err(RelayPostSessionError::ReviewMismatch);
+        }
+        if repo.pending_admission(pool,event,self.pin.values()).await
+            .map_err(RelayPostSessionError::Database)?!=reference.sequence {
+            return Err(RelayPostSessionError::ReviewMismatch);
+        }
+        let (subject,frame)=self.retained("EVENTS",reference.sequence,65636).await
+            .map_err(RelayPostSessionError::PendingEvidence)?;
+        if subject!=event.subject() || frame!=event.encode() {
+            return Err(RelayPostSessionError::ReviewMismatch);
+        }
+        self.verify_incarnation().await.map_err(RelayPostSessionError::PendingEvidence)?;
+        repo.confirm_reviewed_admission(pool,event,reference.generation,reference.cursor,reference.sequence,self.pin.values())
+            .await.map_err(RelayPostSessionError::Database)?;
+        Ok(reference.sequence)
     }
 
     /// Run one explicitly bounded session for this scoped candidate.

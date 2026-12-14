@@ -2365,6 +2365,53 @@ impl InboxRepository {
         Ok(())
     }
 
+    /// Trusted candidate-only confirmation of a reviewed ordinary boundary.
+    /// The caller must independently fence broker/topology changes and check
+    /// exact retained bytes. Check policy under the checkpoint lock, then
+    /// reuse the existing atomic confirmation; do not broaden ordinary ACLs.
+    pub async fn confirm_reviewed_admission(
+        &self,pool:&PgPool,envelope:&EventEnvelope,generation:u64,cursor:u64,sequence:u64,pin:[&str;3],
+    )->Result<(),InboxError> {
+        let frame=envelope.encode();
+        let event=self.validate_frame(&envelope.subject(),&frame)?;
+        let generation=i64::try_from(generation).ok().filter(|n|*n>0).ok_or(InboxError::InvalidTerminalDecision)?;
+        let cursor=i64::try_from(cursor).map_err(|_|InboxError::InvalidTerminalDecision)?;
+        let sequence=i64::try_from(sequence).ok().filter(|n|*n>0).ok_or(InboxError::InvalidTerminalDecision)?;
+        let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let locked:Option<i64>=sqlx::query_scalar(
+            "SELECT generation FROM identity.recovery_checkpoint
+             WHERE organization_id=$1::uuid AND consumer=$2 FOR UPDATE",
+        ).bind(&self.organization).bind(self.consumer.as_str()).fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
+        if locked!=Some(generation) {return Err(InboxError::TerminalConflict);}
+        // Separate statement after the lock: read the current checkpoint
+        // and associated blocker records, not a pre-lock snapshot.
+        let allowed:bool=sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM identity.recovery_checkpoint c
+             WHERE c.organization_id=$1::uuid AND c.consumer=$2
+               AND c.generation=$3 AND c.last_advisory=$4
+               AND c.events_created=$5 AND c.exhaustion_created=$6 AND c.consumer_created=$7
+               AND NOT c.sealed AND c.maintenance_hold_id IS NULL
+               AND c.admission_event IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM identity.recovery_incident i
+                   WHERE i.organization_id=c.organization_id AND i.consumer=c.consumer AND i.generation=c.generation)
+               AND NOT identity.mixed_gap_manifest_present(c.organization_id,c.consumer,c.generation)
+               AND NOT identity.recovery_activation_pending(c.organization_id,c.consumer,c.generation)
+               AND identity.maintenance_openings_consistent(c.organization_id,c.consumer,c.maintenance_hold_id)
+               AND identity.replay_intents_consistent(c.organization_id,c.consumer,c.generation))",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(generation).bind(cursor)
+            .bind(pin[0]).bind(pin[1]).bind(pin[2]).fetch_one(&mut *tx).await.map_err(|_|InboxError::Storage)?;
+        if !allowed {return Err(InboxError::TerminalConflict);}
+        let result:String=sqlx::query_scalar(
+            "SELECT identity.confirm_recovery_admission($1::uuid,$2,$3::uuid,$4,$5,$6,$7,$8)",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(uuid(event.id().as_bytes()))
+            .bind(&frame).bind(sequence).bind(pin[0]).bind(pin[1]).bind(pin[2])
+            .fetch_one(&mut *tx).await.map_err(registration_error)?;
+        if result!="confirmed" {return Err(InboxError::Storage);}
+        tx.commit().await.map_err(|_|InboxError::Storage)?;
+        Ok(())
+    }
+
     /// Observe only an explicit held confirmation in the exact current
     /// generation. Ordinary confirmation is not evidence of hold attribution.
     pub async fn inspect_held_admission_confirmation(&self,pool:&PgPool,envelope:&EventEnvelope,

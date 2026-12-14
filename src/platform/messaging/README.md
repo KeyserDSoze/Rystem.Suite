@@ -3018,3 +3018,21 @@ requires review. No classification itself authorizes confirmation, release,
 cancellation, replay or a new supervisor. Existing held recovery contracts,
 independent fencing and fresh authoritative evidence remain required.
 No database, broker, clock or worker capability is added to this policy.
+
+## Explicit reviewed ordinary relay confirmation (#381)
+
+`reconcile_reviewed_relay_publication` is a one-step operation requiring a
+stopped or abandoned supervisor, the exact event and an explicit generation,
+advisory cursor and source sequence. It refreshes the post-session evidence,
+requires the retained-confirmation review classification, verifies the exact
+pending frame and retained broker bytes, then checks the pinned topology.
+The candidate repository locks the checkpoint before rechecking the reviewed
+generation/cursor/pin and all non-pending blockers. Under that same transaction
+it delegates to the existing atomic admission confirmation. It does not
+publish, complete an outbox lease, release a hold or start another session.
+A changed review fails; the caller must independently enforce the external
+broker/producer fence throughout. The ordinary and held confirmation paths
+are unchanged; held recovery still requires its named hold. The new route
+is not an idempotent restart receipt: after confirmation, use the existing
+exact finalization inspection to reconcile an uncertain commit result.
+No schema, grants or production runtime changes.
