@@ -552,6 +552,18 @@ impl ScopedRecovery {
             .await.map_err(RecoveryError::Inbox)
     }
 
+    /// Read the durable activation hold without changing it.
+    pub async fn inspect_activation_hold(&self, repo: &InboxRepository, pool: &PgPool)
+        -> Result<bool, RecoveryError>
+    {
+        if repo.consumer() != "identity" { return Err(RecoveryError::InvalidEvidence); }
+        if repo.scope() != self.scope { return Err(RecoveryError::Inbox(InboxError::ScopeMismatch)); }
+        self.verify_incarnation().await?;
+        let pending = repo.activation_pending(pool, self.pin.values()).await.map_err(RecoveryError::Inbox)?;
+        self.verify_incarnation().await?;
+        Ok(pending)
+    }
+
     /// Explicit second step after audited rotation. An operator must hold
     /// the independent fence until activation commits and release it
     /// separately. No broker ACL or publication is changed here.

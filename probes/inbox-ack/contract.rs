@@ -935,6 +935,9 @@ async fn real_maintenance_rotation() {
     // Rotation is not activation: even a fresh healthy broker must not
     // permit a reservation until the explicit activation audit commits.
     use repository::ActivationDisposition;
+    assert!(fresh.inspect_activation_hold(&repo, &owner).await.unwrap());
+    assert_eq!(fresh.inspect_activation_hold(&repo, &other).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::ScopeMismatch));
     let mut producer = ScopedProducer::new(connect(nats, "producer-a").await, a);
     assert_eq!(fresh.publish_admitted(&repo, &owner, &mut producer, &event(a, 234)).await.unwrap_err(),
         RecoveryError::Inbox(InboxError::TerminalConflict));
@@ -950,6 +953,7 @@ async fn real_maintenance_rotation() {
     let activations: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.recovery_activation")
         .fetch_one(&owner).await.unwrap();
     assert_eq!(activations, 1);
+    assert!(!fresh.inspect_activation_hold(&repo, &owner).await.unwrap());
     // Fixture operator explicitly releases its external fence only now.
     assert_eq!(fresh.publish_admitted(&repo, &owner, &mut producer, &event(a, 234)).await.unwrap(), 1);
 }

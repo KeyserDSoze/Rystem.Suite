@@ -241,6 +241,22 @@ class AdmissionStatus:
     capacity: CapacitySnapshot
     incident_latched: bool
     admission_allowed: bool
+    activation_pending: bool = False
+
+
+def activation_pending(fixture, org, pin):
+    checkpoint(fixture, org, pin)
+    raw = fixture.sql(DB[org], """SELECT identity.recovery_activation_pending(
+        c.organization_id,c.consumer,c.generation)
+        FROM identity.recovery_checkpoint c
+        JOIN r_suite.organization_identity m ON m.singleton AND m.organization_id=c.organization_id
+        WHERE c.consumer='identity' AND NOT c.sealed
+          AND c.events_created=:'events' AND c.exhaustion_created=:'exhaustion'
+          AND c.consumer_created=:'durable';""",
+        variables=dict(zip(("events", "exhaustion", "durable"), pin)))
+    if raw not in ("t", "f"):
+        raise ValueError("activation hold unavailable")
+    return raw == "t"
 
 
 def admission_status(client, fixture, org, pin):
@@ -250,5 +266,6 @@ def admission_status(client, fixture, org, pin):
     # A new saturation between snapshots must not be reported as allowed.
     if capacity.saturated:
         reasons = observe_incident(client, fixture, org, pin)
-        return AdmissionStatus(capacity, bool(reasons), False)
-    return AdmissionStatus(capacity, bool(reasons), capacity.admission_allowed and not reasons)
+    held = activation_pending(fixture, org, pin)
+    return AdmissionStatus(capacity, bool(reasons),
+                           capacity.admission_allowed and not reasons and not held, held)

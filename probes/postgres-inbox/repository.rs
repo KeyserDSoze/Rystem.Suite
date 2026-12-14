@@ -597,6 +597,25 @@ impl InboxRepository {
         })
     }
 
+    /// Scoped database-only observation; the reservation routine rechecks
+    /// the hold under its checkpoint lock. A false result is not admission.
+    pub async fn activation_pending(&self, pool: &PgPool, pin: [&str;3])
+        -> Result<bool, InboxError>
+    {
+        let mut tx = pool.begin().await.map_err(|_| InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let pending: bool = sqlx::query_scalar(
+            "SELECT identity.recovery_activation_pending(c.organization_id,c.consumer,c.generation)
+             FROM identity.recovery_checkpoint c
+             WHERE c.organization_id=$1::uuid AND c.consumer=$2 AND NOT c.sealed
+               AND c.events_created=$3 AND c.exhaustion_created=$4 AND c.consumer_created=$5",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(pin[0]).bind(pin[1]).bind(pin[2])
+            .fetch_optional(&mut *tx).await.map_err(|_| InboxError::Storage)?
+            .ok_or(InboxError::TerminalConflict)?;
+        tx.commit().await.map_err(|_| InboxError::Storage)?;
+        Ok(pending)
+    }
+
     /// Trusted operator independently verifies a fresh empty broker while
     /// retaining the external fence. Only the DB admission hold is lifted.
     pub async fn activate_rotated_generation(&self, pool: &PgPool,
