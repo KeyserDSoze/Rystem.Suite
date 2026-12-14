@@ -2518,3 +2518,9 @@ reviewed occupant. A committed explicit cancellation can be observed again
 without contacting NATS, including without replay intent. Ordinary
 cancellation is not retroactively attributed; no missing-evidence cancellation
 or implicit retry/release is authorized.
+
+The independent four-process cancellation fixture exercises empty reservation
+refusal, conflicting publisher, exact reviewed cancellation, and recovery
+after replacement of the original stream. Wrong hold and same-ID altered
+occupant are denied; exactly one cancellation and attribution, zero
+confirmations/intents/effects, and the still-active hold are checked.

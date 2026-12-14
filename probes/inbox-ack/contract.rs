@@ -1349,6 +1349,70 @@ async fn real_gap_review_complete_and_missing_source() {
 
 
 #[tokio::test]
+async fn real_held_cancellation_without_intent() {
+    use recovery::{ScopedRecovery,RecoveryError,PendingReplayCommand,HeldPendingAction,ReplayRecoveryStatus};
+    use repository::{MaintenanceHoldCommand,MaintenanceDisposition,ReplayIntentStatus};
+    let phase=std::env::var("RSUITE_HELD_CANCELLATION_PHASE").unwrap();
+    let nats=std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
+    let pg=std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
+    let a=scope(2);
+    let owner=pool(pg,"held_cancellation_a").await;
+    let repo=InboxRepository::new(a,"identity").unwrap();
+    let recovery=ScopedRecovery::new(connect(nats,"recovery-a").await,a,recovery_pin("a")).unwrap();
+    let raw:Vec<String>=serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_A").unwrap()).unwrap();
+    let pin=[&raw[0][..],&raw[1][..],&raw[2][..]];
+    let pending=event(a,238);
+    let occupied=event(a,237);
+    let altered=EventEnvelope::new(occupied.id(),a,EventKind::new("organization-updated").unwrap(),
+        EventVersion::new(1).unwrap(),101,b"changed-occupant").unwrap();
+    let hold=MaintenanceHoldCommand{hold_id:[239;16],generation:1};
+    let command=PendingReplayCommand{hold,sequence:1,event_id:[238;16]};
+    let wrong=PendingReplayCommand{hold:MaintenanceHoldCommand{hold_id:[240;16],..hold},..command};
+    match phase.as_str() {
+        "reserved"=>{
+            assert_eq!(recovery.reserve_publication(&repo,&owner,&pending).await.unwrap(),1);
+            assert_eq!(recovery.open_maintenance_hold(&repo,&owner,hold).await.unwrap(),MaintenanceDisposition::Held);
+            assert_eq!(recovery.inspect_held_pending_plan(&repo,&owner,&pending,command).await.unwrap(),HeldPendingAction::FirstReplayReview);
+            assert_eq!(recovery.cancel_held_pending(&repo,&owner,&pending,command,&occupied).await.unwrap_err(),RecoveryError::InvalidEvidence);
+        }
+        "occupied"=>{
+            // Deliberate conflicting publisher outside the trusted admission
+            // boundary. Supervisor fences it before the recovery process.
+            let mut producer=ScopedProducer::new(connect(nats,"producer-a").await,a);
+            assert_eq!(producer.publish_expected(&occupied,1).await.unwrap().sequence(),1);
+            assert!(producer.publish_expected(&pending,1).await.is_err());
+        }
+        "cancel"=>{
+            assert_eq!(repo.inspect_replay_status(&owner,&pending,hold,1,pin).await.unwrap(),ReplayIntentStatus::Absent);
+            assert_eq!(recovery.inspect_held_pending_plan(&repo,&owner,&pending,command).await.unwrap(),HeldPendingAction::DistinctOccupantReviewRequired);
+            assert!(recovery.cancel_held_pending(&repo,&owner,&pending,wrong,&occupied).await.is_err());
+            assert_eq!(recovery.cancel_held_pending(&repo,&owner,&pending,command,&altered).await.unwrap_err(),RecoveryError::InvalidEvidence);
+            assert!(!repo.inspect_held_admission_cancellation(&owner,&pending,hold,1,&occupied,pin).await.unwrap());
+            assert_eq!(recovery.cancel_held_pending(&repo,&owner,&pending,command,&occupied).await.unwrap(),1);
+            assert_eq!(recovery.inspect_held_pending_plan(&repo,&owner,&pending,command).await.unwrap(),HeldPendingAction::Cancelled);
+            assert!(repo.inspect_held_admission_cancellation(&owner,&pending,hold,1,&occupied,pin).await.unwrap());
+        }
+        "finalized"=>{
+            assert_eq!(recovery.inspect_drain().await.unwrap_err(),RecoveryError::IncarnationMismatch);
+            assert_eq!(recovery.inspect_interrupted_replay(&repo,&owner,&pending,command).await.unwrap(),ReplayRecoveryStatus::NoIntent);
+            assert_eq!(recovery.inspect_held_pending_plan(&repo,&owner,&pending,command).await.unwrap(),HeldPendingAction::Cancelled);
+            assert_eq!(recovery.cancel_held_pending(&repo,&owner,&pending,command,&occupied).await.unwrap(),1);
+            assert_eq!(recovery.cancel_held_pending(&repo,&owner,&pending,command,&altered).await.unwrap_err(),RecoveryError::Inbox(InboxError::Collision));
+            assert!(recovery.cancel_held_pending(&repo,&owner,&pending,wrong,&occupied).await.is_err());
+            assert!(recovery.confirm_held_pending(&repo,&owner,&pending,command).await.is_err());
+            assert!(repo.inspect_admission_blockers(&owner,pin).await.unwrap().maintenance_held);
+            let counts:(i64,i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM identity.pending_replay_intent),
+                (SELECT count(*) FROM identity.admission_confirmation),
+                (SELECT count(*) FROM identity.admission_cancellation),
+                (SELECT count(*) FROM identity.held_admission_cancellation)").fetch_one(&owner).await.unwrap();
+            assert_eq!(counts,(0,0,1,1));
+            assert_eq!(state(&owner).await,(0,0));
+        }
+        _=>panic!("unknown held cancellation fixture phase"),
+    }
+}
+
+#[tokio::test]
 async fn real_held_confirmation_without_intent() {
     use recovery::{ScopedRecovery,RecoveryError,PendingReplayCommand,HeldPendingAction,ReplayRecoveryStatus};
     use repository::{MaintenanceHoldCommand,MaintenanceDisposition,ReplayIntentStatus};
