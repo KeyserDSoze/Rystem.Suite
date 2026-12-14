@@ -646,6 +646,18 @@ def admitted_producer_contract(port, fixture, pg_port, workspace, command, suffi
                                 "RSUITE_FRESH_PIN_A": json.dumps(fresh),
                                 "RSUITE_ROTATION_PHASE": phase,
                                 "RSUITE_NATS_FIXTURE_PORT": str(port), "RSUITE_INBOX_FIXTURE_PORT": pg_port})
+        # Final isolated fault: replace the now-activated source without
+        # altering its durable database pin or activation receipt.
+        with connection(port, "admin-a", "fixture-admin-a") as admin:
+            assert admin.api("STREAM.DELETE")["success"]
+            create_stream(admin, org)
+            create_consumer(admin, org)
+            assert admin.api("STREAM.INFO")["created"] != fresh[0]
+        subprocess.run([*command, "real_saturation_activation_after_broker_loss"],
+                       cwd=workspace, check=True, timeout=120,
+                       env={**os.environ, "RSUITE_RECOVERY_PIN_A": json.dumps(pin),
+                            "RSUITE_FRESH_PIN_A": json.dumps(fresh),
+                            "RSUITE_NATS_FIXTURE_PORT": str(port), "RSUITE_INBOX_FIXTURE_PORT": pg_port})
 
 
 def interrupted_replay_contract(port, fixture, pg_port, workspace, command):

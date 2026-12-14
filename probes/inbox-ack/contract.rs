@@ -1515,13 +1515,74 @@ async fn real_gap_suffix_observation() {
     ]};
     assert_eq!(recovery.inspect_gap_suffix(&repo,&owner).await.unwrap(),expected);
     assert_eq!(recovery.inspect_gap_suffix(&repo,&owner).await.unwrap(),expected);
+    let retained=if phase=="retained" {1} else {0};
+    assert!(expected.validate(retained,2).is_ok());
+    let mut invalid=expected.clone();
+    invalid.entries[1]=GapSuffixEntry::Retained { advisory_sequence:2,source_sequence:3,event_id:[248;16] };
+    assert!(invalid.validate(2,2).is_err());
+    invalid.entries=vec![GapSuffixEntry::Missing{advisory_sequence:1},
+        GapSuffixEntry::Retained{advisory_sequence:2,source_sequence:1,event_id:[248;16]},
+        GapSuffixEntry::Retained{advisory_sequence:3,source_sequence:1,event_id:[248;16]}];
+    invalid.high=3;
+    assert!(invalid.validate(2,2).is_err());
+    invalid.entries[2]=GapSuffixEntry::Retained{advisory_sequence:3,source_sequence:2,event_id:[248;16]};
+    assert!(invalid.validate(2,2).is_err());
+    invalid.entries[2]=GapSuffixEntry::Retained{advisory_sequence:3,source_sequence:2,event_id:[249;16]};
+    assert!(invalid.validate(1,2).is_err());
+    assert!(invalid.validate(2,2).is_ok());
+    invalid.high=33;
+    assert!(invalid.validate(2,2).is_err());
     assert_eq!(recovery.inspect_gap_suffix(&repo,&other).await.unwrap_err(),RecoveryError::Inbox(InboxError::ScopeMismatch));
     let stale=ScopedRecovery::new(connect(nats,"recovery-b").await,b,
         Incarnation::new("2026-01-01T00:00:00Z","2026-01-01T00:00:01Z","2026-01-01T00:00:02Z").unwrap()).unwrap();
     assert_eq!(stale.inspect_gap_suffix(&repo,&owner).await.unwrap_err(),RecoveryError::IncarnationMismatch);
+    use repository::{GapSealCommand,MaintenanceHoldCommand,ReviewDisposition};
+    use recovery::{GapRetirementCommand,GapRetirementReadiness};
+    let hold=MaintenanceHoldCommand{hold_id:[249;16],generation:1};
+    let review_id=[250;16];
+    if phase=="retained" {
+        for (number,payload) in [(247,b"suffix-first".as_slice()),(248,b"suffix-second".as_slice())] {
+            let frame=EventEnvelope::new(EventId::new([number;16]).unwrap(),b,
+                EventKind::new("organization-updated").unwrap(),EventVersion::new(1).unwrap(),1_700_000_000,payload).unwrap();
+            repo.process(&owner,&frame.subject(),&frame.encode(),effect).await.unwrap();
+        }
+        recovery.open_maintenance_hold(&repo,&owner,hold).await.unwrap();
+        assert_eq!(recovery.record_gap_review(&repo,&owner,review_id).await.unwrap(),ReviewDisposition::Recorded);
+    }
+    assert_eq!(recovery.inspect_gap_retirement(&repo,&owner,GapRetirementCommand{hold,review_id}).await.unwrap(),
+        GapRetirementReadiness::BrokerNotDrained);
+    assert_eq!(recovery.resolve_reviewed_gap(&repo,&owner,GapSealCommand{hold,review_id,fence_id:[251;16],cursor:0}).await.unwrap_err(),
+        RecoveryError::InvalidEvidence);
     let counts:(i64,i64,i64)=sqlx::query_as("SELECT last_advisory,(SELECT count(*) FROM identity.recovery_journal),
         (SELECT count(*) FROM identity.recovery_gap_resolution) FROM identity.recovery_checkpoint")
         .fetch_one(&owner).await.unwrap();
     assert_eq!(counts,(0,0,0));
-    assert_eq!(state(&owner).await,(0,0));
+    assert_eq!(state(&owner).await,(2,2));
+}
+
+
+#[tokio::test]
+async fn real_saturation_activation_after_broker_loss() {
+    use recovery::{ScopedRecovery,RecoveryError,Incarnation,RotationRecovery};
+    use repository::{ReviewedRotation,RotationRecoveryStatus,SaturationResolutionCommand,ActivationDisposition};
+    let nats=std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
+    let pg=std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
+    let a=scope(2);
+    let owner=pool(pg,"admission_a").await;
+    let repo=InboxRepository::new(a,"identity").unwrap();
+    let old=ScopedRecovery::new(connect(nats,"recovery-a").await,a,recovery_pin("a")).unwrap();
+    let raw:Vec<String>=serde_json::from_str(&std::env::var("RSUITE_FRESH_PIN_A").unwrap()).unwrap();
+    let fresh=ScopedRecovery::new(connect(nats,"recovery-a").await,a,Incarnation::new(&raw[0],&raw[1],&raw[2]).unwrap()).unwrap();
+    let command=SaturationResolutionCommand{review_id:[231;16],fence_id:[232;16],generation:1,cursor:0};
+    assert_eq!(fresh.inspect_drain().await.unwrap_err(),RecoveryError::IncarnationMismatch);
+    assert_eq!(fresh.activate_rotated_generation(&repo,&owner,command).await.unwrap(),ActivationDisposition::Duplicate);
+    assert_eq!(fresh.activate_rotated_generation(&repo,&owner,SaturationResolutionCommand{fence_id:[233;16],..command}).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::Collision));
+    assert_eq!(fresh.activate_rotated_generation(&repo,&owner,SaturationResolutionCommand{cursor:1,..command}).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::TerminalConflict));
+    assert!(matches!(old.recover_reviewed_rotation(&fresh,&repo,&owner,ReviewedRotation::Saturation(command)).await.unwrap(),
+        RotationRecovery::AlreadyCommitted(RotationRecoveryStatus::Activated)));
+    let counts:(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM identity.recovery_activation),
+        (SELECT count(*) FROM identity.recovery_retired)").fetch_one(&owner).await.unwrap();
+    assert_eq!(counts,(1,1));
 }
