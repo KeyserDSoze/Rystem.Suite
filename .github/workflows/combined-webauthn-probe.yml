@@ -1,26 +1,9 @@
 name: Combined PostgreSQL WebAuthn proof
 on:
-  workflow_dispatch:
   push:
-    branches: [main]
-    paths:
-      - '.github/workflows/combined-webauthn-probe.yml'
-      - 'scripts/probe_combined_webauthn.py'
-      - 'scripts/probe_serde_with_chrono.py'
-      - 'scripts/probe_serde_yank.py'
-      - 'tests/test_serde_yank_probe.py'
-      - 'tests/test_serde_with_chrono_probe.py'
-      - 'scripts/probe_postgres_workspace.py'
-      - 'scripts/probe_postgres_only.py'
-      - 'scripts/probe_webauthn.py'
-      - 'scripts/check_postgres_graph.py'
-      - 'scripts/audit_postgres_workspace.py'
-      - 'tests/test_combined_webauthn_probe.py'
-      - 'probes/postgres-only/**'
-      - 'Cargo.lock'
-      - 'Cargo.toml'
-      - 'src/**/Cargo.toml'
-      - 'rust-toolchain.toml'
+    tags:
+      - 'test-all-*'
+      - 'test-combined-webauthn-*'
 permissions:
   contents: read
 jobs:

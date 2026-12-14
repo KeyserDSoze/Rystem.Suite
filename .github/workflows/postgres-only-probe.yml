@@ -1,16 +1,9 @@
 name: PostgreSQL-only dependency proof
 on:
-  workflow_dispatch:
   push:
-    branches: [main]
-    paths:
-      - '.github/workflows/postgres-only-probe.yml'
-      - 'probes/postgres-only/**'
-      - 'scripts/probe_postgres_only.py'
-      - 'tests/test_postgres_only_probe.py'
-      - 'src/platform/postgres/migrations/**'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
+    tags:
+      - 'test-all-*'
+      - 'test-postgres-only-*'
 permissions:
   contents: read
 jobs:

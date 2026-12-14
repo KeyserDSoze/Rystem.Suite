@@ -1,8 +1,9 @@
 name: CI
 on:
   push:
-    branches: [main]
-  workflow_dispatch:
+    tags:
+      - 'test-all-*'
+      - 'test-ci-*'
 permissions:
   contents: read
 jobs:

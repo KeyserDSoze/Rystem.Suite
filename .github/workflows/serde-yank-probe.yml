@@ -1,21 +1,9 @@
 name: Serde yank remediation candidate
 on:
-  workflow_dispatch:
   push:
-    branches: [main]
-    paths:
-      - '.github/workflows/serde-yank-probe.yml'
-      - 'scripts/probe_serde_yank.py'
-      - 'scripts/probe_postgres_workspace.py'
-      - 'scripts/probe_postgres_only.py'
-      - 'scripts/probe_webauthn.py'
-      - 'scripts/audit_postgres_workspace.py'
-      - 'tests/test_serde_yank_probe.py'
-      - 'probes/postgres-only/**'
-      - 'Cargo.lock'
-      - 'Cargo.toml'
-      - 'rust-toolchain.toml'
-      - 'src/**'
+    tags:
+      - 'test-all-*'
+      - 'test-serde-*'
 permissions:
   contents: read
 jobs:

@@ -2,13 +2,69 @@
 
 Follow [RystemDatabase](https://github.com/KeyserDSoze/RystemDatabase/blob/main/docs/DEVELOPMENT.md).
 1. Open a feature issue with observable behavior, dependencies, RED tests and GREEN criteria.
-2. RED: commit/run failing contract test first; record command and evidence in issue. Never release a red SHA.
+2. RED: write/commit failing contract tests first; run locally or on an explicit test tag when verification is requested, and record command and evidence in issue. Never release a red SHA.
 3. GREEN: minimal implementation and full affected checks.
 4. REFACTOR: preserve tests, update ADR/docs, add security and failure-mode regressions.
-5. Close only after final main SHA passes GitHub CI; record SHA and evidence.
+5. Close only after the final verified main SHA passes all required GitHub CI checks on explicit test tags; record SHA, tags and evidence.
 
 Domain unit tests must not use a network or DB; application tests use fakes; integration tests use real PostgreSQL/NATS/S3/Valkey with isolated fixtures. Add API contracts, authorization negatives, migration/restore/restart tests, UI accessibility/i18n/theme tests, and end-to-end flows. Use deterministic data; never log tokens, mail content or secrets.
 Commit lockfiles, pin CI actions by SHA, scan dependencies and images, publish SBOMs; release only green immutable builds.
+
+## Explicit GitHub Actions test checkpoints (#353)
+
+Normal pushes to `main` do not start any GitHub Actions workflow.
+All eight workflows run only on a push of a matching test tag; there is
+no branch/path trigger, pull-request trigger, schedule or manual dispatch.
+The jobs, exact-lock security gates and artifact checks are unchanged.
+
+Use one unique immutable tag per verification checkpoint, targeting the
+exact commit on `main` that should be verified. For example:
+
+```sh
+git fetch origin main
+git tag test-ci-20261214-01 origin/main
+git push origin refs/tags/test-ci-20261214-01
+```
+
+| Tag pattern | Workflow |
+| --- | --- |
+| `test-all-*` | All eight workflows |
+| `test-ci-*` | `ci.yml` |
+| `test-combined-nats-*` | `combined-nats-probe.yml` |
+| `test-combined-webauthn-*` | `combined-webauthn-probe.yml` |
+| `test-nats-*` | `nats-probe.yml` |
+| `test-postgres-only-*` | `postgres-only-probe.yml` |
+| `test-postgres-workspace-*` | `postgres-workspace-probe.yml` |
+| `test-serde-*` | `serde-yank-probe.yml` |
+| `test-webauthn-*` | `webauthn-probe.yml` |
+
+Push a single explicit tag at a time. Never move or reuse a verification
+tag, and do not use release tags to trigger tests. The `test-all-*` tag
+is the full verification checkpoint; targeted tags only run the selected
+workflow. A successful targeted run is not proof that other required
+checks passed. Record the tested commit SHA, tag, workflow run links and
+results in the issue. Close only when all required checks are green on
+the exact verified SHA; later changes require a fresh verification.
+A normal development commit is not a release or CI approval.
+
+Changing triggers does not cancel runs that are already queued or
+running. An authorized maintainer can cancel them in the Actions UI or
+with GitHub CLI (run before starting new intentional test tags):
+
+```sh
+repo=KeyserDSoze/Rystem.Suite
+for status in queued in_progress waiting requested pending; do
+  gh run list --repo "$repo" --status "$status" --limit 1000 \
+    --json databaseId --jq '.[].databaseId' |
+  while IFS= read -r run; do
+    [ -n "$run" ] && gh run cancel "$run" --repo "$repo"
+  done
+done
+```
+
+Recheck the Actions run list for remaining active executions; cancellation
+requires Actions write permission. Keep workflows enabled for future
+matching tag pushes.
 
 ## Current development checks
 ```sh

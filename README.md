@@ -13,7 +13,7 @@ curl http://127.0.0.1:8080/healthz
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Brand](docs/BRAND.md)
-- [Development / TDD](docs/DEVELOPMENT.md)
+- [Development / TDD and explicit CI test tags](docs/DEVELOPMENT.md)
 - [Roadmap](docs/ROADMAP.md)
 - [Infrastructure](infra/README.md)
 - [Local infrastructure — Docker Compose](docker/README.md)

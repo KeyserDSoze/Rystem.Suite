@@ -1,23 +1,9 @@
 name: PostgreSQL-only workspace candidate
 on:
-  workflow_dispatch:
   push:
-    branches: [main]
-    paths:
-      - '.github/workflows/postgres-workspace-probe.yml'
-      - 'scripts/probe_postgres_workspace.py'
-      - 'scripts/probe_postgres_only.py'
-      - 'scripts/probe_webauthn.py'
-      - 'scripts/audit_postgres_workspace.py'
-      - 'scripts/test_postgres_workspace_ledger.sh'
-      - 'tests/test_postgres_workspace_audit.py'
-      - 'tests/test_postgres_workspace_license.py'
-      - 'tests/test_postgres_workspace_probe.py'
-      - 'probes/postgres-only/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
-      - 'src/**'
+    tags:
+      - 'test-all-*'
+      - 'test-postgres-workspace-*'
 permissions:
   contents: read
 jobs:

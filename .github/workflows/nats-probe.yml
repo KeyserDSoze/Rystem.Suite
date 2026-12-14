@@ -1,19 +1,9 @@
 name: NATS client dependency candidate
 on:
-  workflow_dispatch:
   push:
-    branches: [main]
-    paths:
-      - '.github/workflows/nats-probe.yml'
-      - 'scripts/probe_nats.py'
-      - 'scripts/probe_webauthn.py'
-      - 'scripts/audit_postgres_workspace.py'
-      - 'tests/test_nats_probe.py'
-      - 'Cargo.lock'
-      - 'Cargo.toml'
-      - 'src/**/Cargo.toml'
-      - 'src/platform/messaging/**'
-      - 'rust-toolchain.toml'
+    tags:
+      - 'test-all-*'
+      - 'test-nats-*'
 permissions:
   contents: read
 jobs:
