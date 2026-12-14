@@ -1058,7 +1058,9 @@ async fn real_gap_review_complete_and_missing_source() {
             ReviewDisposition::Duplicate);
         let raw: Vec<String> = serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_B").unwrap()).unwrap();
         let pin = [&raw[0][..], &raw[1][..], &raw[2][..]];
-        let first: Vec<u8> = sqlx::query_scalar("SELECT frame FROM identity.event_quarantine WHERE consumer='identity' AND stream_sequence=1")
+        // Tenant B's first exhausted event had already committed its
+        // domain effect before recovery, so its original receipt is Applied.
+        let first: Vec<u8> = sqlx::query_scalar("SELECT frame FROM identity.recovery_journal WHERE consumer='identity' AND stream_sequence=1")
             .fetch_one(&owner).await.unwrap();
         assert_eq!(repo.record_gap_review(&owner, review_id, &snapshot, 2, &[first], pin).await.unwrap_err(),
             InboxError::Collision);
@@ -1072,7 +1074,7 @@ async fn real_gap_review_complete_and_missing_source() {
     let audit: (i64,i64,i64,i64,Vec<String>) = sqlx::query_as(
         "SELECT generation,missing_advisory,advisory_high,source_high,outcomes FROM identity.recovery_gap_review")
         .fetch_one(&owner).await.unwrap();
-    assert_eq!(audit, (1,2,2,2,vec!["quarantined".to_owned(),"applied".to_owned()]));
+    assert_eq!(audit, (1,2,2,2,vec!["applied".to_owned(),"applied".to_owned()]));
     for operation in ["UPDATE identity.recovery_gap_review SET advisory_high=advisory_high",
         "DELETE FROM identity.recovery_gap_review", "TRUNCATE identity.recovery_gap_review"] {
         assert!(sqlx::query(operation).execute(&owner).await.is_err());
