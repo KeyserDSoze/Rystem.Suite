@@ -423,3 +423,46 @@ async fn real_resolution_receipt_inspection_after_commit_and_rotation() {
         .fetch_one(&owner).await.unwrap();
     assert_eq!(count, 1);
 }
+
+
+#[tokio::test]
+async fn real_retired_admission_finalization_receipts() {
+    use repository::RetiredAdmission;
+    let port = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
+    let owner = pool(port,"outbox_a","outbox_fixture_owner","fixture-outbox-owner").await;
+    let other = pool(port,"outbox_b","outbox_fixture_owner","fixture-outbox-owner").await;
+    let a=scope(2,Application::Identity);
+    let repo=InboxRepository::new(a,"retired-admission-projection").unwrap();
+    let old=["2026-09-01T00:00:00Z","2026-09-01T00:00:01Z","2026-09-01T00:00:02Z"];
+    let fresh=["2026-10-01T00:00:00Z","2026-10-01T00:00:01Z","2026-10-01T00:00:02Z"];
+    sqlx::query("INSERT INTO identity.recovery_checkpoint(organization_id,consumer,events_created,exhaustion_created,consumer_created)
+        SELECT organization_id,'retired-admission-projection',$1,$2,$3 FROM r_suite.organization_identity")
+        .bind(old[0]).bind(old[1]).bind(old[2]).execute(&owner).await.unwrap();
+    let first=event(a,243,b"confirmed");
+    let pending=event(a,244,b"cancelled");
+    let occupant=event(a,245,b"occupant");
+    assert_eq!(repo.reserve_admission(&owner,&first,0,0,0,2,8,old).await.unwrap(),1);
+    repo.confirm_admission(&owner,&first,1,old).await.unwrap();
+    assert_eq!(repo.reserve_admission(&owner,&pending,0,1,1,1,8,old).await.unwrap(),2);
+    repo.cancel_fenced_admission(&owner,&pending,2,&occupant,old).await.unwrap();
+    assert_eq!(repo.inspect_retired_admission(&owner,&first,1,1,old).await.unwrap_err(),InboxError::TerminalConflict);
+    sqlx::query("SELECT identity.seal_recovery_checkpoint(organization_id,'retired-admission-projection',0,$1,$2,$3)
+        FROM r_suite.organization_identity").bind(old[0]).bind(old[1]).bind(old[2]).execute(&owner).await.unwrap();
+    sqlx::query("SELECT identity.rotate_recovery_checkpoint(organization_id,'retired-admission-projection',0,$1,$2,$3,$4,$5,$6)
+        FROM r_suite.organization_identity").bind(old[0]).bind(old[1]).bind(old[2])
+        .bind(fresh[0]).bind(fresh[1]).bind(fresh[2]).execute(&owner).await.unwrap();
+    assert!(matches!(repo.inspect_retired_admission(&owner,&first,1,1,old).await.unwrap(),RetiredAdmission::Confirmed));
+    match repo.inspect_retired_admission(&owner,&pending,1,2,old).await.unwrap() {
+        RetiredAdmission::Cancelled(receipt)=>assert_eq!(receipt.occupant().encode(),occupant.encode()),
+        _=>panic!("expected cancellation evidence"),
+    }
+    assert!(matches!(repo.inspect_retired_admission(&owner,&first,1,3,old).await.unwrap(),RetiredAdmission::NoReceipt));
+    assert_eq!(repo.inspect_retired_admission(&other,&first,1,1,old).await.unwrap_err(),InboxError::ScopeMismatch);
+    assert_eq!(repo.inspect_retired_admission(&owner,&first,1,1,fresh).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.inspect_retired_admission(&owner,&first,2,1,fresh).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.inspect_retired_admission(&owner,&pending,1,1,old).await.unwrap_err(),InboxError::Collision);
+    assert_eq!(repo.inspect_retired_admission(&owner,&first,0,1,old).await.unwrap_err(),InboxError::InvalidTerminalDecision);
+    let floor:i64=sqlx::query_scalar("SELECT admission_floor FROM identity.recovery_retired WHERE consumer='retired-admission-projection'")
+        .fetch_one(&owner).await.unwrap();
+    assert_eq!(floor,2);
+}
