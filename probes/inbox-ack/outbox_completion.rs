@@ -18,14 +18,31 @@ pub enum AdmissionCompletionError {
 pub async fn complete_confirmed_admission(
     pool: &PgPool, claim: &ClaimedEvent, generation: u64, sequence: u64, pin: [&str; 3],
 ) -> Result<(), AdmissionCompletionError> {
+    complete_at(pool, claim, generation, sequence, pin, false).await
+}
+
+/// Historical evidence must name a fully retired generation explicitly.
+pub async fn complete_retired_confirmed_admission(
+    pool: &PgPool, claim: &ClaimedEvent, generation: u64, sequence: u64, pin: [&str; 3],
+) -> Result<(), AdmissionCompletionError> {
+    complete_at(pool, claim, generation, sequence, pin, true).await
+}
+
+async fn complete_at(
+    pool: &PgPool, claim: &ClaimedEvent, generation: u64, sequence: u64, pin: [&str; 3],
+    retired: bool,
+) -> Result<(), AdmissionCompletionError> {
     let bounded = |value: u64| i64::try_from(value).ok().filter(|n| *n > 0)
         .ok_or(AdmissionCompletionError::InvalidReference);
     let generation = bounded(generation)?;
     let sequence = bounded(sequence)?;
     let event = claim.envelope();
-    let changed: bool = sqlx::query_scalar(
-        "SELECT identity.complete_outbox_from_confirmed_admission($1::uuid,$2::uuid,$3,$4,$5,$6,$7,$8,$9)",
-    )
+    let statement = if retired {
+        "SELECT identity.complete_outbox_from_retired_admission($1::uuid,$2::uuid,$3,$4,$5,$6,$7,$8,$9)"
+    } else {
+        "SELECT identity.complete_outbox_from_confirmed_admission($1::uuid,$2::uuid,$3,$4,$5,$6,$7,$8,$9)"
+    };
+    let changed: bool = sqlx::query_scalar(statement)
     .bind(uuid(event.scope().organization().as_bytes()))
     .bind(uuid(event.id().as_bytes()))
     .bind(event.encode())

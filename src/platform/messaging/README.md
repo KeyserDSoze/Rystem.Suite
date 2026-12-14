@@ -2663,3 +2663,15 @@ or infer publication from a terminal handler receipt. Separate fixture
 processes exercise a committed domain enqueue, admitted send, lease loss,
 reclaim and completion without another publication. Retired-generation
 authority and production enrollment are explicitly out of scope.
+
+## Outbox completion from retired admission evidence (#351)
+
+The shared checkpoint-locked completion routine now has separate current
+and retired entry points. The historical branch requires an older,
+fully retired generation with exact original topology pin and durable
+admission floor; the original confirmation and cancellation exclusion
+are verified before the fenced outbox transition. It does not interpret
+the replacement broker as evidence and never changes the successor
+checkpoint. The combined fixture adds a second committed event, actual
+drain, broker replacement, rotation, lease reclaim and historical
+completion with the new broker remaining empty. No production grant.
