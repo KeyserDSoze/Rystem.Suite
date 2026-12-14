@@ -2038,3 +2038,40 @@ pin; an existing intent must fall within the preserved source floor.
 The referenced maintenance opening must match its own current or retired
 generation boundary. A historical receipt remains evidence of intent only,
 never a current reservation, confirmed publication or permission to replay.
+
+
+## Audited single-gap seal, rotation and activation (#286–289)
+
+A trusted operator may resolve only the reviewed single allocated missing
+advisory with no retained suffix, under the exact durable maintenance hold
+and an independently established producer/consumer/topology barrier.
+ScopedRecovery::resolve_reviewed_gap requires repeated existing-only gap
+review and conservative drain readiness. The owner SQL transaction locks
+the checkpoint, revalidates the existing exact terminal evidence under
+the event-key locks, records a separate immutable gap resolution receipt,
+removes only the gap latch and seals. The cursor and journal remain at the
+last genuinely processed advisory; no synthetic advisory, inferred lost
+event identity or cursor advancement occurs. Failure rolls back the seal,
+receipt and latch removal.
+
+The gap resolution receipt binds the review, fence reference, hold,
+original generation/cursor, missing position and bounded source high.
+Rotation preserves the original cursor in the retired generation and
+requires the same active hold and valid gap audit. Gap activation has its
+own immutable receipt; the shared activation-pending predicate refuses
+admission and maintenance release until exact gap activation commits.
+Saturation activation cannot substitute for gap activation.
+
+The typed repository exposes separate current/retired gap resolution
+and current gap activation inspection. Saturation-only projections refuse
+gap audit boundaries rather than misclassifying them as ordinary.
+ScopedRecovery verifies the fresh pinned empty topology and stable drain
+before rotation and first activation. A committed activation does not
+release the original maintenance hold or external barrier.
+
+The independent PostgreSQL/SQLx contracts exercise seal rollback,
+immutable receipts, generation retirement and activation gates. The NATS
+fixture adds refusal checks where the independent broker evidence is
+missing. A full real-broker positive gap rotation lifecycle still needs
+its own controlled drained fixture. These remain isolated candidate
+contracts: no production migrations, ACL changes or dependency adoption.

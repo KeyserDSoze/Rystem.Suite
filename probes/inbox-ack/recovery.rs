@@ -1,6 +1,6 @@
 //! Isolated read-only broker recovery; fixed reviewed stream incarnation.
 use crate::producer::ScopedProducer;
-use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason, ReviewDisposition, SaturationResolutionCommand, CommittedSealReceipt, CommittedRotationReceipt, ResolutionStatus, ActivationDisposition, MaintenanceHoldCommand, MaintenanceHoldStatus, MaintenanceDisposition};
+use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason, ReviewDisposition, SaturationResolutionCommand, CommittedSealReceipt, CommittedRotationReceipt, ResolutionStatus, ActivationDisposition, MaintenanceHoldCommand, MaintenanceHoldStatus, MaintenanceDisposition, GapSealCommand, SealDisposition};
 use async_nats::{Client, Request};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use r_suite_messaging::{Application, EventEnvelope, EventScope};
@@ -559,6 +559,83 @@ impl ScopedRecovery {
             return Ok(GapRetirementReadiness::BrokerNotDrained);
         }
         Ok(GapRetirementReadiness::EvidenceReady{generation,cursor:blockers.cursor,source_high,missing_advisory})
+    }
+
+    /// Seal only the exact existing gap review under independent fencing.
+    /// No missing advisory identity or synthetic journal entry is created.
+    pub async fn resolve_reviewed_gap(&self,repo:&InboxRepository,pool:&PgPool,command:GapSealCommand)
+        ->Result<SealDisposition,RecoveryError>
+    {
+        if repo.consumer()!="identity" { return Err(RecoveryError::InvalidEvidence); }
+        if repo.scope()!=self.scope { return Err(RecoveryError::Inbox(InboxError::ScopeMismatch)); }
+        if command.review_id==[0;16] || command.fence_id==[0;16] || command.hold.hold_id==[0;16]
+            || command.hold.generation==0 || command.hold.generation>=i64::MAX as u64
+            || command.cursor>=i64::MAX as u64 {
+            return Err(RecoveryError::Inbox(InboxError::InvalidTerminalDecision));
+        }
+        if let Some(receipt)=repo.inspect_gap_resolution(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)? {
+            if !receipt.matches_command(command) { return Err(RecoveryError::Inbox(InboxError::Collision)); }
+            return repo.resolve_gap_and_seal(pool,command,self.pin.values()).await.map_err(RecoveryError::Inbox);
+        }
+        let request=GapRetirementCommand { hold:command.hold,review_id:command.review_id };
+        let observed=self.inspect_gap_retirement(repo,pool,request).await?;
+        let GapRetirementReadiness::EvidenceReady{generation,cursor,source_high,missing_advisory}=observed else {
+            return Err(RecoveryError::InvalidEvidence);
+        };
+        if generation!=command.hold.generation || cursor!=command.cursor
+            || cursor.checked_add(1)!=Some(missing_advisory) || source_high==0 {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        if self.inspect_gap_retirement(repo,pool,request).await?!=observed {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        repo.resolve_gap_and_seal(pool,command,self.pin.values()).await.map_err(RecoveryError::Inbox)
+    }
+
+    /// The old broker may be gone. The committed gap audit and the
+    /// independently controlled fresh empty pinned topology are required.
+    pub async fn rotate_gap_generation(&self,fresh:&ScopedRecovery,repo:&InboxRepository,pool:&PgPool,
+        command:GapSealCommand)->Result<CommittedRotationReceipt,RecoveryError>
+    {
+        if repo.consumer()!="identity" { return Err(RecoveryError::InvalidEvidence); }
+        if repo.scope()!=self.scope || fresh.scope!=self.scope {
+            return Err(RecoveryError::Inbox(InboxError::ScopeMismatch));
+        }
+        if self.pin.values().iter().zip(fresh.pin.values().iter()).any(|(a,b)|a==b) {
+            return Err(RecoveryError::IncarnationMismatch);
+        }
+        let receipt=repo.inspect_gap_resolution(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?
+            .ok_or(RecoveryError::Inbox(InboxError::TerminalConflict))?;
+        if !receipt.matches_command(command) { return Err(RecoveryError::Inbox(InboxError::Collision)); }
+        let drain=fresh.inspect_drain().await?;
+        if !drain.is_drained() || drain.source_high!=0 || drain.advisory_high!=0
+            || fresh.advisory_capacity().await?.saturated() || fresh.inspect_drain().await?!=drain {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        repo.rotate_gap_generation(pool,command,self.pin.values(),fresh.pin.values()).await.map_err(RecoveryError::Inbox)
+    }
+
+    /// A matching previously committed activation is a database-only
+    /// observation. A new activation requires the fresh empty broker and
+    /// the original active maintenance hold; external fencing is separate.
+    pub async fn activate_gap_generation(&self,repo:&InboxRepository,pool:&PgPool,command:GapSealCommand)
+        ->Result<ActivationDisposition,RecoveryError>
+    {
+        if repo.consumer()!="identity" { return Err(RecoveryError::InvalidEvidence); }
+        if repo.scope()!=self.scope { return Err(RecoveryError::Inbox(InboxError::ScopeMismatch)); }
+        let receipt=repo.inspect_gap_activation(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?
+            .ok_or(RecoveryError::Inbox(InboxError::TerminalConflict))?;
+        if !receipt.matches_command(command) { return Err(RecoveryError::Inbox(InboxError::Collision)); }
+        if receipt.activated {
+            return repo.activate_gap_generation(pool,command,self.pin.values()).await.map_err(RecoveryError::Inbox);
+        }
+        let drain=self.inspect_drain().await?;
+        if !drain.is_drained() || drain.source_high!=0 || drain.advisory_high!=0
+            || self.advisory_capacity().await?.saturated() || self.inspect_drain().await?!=drain
+            || repo.inspect_gap_activation(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?!=Some(receipt) {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        repo.activate_gap_generation(pool,command,self.pin.values()).await.map_err(RecoveryError::Inbox)
     }
 
     /// Persist the exact current bounded terminal evidence. A review does
