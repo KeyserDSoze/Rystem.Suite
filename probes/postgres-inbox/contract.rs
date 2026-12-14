@@ -509,7 +509,12 @@ async fn real_retired_admission_finalization_receipts() {
     assert_eq!(repo.cancel_held_admission(&owner,&pending,cancel_hold,2,&occupant,fresh).await.unwrap_err(),InboxError::TerminalConflict);
     assert_eq!(repo.cancel_held_admission(&owner,&pending,cancel_hold,2,&pending,old).await.unwrap_err(),InboxError::InvalidTerminalDecision);
     assert_eq!(repo.cancel_held_admission(&owner,&first,cancel_hold,2,&occupant,old).await.unwrap_err(),InboxError::Collision);
+    assert!(!repo.inspect_held_admission_cancellation(&owner,&pending,cancel_hold,2,&occupant,old).await.unwrap());
     repo.cancel_held_admission(&owner,&pending,cancel_hold,2,&occupant,old).await.unwrap();
+    assert!(repo.inspect_held_admission_cancellation(&owner,&pending,cancel_hold,2,&occupant,old).await.unwrap());
+    assert_eq!(repo.inspect_held_admission_cancellation(&owner,&pending,cancel_hold,2,&first,old).await.unwrap_err(),InboxError::Collision);
+    assert_eq!(repo.inspect_held_admission_cancellation(&owner,&pending,hold,2,&occupant,old).await.unwrap_err(),InboxError::Collision);
+    assert_eq!(repo.inspect_held_admission_cancellation(&other,&pending,cancel_hold,2,&occupant,old).await.unwrap_err(),InboxError::ScopeMismatch);
     assert!(repo.inspect_admission_blockers(&owner,old).await.unwrap().maintenance_held);
     assert_eq!(repo.cancel_held_admission(&owner,&pending,cancel_hold,2,&occupant,old).await.unwrap_err(),InboxError::TerminalConflict);
     assert_eq!(repo.inspect_replay_status(&owner,&pending,cancel_hold,2,old).await.unwrap(),ReplayIntentStatus::Cancelled);
@@ -525,6 +530,12 @@ async fn real_retired_admission_finalization_receipts() {
     assert!(repo.inspect_retired_replay_intent(&owner,&first,hold,1,old).await.unwrap());
     assert_eq!(repo.inspect_retired_replay_status(&owner,&first,hold,1,old).await.unwrap(),ReplayIntentStatus::Confirmed);
     assert_eq!(repo.inspect_retired_replay_status(&owner,&pending,cancel_hold,2,old).await.unwrap(),ReplayIntentStatus::Cancelled);
+    assert!(repo.inspect_retired_held_admission_cancellation(&owner,&pending,cancel_hold,2,&occupant,old).await.unwrap());
+    assert_eq!(repo.inspect_retired_held_admission_cancellation(&owner,&pending,cancel_hold,2,&occupant,fresh).await.unwrap_err(),InboxError::TerminalConflict);
+    for operation in ["UPDATE identity.held_admission_cancellation SET hold_id=hold_id",
+        "DELETE FROM identity.held_admission_cancellation","TRUNCATE identity.held_admission_cancellation"] {
+        assert!(sqlx::query(operation).execute(&owner).await.is_err());
+    }
     assert_eq!(repo.inspect_retired_replay_status(&owner,&first,hold,3,old).await.unwrap(),ReplayIntentStatus::Absent);
     assert_eq!(repo.inspect_retired_replay_intent(&other,&first,hold,1,old).await.unwrap_err(),InboxError::ScopeMismatch);
     assert_eq!(repo.inspect_retired_replay_intent(&owner,&first,hold,1,fresh).await.unwrap_err(),InboxError::TerminalConflict);
