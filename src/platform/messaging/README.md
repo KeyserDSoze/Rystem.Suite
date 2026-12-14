@@ -1800,3 +1800,82 @@ text and credentials and explicitly denies production fence attestation.
 Missing, malformed or changed pins and invalid digests fail closed.
 The artifact is test evidence, not an operator authorization or proof
 of a complete in-flight work barrier.
+
+## Existing-only gap review revalidation (#262)
+
+ScopedRecovery::revalidate_gap_review reuses the bounded fresh gap
+evidence collection and exact checkpoint/event-key comparison, but
+requires an existing review UUID. The owner-only SQL routine refuses
+a missing review instead of inserting one in existing-only mode;
+the original recording default remains available in the isolated
+candidate. A successful comparison neither clears the gap nor
+authorizes a synthetic advisory, seal or release.
+
+## Durable gap receipt inspection (#263)
+
+InboxRepository::inspect_gap_review reads the exact current pinned
+generation and requested gap review UUID without consulting the
+broker. It distinguishes absence from a stored receipt and rejects
+stale pins, inconsistent original incident observations or malformed
+bounded outcomes. The receipt exposes the generation, missing advisory
+position, reviewed watermarks and ordered terminal outcomes, not the
+raw event frames. It remains observable after retained source evidence
+is lost, but does not certify fresh broker state or authorize repair.
+
+## Pending reservation terminal observation (#264)
+
+ScopedRecovery::inspect_pending_terminal combines the stable reserved
+sequence classification with the exact reserved frame's terminal
+receipt (Missing, Applied or Quarantined). It rechecks the durable
+reservation and repeated broker/terminal observations. Even an Applied
+receipt with an allocated missing source position does not prove that
+the reserved publication occurred or authorize cancellation, resend or
+release. This is diagnostic only.
+
+## Immutable admission finalization receipts (#265–266)
+
+The confirmation routine now records the exact event, canonical frame,
+generation, source sequence and three incarnation pins in an append-only
+admission_confirmation receipt in the same transaction that advances
+the admission floor and clears the pending reservation. Rollback
+preserves the reservation and does not leave a receipt. The existing
+occupied-sequence cancellation audit likewise retains the exact pins
+and denies ordinary UPDATE, DELETE and TRUNCATE. Both remain owner-only
+in the isolated candidate.
+
+The repository exposes separate current-generation inspection methods
+for exact confirmation and cancellation; the latter also returns the
+canonical distinct retained occupant from the durable audit. These reads
+recover an uncertain database response without accessing the broker or
+retrying a mutation. Absence, conflicting frames and stale topology
+remain distinct outcomes. Neither receipt is a handler terminal outcome
+or permission to discard or resend an event. Cancellation still requires
+the occupied-sequence fence; absence alone is never sufficient.
+
+## Retired admission receipts and final source floor (#267)
+
+Rotation preserves the final admission floor alongside the original
+retired generation and incarnation. InboxRepository::inspect_retired_admission
+checks the exact retired pin, generation, original envelope and source
+sequence in one scoped statement. Confirmed, Cancelled (with exact
+occupant) and NoReceipt are separate historical observations. Existing
+receipts must fall within the retired floor; contradictory or malformed
+evidence fails closed. No historical observation substitutes current
+generation state or authorizes a new broker side effect.
+
+## Admission finalization mutual exclusion (#268)
+
+Under the existing checkpoint lock, the trusted confirmation and
+cancellation routines reject an opposite receipt for the same
+generation and source position. Current and retired receipt inspection
+refuses contradictory audit records instead of selecting one. Tests
+inject inconsistencies only in disposable owner-controlled fixtures;
+ordinary application roles cannot mutate the audit. This does not claim
+tamper-proof storage against a database administrator, or repair any
+inconsistent evidence automatically.
+
+These changes are isolated candidate contracts. No production
+migrations, dependencies or ACL changes are introduced. A safe policy
+for an unallocated reservation without exact retained evidence remains
+an explicit open design question; the current implementation preserves
+the reservation rather than assuming nonpublication.
