@@ -573,8 +573,11 @@ def saturation_review_contract(f):
     assert f.sql(a, f"SELECT source_high,array_to_string(outcomes,',') FROM identity.recovery_review "
                     f"WHERE consumer='{consumer}';") == "2|quarantined,applied"
     for operation in ("UPDATE identity.recovery_review SET review_cursor=review_cursor",
-                      "DELETE FROM identity.recovery_review", "TRUNCATE identity.recovery_review"):
+                      "DELETE FROM identity.recovery_review", "TRUNCATE identity.recovery_review CASCADE"):
         f.sql(a, operation + ";", fail="55000")
+    # The resolution audit now references the review. PostgreSQL rejects
+    # a plain TRUNCATE at the FK boundary, before the append-only trigger.
+    f.sql(a, "TRUNCATE identity.recovery_review;", fail="0A000")
     assert f.sql(a, f"SELECT identity.record_recovery_incident({key},1,2,'gap',{args});") == "recorded"
     f.sql(a, review(review_id=194), fail="55000")
     assert snapshot() == "1|1|2|1|1"
@@ -630,7 +633,40 @@ def saturation_resolution_contract(f):
     assert f.sql(a, "BEGIN; " + resolve() + " ROLLBACK;") == "sealed"
     assert snapshot() == "1|1|f|1|0"
     f.sql(a, reserve(), fail="55000")
-    assert f.sql(a, resolve()) == "sealed"
+    # Hold the successful resolution uncommitted. A separate producer
+    # session must wait on the checkpoint row and then see the seal,
+    # never the intermediate latch removal.
+    first = subprocess.Popen(f.command(a), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, bufsize=1)
+    try:
+        first.stdin.write("BEGIN; SET LOCAL statement_timeout='10s'; " + resolve() + "\n")
+        first.stdin.flush()
+        assert select.select([first.stdout], [], [], 10)[0], "resolution did not respond"
+        assert first.stdout.readline().strip() == "sealed"
+        assert snapshot() == "1|1|f|1|0"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            contender = pool.submit(
+                f.sql, a, "SET application_name='resolution-admission-contender'; "
+                "SET statement_timeout='10s'; " + reserve(), fail="55000")
+            try:
+                for _ in range(50):
+                    if f.sql(a, """SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                        WHERE application_name='resolution-admission-contender'
+                          AND wait_event_type='Lock');""") == "t":
+                        break
+                    assert not contender.done(), "admission escaped checkpoint lock"
+                    time.sleep(0.1)
+                else:
+                    raise AssertionError("admission did not reach checkpoint lock")
+            finally:
+                first.stdin.write("COMMIT;\n\\q\n")
+                first.stdin.flush()
+            assert first.wait(timeout=10) == 0, first.stderr.read()
+            contender.result(timeout=15)
+    finally:
+        if first.poll() is None:
+            first.kill()
+            first.wait(timeout=10)
     assert snapshot() == "1|1|t|0|1"
     assert f.sql(a, resolve()) == "duplicate"
     f.sql(a, resolve(fence=199), fail="23505")
