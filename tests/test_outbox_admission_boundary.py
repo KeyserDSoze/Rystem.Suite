@@ -116,3 +116,14 @@ class OutboxAdmissionBoundary(unittest.TestCase):
         self.assertLess(body.index("recover_next_confirmed("), body.index("return Ok(RelayTick::Recovered"))
         self.assertLess(body.index("return Ok(RelayTick::Recovered"), body.index("self.publish_next_outbox_once("))
         self.assertNotRegex(body, r"\b(loop|while|release|publish_expected)\b")
+
+    def test_backlog_page_is_bounded_and_read_only(self):
+        source = SQL.read_text(encoding="utf-8")
+        body = source.split("CREATE FUNCTION identity.inspect_outbox_backlog_page(", 1)[1]
+        body = body.split("REVOKE ALL ON FUNCTION", 1)[0]
+        self.assertIn("STABLE SECURITY INVOKER", body)
+        self.assertIn("p_limit NOT BETWEEN 1 AND 32", body)
+        self.assertIn("LIMIT p_limit+1", body)
+        self.assertIn("MATERIALIZED", body)
+        self.assertIn("identity.inspect_outbox_admission_evidence", body)
+        self.assertNotRegex(body, r"\b(INSERT INTO|UPDATE identity|DELETE FROM|TRUNCATE|FOR UPDATE)\b")

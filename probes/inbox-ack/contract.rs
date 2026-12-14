@@ -2446,6 +2446,38 @@ async fn real_outbox_admission_completion_recovery() {
             assert_eq!(recovery.relay_tick(&outbox,&inbox,&owner,&mut producer,30).await.unwrap(),RelayTick::Idle);
             assert!(outbox.inspect_publication(&owner,&unproven).await.unwrap().is_none());
             assert!(outbox.inspect_publication(&owner,&uncertain).await.unwrap().is_none());
+            use outbox_completion::{inspect_backlog_page,BacklogLeaseState,BacklogEvidence};
+            let before:Vec<(Vec<u8>,i64,String)>=sqlx::query_as(
+                "SELECT uuid_send(event_id),generation,state FROM identity.event_outbox ORDER BY event_id")
+                .fetch_all(&owner).await.unwrap();
+            let first=inspect_backlog_page(&outbox,&owner,None,2).await.unwrap();
+            assert_eq!(first.entries().len(),2);
+            assert_eq!(first.entries()[0].event_id,quarantined.id());
+            assert_eq!(first.entries()[1].event_id,terminal.id());
+            for entry in first.entries() {
+                assert_eq!(entry.evidence,BacklogEvidence::TerminalOnly);
+                assert_eq!(entry.lease_state,BacklogLeaseState::Expired);
+                assert_eq!(entry.generation,1);
+            }
+            let cursor=first.continuation().unwrap();
+            assert_eq!(inspect_backlog_page(&foreign,&owner,Some(cursor),2).await.unwrap_err(),AdmissionCompletionError::ScopeMismatch);
+            assert_eq!(inspect_backlog_page(&outbox,&owner,None,0).await.unwrap_err(),AdmissionCompletionError::InvalidReference);
+            assert_eq!(inspect_backlog_page(&outbox,&owner,None,33).await.unwrap_err(),AdmissionCompletionError::InvalidReference);
+            let second=inspect_backlog_page(&outbox,&owner,Some(cursor),2).await.unwrap();
+            assert_eq!(second.entries()[0].event_id,unproven.id());
+            assert_eq!(second.entries()[0].evidence,BacklogEvidence::Unproven);
+            assert_eq!(second.entries()[0].lease_state,BacklogLeaseState::Due);
+            assert_eq!(second.entries()[1].event_id,uncertain.id());
+            assert_eq!(second.entries()[1].evidence,BacklogEvidence::Pending);
+            let third=inspect_backlog_page(&outbox,&owner,second.continuation(),2).await.unwrap();
+            assert_eq!(third.entries().len(),2);
+            assert_eq!(third.entries()[0].evidence,BacklogEvidence::Occupied);
+            assert_eq!(third.entries()[1].evidence,BacklogEvidence::Cancelled);
+            assert!(third.continuation().is_none());
+            let after:Vec<(Vec<u8>,i64,String)>=sqlx::query_as(
+                "SELECT uuid_send(event_id),generation,state FROM identity.event_outbox ORDER BY event_id")
+                .fetch_all(&owner).await.unwrap();
+            assert_eq!(before,after);
         }
         _=>panic!("unknown outbox admission phase"),
     }
