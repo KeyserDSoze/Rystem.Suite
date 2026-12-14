@@ -318,10 +318,27 @@ def inspect_mixed_cleanup_plan(client,fixture,org,pin,*,generation,cursor,high,r
             or mixed_cleanup_evidence(fixture,org,pin,first,**refs)!=evidence
             or mixed_broker_snapshot(client,org,pin,evidence)!=present):
         raise ValueError("mixed cleanup plan changed")
+    return classify_mixed_cleanup(cursor,sources,row["observed_absent"],present)
+
+
+def classify_mixed_cleanup(cursor,sources,flags,present):
+    """Pure bounded plan over validated observations, never a command."""
+    bounded_int(cursor)
+    if (not all(isinstance(v,(tuple,list)) for v in (sources,flags,present))
+            or not 2<=len(sources)<=32 or len(flags)!=len(sources)
+            or cursor>MAX_SEQUENCE-len(sources) or sources[0]!=0
+            or any(type(n) is not int or not 0<=n<=32 for n in sources)
+            or any(type(flag) is not bool for flag in flags)
+            or not any(sources)
+            or len(set(n for n in sources if n))!=sum(bool(n) for n in sources)
+            or any(flag and not n for n,flag in zip(sources,flags))
+            or any(type(pos) is not int or not cursor<pos<=cursor+len(sources) for pos in present)
+            or len(set(present))!=len(present)):
+        raise ValueError("invalid mixed cleanup plan shape")
     slots=[]
-    for pos,(source,flag) in enumerate(zip(sources,row["observed_absent"]),cursor+1):
-        if flag and pos in present:
-            raise ValueError("recorded absent advisory is retained")
+    for pos,(source,flag) in enumerate(zip(sources,flags),cursor+1):
+        if pos in present and (not source or flag):
+            raise ValueError("originally missing or observed absent advisory is retained")
         state=("originally_missing" if not source else "retained" if pos in present
                else "absence_recorded" if flag else "absence_unrecorded")
         slots.append((pos,state))
