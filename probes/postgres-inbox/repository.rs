@@ -157,6 +157,7 @@ pub struct GapActivationReceipt {
     pub generation:u64,
     pub previous_generation:u64,
     pub cursor:u64,
+    pub missing_advisory_high:u64,
     pub review_id:String,
     pub fence_id:String,
     pub hold_id:String,
@@ -178,6 +179,15 @@ fn gap_command_bounds(command:GapSealCommand)->Result<(i64,i64),InboxError> {
         return Err(InboxError::InvalidTerminalDecision);
     }
     Ok((command.hold.generation as i64,command.cursor as i64))
+}
+
+fn gap_range_command_bounds(command:GapRangeSealCommand)->Result<(i64,i64,i64),InboxError> {
+    let (generation,cursor)=gap_command_bounds(command.seal)?;
+    let high=i64::try_from(command.missing_advisory_high).map_err(|_|InboxError::InvalidTerminalDecision)?;
+    if !matches!(high.checked_sub(cursor),Some(2..=32)) {
+        return Err(InboxError::InvalidTerminalDecision);
+    }
+    Ok((generation,cursor,high))
 }
 
 /// Explicit trusted-owner attestation. The fence identifier is not a
@@ -224,6 +234,7 @@ impl CommittedSealReceipt {
 pub enum ReviewedRotation {
     Saturation(SaturationResolutionCommand),
     Gap(GapSealCommand),
+    GapRange(GapRangeSealCommand),
 }
 
 /// Database-only recovery of the original seal or exact immediate
@@ -708,11 +719,7 @@ impl InboxRepository {
     pub async fn resolve_gap_range_and_seal(&self,pool:&PgPool,command:GapRangeSealCommand,pin:[&str;3])
         ->Result<SealDisposition,InboxError>
     {
-        let (generation,cursor)=gap_command_bounds(command.seal)?;
-        let high=i64::try_from(command.missing_advisory_high).map_err(|_|InboxError::InvalidTerminalDecision)?;
-        if high.checked_sub(cursor).is_none_or(|length|!(2..=32).contains(&length)) {
-            return Err(InboxError::InvalidTerminalDecision);
-        }
+        let (generation,cursor,high)=gap_range_command_bounds(command)?;
         let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
         self.verify_marker(&mut tx).await?;
         let status:String=sqlx::query_scalar(
@@ -822,6 +829,7 @@ impl InboxRepository {
         let (previous_generation,previous_cursor)=match command {
             ReviewedRotation::Saturation(c)=>(c.generation,c.cursor),
             ReviewedRotation::Gap(c)=>(c.hold.generation,c.cursor),
+            ReviewedRotation::GapRange(c)=>(c.seal.hold.generation,c.seal.cursor),
         };
         Ok(HistoricalRotationReceipt { previous_generation,generation:previous_generation+1,previous_cursor })
     }
@@ -829,17 +837,21 @@ impl InboxRepository {
     async fn inspect_reviewed_rotation_at(&self,pool:&PgPool,command:ReviewedRotation,
         old:[&str;3],fresh:[&str;3],retired:bool)->Result<RotationRecoveryStatus,InboxError>
     {
-        let (generation,cursor,review,fence,hold)=match command {
+        let (generation,cursor,review,fence,hold,high)=match command {
             ReviewedRotation::Gap(command)=>{
                 let (generation,cursor)=gap_command_bounds(command)?;
-                (generation,cursor,command.review_id,command.fence_id,Some(uuid(&command.hold.hold_id)))
+                (generation,cursor,command.review_id,command.fence_id,Some(uuid(&command.hold.hold_id)),None)
+            }
+            ReviewedRotation::GapRange(command)=>{
+                let (generation,cursor,high)=gap_range_command_bounds(command)?;
+                (generation,cursor,command.seal.review_id,command.seal.fence_id,Some(uuid(&command.seal.hold.hold_id)),Some(high))
             }
             ReviewedRotation::Saturation(command)=>{
                 if command.review_id==[0;16] || command.fence_id==[0;16] || command.generation==0
                     || command.generation>=i64::MAX as u64 || command.cursor>i64::MAX as u64 {
                     return Err(InboxError::InvalidTerminalDecision);
                 }
-                (command.generation as i64,command.cursor as i64,command.review_id,command.fence_id,None)
+                (command.generation as i64,command.cursor as i64,command.review_id,command.fence_id,None,None)
             }
         };
         if old.iter().zip(fresh.iter()).any(|(a,b)|a==b)
@@ -851,14 +863,14 @@ impl InboxRepository {
         self.verify_marker(&mut tx).await?;
         let query=if retired {
             "SELECT identity.inspect_retired_reviewed_rotation($1::uuid,$2,$3,$4,$5::uuid,$6::uuid,$7::uuid,
-                $8,$9,$10,$11,$12,$13)"
+                $8,$9,$10,$11,$12,$13,$14)"
         } else {
             "SELECT identity.inspect_reviewed_rotation($1::uuid,$2,$3,$4,$5::uuid,$6::uuid,$7::uuid,
-                $8,$9,$10,$11,$12,$13)"
+                $8,$9,$10,$11,$12,$13,$14)"
         };
         let status:String=sqlx::query_scalar(query).bind(&self.organization).bind(self.consumer.as_str()).bind(generation).bind(cursor)
             .bind(uuid(&review)).bind(uuid(&fence)).bind(hold).bind(old[0]).bind(old[1]).bind(old[2])
-            .bind(fresh[0]).bind(fresh[1]).bind(fresh[2])
+            .bind(fresh[0]).bind(fresh[1]).bind(fresh[2]).bind(high)
             .fetch_one(&mut *tx).await.map_err(registration_error)?;
         let result=match status.as_str() {
             "sealed"=>RotationRecoveryStatus::Sealed,
@@ -875,6 +887,20 @@ impl InboxRepository {
     pub async fn rotate_gap_generation(&self,pool:&PgPool,command:GapSealCommand,old:[&str;3],fresh:[&str;3])
         ->Result<CommittedRotationReceipt,InboxError>
     {
+        let (_,cursor)=gap_command_bounds(command)?;
+        self.rotate_gap_interval(pool,command,cursor+1,old,fresh).await
+    }
+
+    pub async fn rotate_gap_range_generation(&self,pool:&PgPool,command:GapRangeSealCommand,old:[&str;3],fresh:[&str;3])
+        ->Result<CommittedRotationReceipt,InboxError>
+    {
+        let (_,_,high)=gap_range_command_bounds(command)?;
+        self.rotate_gap_interval(pool,command.seal,high,old,fresh).await
+    }
+
+    async fn rotate_gap_interval(&self,pool:&PgPool,command:GapSealCommand,high:i64,old:[&str;3],fresh:[&str;3])
+        ->Result<CommittedRotationReceipt,InboxError>
+    {
         let (generation,cursor)=gap_command_bounds(command)?;
         if old.iter().zip(fresh.iter()).any(|(a,b)|a==b)
             || fresh.iter().any(|value|!(20..=64).contains(&value.len())
@@ -883,8 +909,8 @@ impl InboxRepository {
         }
         let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
         self.verify_marker(&mut tx).await?;
-        let row:Option<(String,String,String)>=sqlx::query_as(
-            "SELECT x.review_id::text,x.fence_id::text,x.hold_id::text FROM identity.recovery_checkpoint c
+        let row:Option<(String,String,String,i64)>=sqlx::query_as(
+            "SELECT x.review_id::text,x.fence_id::text,x.hold_id::text,x.missing_advisory_high FROM identity.recovery_checkpoint c
              JOIN identity.recovery_gap_resolution x ON x.organization_id=c.organization_id
                 AND x.consumer=c.consumer AND x.generation=c.generation
              WHERE c.organization_id=$1::uuid AND c.consumer=$2 AND c.sealed
@@ -896,8 +922,9 @@ impl InboxRepository {
              FOR UPDATE OF c",
         ).bind(&self.organization).bind(self.consumer.as_str()).bind(generation).bind(cursor)
             .bind(old[0]).bind(old[1]).bind(old[2]).fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
-        let (review,fence,hold)=row.ok_or(InboxError::TerminalConflict)?;
-        if review!=uuid(&command.review_id) || fence!=uuid(&command.fence_id) || hold!=uuid(&command.hold.hold_id) {
+        let (review,fence,hold,stored_high)=row.ok_or(InboxError::TerminalConflict)?;
+        if review!=uuid(&command.review_id) || fence!=uuid(&command.fence_id) || hold!=uuid(&command.hold.hold_id)
+            || stored_high!=high {
             return Err(InboxError::Collision);
         }
         let status:String=sqlx::query_scalar(
@@ -915,14 +942,27 @@ impl InboxRepository {
     pub async fn activate_gap_generation(&self,pool:&PgPool,command:GapSealCommand,fresh:[&str;3])
         ->Result<ActivationDisposition,InboxError>
     {
+        self.activate_gap_interval(pool,command,None,fresh).await
+    }
+
+    pub async fn activate_gap_range_generation(&self,pool:&PgPool,command:GapRangeSealCommand,fresh:[&str;3])
+        ->Result<ActivationDisposition,InboxError>
+    {
+        let (_,_,high)=gap_range_command_bounds(command)?;
+        self.activate_gap_interval(pool,command.seal,Some(high),fresh).await
+    }
+
+    async fn activate_gap_interval(&self,pool:&PgPool,command:GapSealCommand,high:Option<i64>,fresh:[&str;3])
+        ->Result<ActivationDisposition,InboxError>
+    {
         let (generation,cursor)=gap_command_bounds(command)?;
         let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
         self.verify_marker(&mut tx).await?;
         let status:String=sqlx::query_scalar(
-            "SELECT identity.activate_gap_generation($1::uuid,$2,$3::uuid,$4::uuid,$5::uuid,$6,$7,$8,$9,$10)",
+            "SELECT identity.activate_gap_generation($1::uuid,$2,$3::uuid,$4::uuid,$5::uuid,$6,$7,$8,$9,$10,$11)",
         ).bind(&self.organization).bind(self.consumer.as_str()).bind(uuid(&command.review_id))
             .bind(uuid(&command.fence_id)).bind(uuid(&command.hold.hold_id)).bind(generation).bind(cursor)
-            .bind(fresh[0]).bind(fresh[1]).bind(fresh[2]).fetch_one(&mut *tx).await.map_err(registration_error)?;
+            .bind(fresh[0]).bind(fresh[1]).bind(fresh[2]).bind(high).fetch_one(&mut *tx).await.map_err(registration_error)?;
         let disposition=match status.as_str() {
             "activated"=>ActivationDisposition::Activated,"duplicate"=>ActivationDisposition::Duplicate,
             _=>return Err(InboxError::Storage),
@@ -937,8 +977,8 @@ impl InboxRepository {
     {
         let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
         self.verify_marker(&mut tx).await?;
-        let row:Option<(i64,Option<i64>,Option<i64>,Option<String>,Option<String>,Option<String>,bool,bool,bool)>=sqlx::query_as(
-            "SELECT c.generation,x.generation,x.final_cursor,x.review_id::text,x.fence_id::text,x.hold_id::text,
+        let row:Option<(i64,Option<i64>,Option<i64>,Option<i64>,Option<String>,Option<String>,Option<String>,bool,bool,bool)>=sqlx::query_as(
+            "SELECT c.generation,x.generation,x.final_cursor,x.missing_advisory_high,x.review_id::text,x.fence_id::text,x.hold_id::text,
                 a.generation IS NOT NULL,identity.gap_activation_matches(c.organization_id,c.consumer,c.generation),
                 CASE WHEN x.generation IS NULL THEN true ELSE coalesce(
                     t.pruned_through=t.last_advisory
@@ -959,14 +999,15 @@ impl InboxRepository {
                 AND c.events_created=$3 AND c.exhaustion_created=$4 AND c.consumer_created=$5",
         ).bind(&self.organization).bind(self.consumer.as_str()).bind(pin[0]).bind(pin[1]).bind(pin[2])
             .fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
-        let (generation,previous,cursor,review,fence,hold,present,activated,valid)=row.ok_or(InboxError::TerminalConflict)?;
+        let (generation,previous,cursor,high,review,fence,hold,present,activated,valid)=row.ok_or(InboxError::TerminalConflict)?;
         if generation<=0 || !valid || present!=activated { return Err(InboxError::TerminalConflict); }
-        let result=match (previous,cursor,review,fence,hold) {
-            (None,None,None,None,None) if !present=>None,
-            (Some(previous),Some(cursor),Some(review_id),Some(fence_id),Some(hold_id))
-                if previous>0 && previous==generation-1 && cursor>=0=>
+        let result=match (previous,cursor,high,review,fence,hold) {
+            (None,None,None,None,None,None) if !present=>None,
+            (Some(previous),Some(cursor),Some(high),Some(review_id),Some(fence_id),Some(hold_id))
+                if previous>0 && previous==generation-1 && cursor>=0
+                    && matches!(high.checked_sub(cursor),Some(1..=32))=>
                 Some(GapActivationReceipt { generation:generation as u64,previous_generation:previous as u64,
-                    cursor:cursor as u64,review_id,fence_id,hold_id,activated }),
+                    cursor:cursor as u64,missing_advisory_high:high as u64,review_id,fence_id,hold_id,activated }),
             _=>return Err(InboxError::TerminalConflict),
         };
         tx.commit().await.map_err(|_|InboxError::Storage)?;
