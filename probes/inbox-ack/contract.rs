@@ -371,7 +371,7 @@ async fn real_exhaustion_discovery_to_resolution() {
 #[tokio::test]
 async fn real_advisory_gap_observation() {
     use recovery::{ScopedRecovery, AdvisoryObservation, SourceObservation, RecoveryError, GapLatch};
-    use repository::IncidentDisposition;
+    use repository::{IncidentDisposition, IncidentReason, IncidentObservation};
     let nats = std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
     let pg: u16 = std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
     let owner = pool(pg, "outbox_a").await;
@@ -386,6 +386,18 @@ async fn real_advisory_gap_observation() {
     let initial: i64 = sqlx::query_scalar("SELECT count(*) FROM identity.recovery_incident")
         .fetch_one(&other).await.unwrap();
     assert_eq!(initial, 0);
+    let empty = recovery_b.inspect_incidents(&repo_b, &other).await.unwrap();
+    assert_eq!((empty.generation, empty.current_cursor), (1, 1));
+    assert!(empty.incidents.is_empty());
+    let a_snapshot = recovery_a.inspect_incidents(&repo_a, &owner).await.unwrap();
+    assert_eq!((a_snapshot.generation, a_snapshot.current_cursor), (1, 2));
+    assert_eq!(a_snapshot.incidents, vec![IncidentObservation {
+        reason: IncidentReason::Saturated, observed_cursor: 1, observed_high: 1,
+    }]);
+    assert_eq!(recovery_b.inspect_incidents(&repo_b, &owner).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::ScopeMismatch));
+    assert_eq!(recovery_b.inspect_incidents(&repo_a, &owner).await.unwrap_err(),
+        RecoveryError::Inbox(InboxError::ScopeMismatch));
     assert_eq!(recovery_a.latch_next_gap(&repo_a, &owner).await.unwrap(), GapLatch::NotObserved);
     assert_eq!(recovery_b.latch_next_gap(&repo_b, &owner).await.unwrap_err(),
         RecoveryError::Inbox(InboxError::ScopeMismatch));
@@ -413,8 +425,19 @@ async fn real_advisory_gap_observation() {
         "SELECT observed_cursor,observed_high,observed_at::text FROM identity.recovery_incident WHERE reason='gap'")
         .fetch_one(&other).await.unwrap();
     assert_eq!(recorded, repeated);
+    let latched = recovery_b.inspect_incidents(&repo_b, &other).await.unwrap();
+    assert_eq!((latched.generation, latched.current_cursor), (1, 1));
+    assert_eq!(latched.incidents, vec![IncidentObservation {
+        reason: IncidentReason::Gap, observed_cursor: 1, observed_high: 2,
+    }]);
+    assert_eq!(recovery_b.inspect_incidents(&repo_b, &other).await.unwrap(), latched);
+    assert_eq!(recovery_a.inspect_incidents(&repo_a, &owner).await.unwrap(), a_snapshot);
     let pin: Vec<String> = serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_B").unwrap()).unwrap();
     let pin = [&pin[0][..], &pin[1][..], &pin[2][..]];
+    assert_eq!(repo_b.incident_snapshot(&other, [pin[0], pin[1], "2026-01-01T00:00:00Z"]).await.unwrap_err(),
+        InboxError::TerminalConflict);
+    let unrelated = InboxRepository::new(b, "not-enrolled").unwrap();
+    assert_eq!(unrelated.incident_snapshot(&other, pin).await.unwrap_err(), InboxError::TerminalConflict);
     assert_eq!(repo_b.record_gap_incident(&other, 1, 2, pin).await.unwrap_err(), InboxError::TerminalConflict);
     assert_eq!(repo_b.record_gap_incident(&other, 2, 1, pin).await.unwrap_err(), InboxError::InvalidTerminalDecision);
     assert_eq!(repo_b.record_gap_incident(&other, 0, 2, pin).await.unwrap_err(), InboxError::InvalidTerminalDecision);
