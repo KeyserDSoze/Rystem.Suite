@@ -2831,3 +2831,14 @@ is followed by a fresh blocker observation. Neither observation grants
 admission; the claim and reservation still enforce their authoritative
 checks. The scheduling policy stops stickily on Blocked and never releases
 a hold or retries a send. No production enrollment or new permissions.
+
+## Payload-free relay session metrics (#367)
+
+The pure relay metrics value records completed tick observations with
+saturating counters: recovered, published, idle, blocked and errors, with
+separate subsets for pre-claim unavailability, uncertain publication and
+uncertain completion. It retains no event identity, tenant, payload, pin or
+error text. Counters are process-local observations, not durable delivery
+or global backlog totals. The pure scheduling and metrics contracts are
+explicitly selected by the combined candidate harness. No exporter, runtime
+registration, migration or privilege change is introduced.

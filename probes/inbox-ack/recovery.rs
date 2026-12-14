@@ -52,6 +52,46 @@ pub enum RelayTickError {
     Publication(FirstPublicationTickError),
 }
 
+/// Process-local counts of completed tick observations, not broker or
+/// database totals. No event ID, payload, scope, pin or error text is retained.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RelayMetrics {
+    pub ticks:u64,
+    pub recovered:u64,
+    pub published:u64,
+    pub idle:u64,
+    pub blocked:u64,
+    pub errors:u64,
+    pub preclaim_unavailable:u64,
+    pub uncertain_publication:u64,
+    pub uncertain_completion:u64,
+}
+
+impl RelayMetrics {
+    pub fn record(&mut self,result:&Result<RelayTick,RelayTickError>) {
+        self.ticks=self.ticks.saturating_add(1);
+        let counter=match result {
+            Ok(RelayTick::Recovered(_))=>&mut self.recovered,
+            Ok(RelayTick::Published{..})=>&mut self.published,
+            Ok(RelayTick::Idle)=>&mut self.idle,
+            Ok(RelayTick::Blocked(_))=>&mut self.blocked,
+            Err(error)=>{
+                self.errors=self.errors.saturating_add(1);
+                match error {
+                    RelayTickError::Publication(FirstPublicationTickError::Recovery(RecoveryError::Unavailable))=>
+                        &mut self.preclaim_unavailable,
+                    RelayTickError::Publication(FirstPublicationTickError::Publication(OutboxRelayError::UncertainPublication{..}))=>
+                        &mut self.uncertain_publication,
+                    RelayTickError::Publication(FirstPublicationTickError::Publication(OutboxRelayError::Completion{..}))=>
+                        &mut self.uncertain_completion,
+                    _=>return,
+                }
+            }
+        };
+        *counter=counter.saturating_add(1);
+    }
+}
+
 /// Scheduling policy has no database, clock or publication capabilities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayStopReason {
