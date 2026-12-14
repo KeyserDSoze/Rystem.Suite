@@ -790,6 +790,17 @@ async fn real_held_confirmation_requires_exact_current_hold() {
     assert_eq!(repo.confirm_held_admission(&owner,&frame,MaintenanceHoldCommand{generation:2,..hold},1,pin)
         .await.unwrap_err(),InboxError::TerminalConflict);
     assert_eq!(repo.confirm_held_admission(&owner,&event(a,252,b"wrong"),hold,1,pin).await.unwrap_err(),InboxError::Collision);
+    let review_id=[248;16];
+    use repository::{ReplayIntentStatus,TerminalOutcome,ReviewDisposition};
+    assert_eq!(repo.inspect_missing_publication_review(&owner,&frame,hold,1,review_id,pin,false).await.unwrap(),None);
+    assert_eq!(repo.record_missing_publication_review(&owner,&frame,hold,1,review_id,0,
+        ReplayIntentStatus::Absent,TerminalOutcome::Missing,pin).await.unwrap(),ReviewDisposition::Recorded);
+    let observed=Some((0,ReplayIntentStatus::Absent,TerminalOutcome::Missing));
+    assert_eq!(repo.inspect_missing_publication_review(&owner,&frame,hold,1,review_id,pin,false).await.unwrap(),observed);
+    assert_eq!(repo.inspect_missing_publication_review(&other,&frame,hold,1,review_id,pin,false).await.unwrap_err(),InboxError::ScopeMismatch);
+    assert_eq!(repo.inspect_missing_publication_review(&owner,&frame,hold,2,review_id,pin,false).await.unwrap_err(),InboxError::Collision);
+    assert_eq!(repo.inspect_missing_publication_review(&owner,&event(a,251,b"wrong"),hold,1,review_id,pin,false).await.unwrap_err(),InboxError::Collision);
+    assert_eq!(repo.inspect_missing_publication_review(&owner,&frame,hold,1,review_id,pin,true).await.unwrap_err(),InboxError::TerminalConflict);
     assert!(!repo.inspect_held_admission_confirmation(&owner,&frame,hold,1,pin).await.unwrap());
     repo.confirm_held_admission(&owner,&frame,hold,1,pin).await.unwrap();
     assert!(repo.inspect_held_admission_confirmation(&owner,&frame,hold,1,pin).await.unwrap());
@@ -830,6 +841,9 @@ async fn real_held_confirmation_requires_exact_current_hold() {
         FROM r_suite.organization_identity").bind(pin[0]).bind(pin[1]).bind(pin[2])
         .bind(fresh[0]).bind(fresh[1]).bind(fresh[2]).execute(&owner).await.unwrap();
     assert!(repo.inspect_retired_held_admission_confirmation(&owner,&frame,hold,1,pin).await.unwrap());
+    assert_eq!(repo.inspect_missing_publication_review(&owner,&frame,hold,1,review_id,pin,true).await.unwrap(),observed);
+    assert_eq!(repo.inspect_missing_publication_review(&owner,&frame,hold,1,review_id,pin,false).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.inspect_missing_publication_review(&owner,&frame,hold,1,review_id,fresh,true).await.unwrap_err(),InboxError::TerminalConflict);
     assert_eq!(repo.inspect_held_admission_confirmation(&owner,&frame,hold,1,pin).await.unwrap_err(),InboxError::TerminalConflict);
     assert_eq!(repo.inspect_retired_held_admission_confirmation(&other,&frame,hold,1,pin).await.unwrap_err(),InboxError::ScopeMismatch);
     assert_eq!(repo.inspect_retired_held_admission_confirmation(&owner,&frame,hold,1,fresh).await.unwrap_err(),InboxError::TerminalConflict);
@@ -841,7 +855,9 @@ async fn real_held_confirmation_requires_exact_current_hold() {
     repo.release_maintenance_hold(&owner,MaintenanceHoldCommand{generation:2,..hold},fresh).await.unwrap();
     assert!(repo.inspect_retired_held_admission_confirmation(&owner,&frame,hold,1,pin).await.unwrap());
     assert!(!repo.inspect_admission_blockers(&owner,fresh).await.unwrap().maintenance_held);
+    assert_eq!(repo.inspect_missing_publication_review(&owner,&frame,hold,1,review_id,pin,true).await.unwrap(),observed);
     sqlx::query("UPDATE identity.recovery_retired SET admission_floor=0 WHERE consumer='rust-held-confirmation' AND generation=1")
         .execute(&owner).await.unwrap();
     assert_eq!(repo.inspect_retired_held_admission_confirmation(&owner,&frame,hold,1,pin).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.inspect_missing_publication_review(&owner,&frame,hold,1,review_id,pin,true).await.unwrap_err(),InboxError::TerminalConflict);
 }

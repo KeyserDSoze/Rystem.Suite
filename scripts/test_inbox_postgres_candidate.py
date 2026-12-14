@@ -1314,6 +1314,34 @@ def maintenance_hold_contract(f):
     assert f.sql(a,reserve())=="1"
     f.sql(a,confirm_held(),fail="55000")
     assert f.sql(a,opening())=="held"
+
+    def missing_review(id=event_id(246),hold=hold_id,generation=1,sequence=1,high=0,
+                       org=ORG_A,n=248,pin=PIN,intent=False,terminal="missing"):
+        pins=",".join(f"'{v}'" for v in pin)
+        return (f"SELECT identity.record_held_missing_publication_review('{org}','{consumer}','{id}',"
+                f"'{hold}',{generation},{sequence},{high},'{event_id(n)}',"
+                f"decode('{envelope(ORG_A,n).hex()}','hex'),{str(intent).lower()},'{terminal}',{pins});")
+
+    for bad in (missing_review(hold=event_id(249)),missing_review(generation=2),
+                missing_review(pin=NEW_PIN),missing_review(n=249),
+                missing_review(intent=True),missing_review(terminal="applied")):
+        f.sql(a,bad,fail="55000")
+    f.sql(a,missing_review(org=ORG_B),fail="23503")
+    f.sql(a,missing_review(high=-1),fail="23514")
+    f.sql(a,missing_review(id=event_id(0)),fail="23514")
+    f.sql(a,"BEGIN ISOLATION LEVEL REPEATABLE READ; "+missing_review(),fail="25000")
+    for role in ("outbox_a_writer","outbox_a_relay"):
+        f.sql(a,missing_review(),role=role,fail="42501")
+        f.sql(a,"SELECT * FROM identity.held_missing_publication_review;",role=role,fail="42501")
+    assert f.sql(a,"BEGIN; "+missing_review()+" ROLLBACK;")=="recorded"
+    assert f.sql(a,f"SELECT count(*) FROM identity.held_missing_publication_review WHERE consumer='{consumer}';")=="0"
+    contradictory=(f"INSERT INTO identity.admission_confirmation(organization_id,consumer,generation,source_sequence,"
+        f"event_id,frame,events_created,exhaustion_created,consumer_created) VALUES ({key},1,1,"
+        f"'{event_id(248)}',decode('{envelope(ORG_A,248).hex()}','hex'),{old}); ")
+    f.sql(a,"BEGIN; "+contradictory+missing_review(),fail="55000")
+    assert f.sql(a,missing_review())=="recorded"
+    assert f.sql(a,missing_review())=="duplicate"
+    f.sql(a,missing_review(high=1),fail="23505")
     for bad in (confirm_held(id=event_id(249)),confirm_held(generation=2),confirm_held(pin=NEW_PIN)):
         f.sql(a,bad,fail="55000")
     f.sql(a,confirm_held(n=249),fail="23505")
