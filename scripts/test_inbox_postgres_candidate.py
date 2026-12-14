@@ -650,8 +650,9 @@ def gap_review_contract(f):
     assert f.sql(a, f"SELECT missing_advisory,advisory_high,source_high,array_to_string(outcomes,',') "
                     f"FROM identity.recovery_gap_review WHERE consumer='{consumer}';") == "2|2|2|quarantined,applied"
     for operation in ("UPDATE identity.recovery_gap_review SET advisory_high=advisory_high",
-                      "DELETE FROM identity.recovery_gap_review", "TRUNCATE identity.recovery_gap_review"):
+                      "DELETE FROM identity.recovery_gap_review", "TRUNCATE identity.recovery_gap_review CASCADE"):
         f.sql(a, operation + ";", fail="55000")
+    f.sql(a, "TRUNCATE identity.recovery_gap_review;", fail="0A000")
     f.sql(a, f"SELECT identity.seal_recovery_checkpoint({key},1,{args});", fail="55000")
     assert snapshot() == "1|1|f|1|1|1"
     assert f.sql(b, "SELECT count(*) FROM identity.recovery_gap_review;") == "0"
