@@ -7,6 +7,10 @@ mod producer;
 mod repository;
 #[path = "inbox_ack_candidate/coordinator.rs"]
 mod coordinator;
+#[path = "inbox_ack_candidate/outbox_repository.rs"]
+mod outbox_repository;
+#[path = "inbox_ack_candidate/outbox_completion.rs"]
+mod outbox_completion;
 
 use async_nats::ConnectOptions;
 use consumer::{Delivery, RetryDeliveryError, ScopedConsumer};
@@ -2103,4 +2107,59 @@ fn reviewed_maintenance_reference_validation() {
     }
     assert!(ReviewedMaintenanceCommand{hold,rotation:ReviewedRotation::Saturation(SaturationResolutionCommand{
         review_id:[0;16],..saturation})}.validate().is_err());
+}
+
+
+#[tokio::test]
+async fn real_outbox_admission_completion_recovery() {
+    use outbox_repository::{OutboxRepository,RepositoryError};
+    use outbox_completion::{complete_confirmed_admission,AdmissionCompletionError};
+    let phase=std::env::var("RSUITE_OUTBOX_ADMISSION_PHASE").unwrap();
+    let pg=std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
+    let a=scope(2);
+    let owner=pool(pg,"outbox_admission_a").await;
+    let outbox=OutboxRepository::new(a).unwrap();
+    let inbox=InboxRepository::new(a,"identity").unwrap();
+    let original=event(a,235);
+    let raw:Vec<String>=serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_A").unwrap()).unwrap();
+    let pin=[&raw[0][..],&raw[1][..],&raw[2][..]];
+    match phase.as_str() {
+        "send"=>{
+            let mut tx=owner.begin().await.unwrap();
+            sqlx::query("UPDATE identity.outbox_domain_effect SET applied=applied+1").execute(&mut *tx).await.unwrap();
+            outbox.enqueue(&mut tx,&original).await.unwrap();
+            tx.commit().await.unwrap();
+            let claim=outbox.claim(&owner,300).await.unwrap().unwrap();
+            assert_eq!(claim.generation(),1);
+            assert_eq!(complete_confirmed_admission(&owner,&claim,1,1,pin).await.unwrap_err(),AdmissionCompletionError::EvidenceConflict);
+            let nats=std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
+            let recovery=recovery::ScopedRecovery::new(connect(nats,"recovery-a").await,a,recovery_pin("a")).unwrap();
+            let mut producer=ScopedProducer::new(connect(nats,"producer-a").await,a);
+            assert_eq!(recovery.publish_admitted(&inbox,&owner,&mut producer,claim.envelope()).await.unwrap(),1);
+            assert!(outbox.inspect_publication(&owner,&original).await.unwrap().is_none());
+            // Exit after admission commit, before outbox completion.
+        }
+        "complete"=>{
+            let claim=outbox.claim(&owner,300).await.unwrap().unwrap();
+            assert_eq!(claim.generation(),2);
+            for (g,seq,p) in [(2,1,pin),(1,2,pin),(1,1,[pin[0],pin[1],pin[0]])] {
+                assert_eq!(complete_confirmed_admission(&owner,&claim,g,seq,p).await.unwrap_err(),AdmissionCompletionError::EvidenceConflict);
+            }
+            assert!(outbox.inspect_publication(&owner,&original).await.unwrap().is_none());
+            complete_confirmed_admission(&owner,&claim,1,1,pin).await.unwrap();
+            assert_eq!(complete_confirmed_admission(&owner,&claim,1,1,pin).await.unwrap_err(),AdmissionCompletionError::LeaseLost);
+            let receipt=outbox.inspect_publication(&owner,&original).await.unwrap().unwrap();
+            assert_eq!((receipt.generation(),receipt.sequence()),(2,1));
+            assert_eq!(outbox.release(&owner,&claim,0).await.unwrap_err(),RepositoryError::LeaseLost);
+        }
+        "observe"=>{
+            let receipt=outbox.inspect_publication(&owner,&original).await.unwrap().unwrap();
+            assert_eq!((receipt.generation(),receipt.sequence()),(2,1));
+            assert!(outbox.claim(&owner,30).await.unwrap().is_none());
+            let effects:i32=sqlx::query_scalar("SELECT applied FROM identity.outbox_domain_effect").fetch_one(&owner).await.unwrap();
+            assert_eq!(effects,1);
+            assert_eq!(state(&owner).await,(0,0));
+        }
+        _=>panic!("unknown outbox admission phase"),
+    }
 }

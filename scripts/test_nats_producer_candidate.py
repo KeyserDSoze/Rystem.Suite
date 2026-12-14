@@ -692,6 +692,31 @@ def interrupted_replay_contract(port, fixture, pg_port, workspace, command):
     print("Interrupted replay: intent, exact send, recovery-only confirmation, drain/release and broker-loss observation verified.", flush=True)
 
 
+def outbox_admission_contract(port, fixture, pg_port, workspace, command):
+    database = "outbox_admission_a"
+    pin = setup_admission_fixture(port, fixture, "a", database)
+    fixture.sql(database, (ROOT / "probes/postgres-outbox/schema.sql").read_text())
+    fixture.sql(database, (ROOT / "probes/inbox-ack/outbox_completion.sql").read_text())
+    fixture.sql(database, "CREATE TABLE identity.outbox_domain_effect(applied integer NOT NULL); INSERT INTO identity.outbox_domain_effect VALUES(0);")
+
+    def phase(name):
+        subprocess.run([*command, "real_outbox_admission_completion_recovery"],
+                       cwd=workspace, check=True, timeout=120,
+                       env={**os.environ, "RSUITE_RECOVERY_PIN_A": json.dumps(pin),
+                            "RSUITE_OUTBOX_ADMISSION_PHASE": name,
+                            "RSUITE_NATS_FIXTURE_PORT": str(port),
+                            "RSUITE_INBOX_FIXTURE_PORT": pg_port})
+
+    phase("send")
+    assert fixture.sql(database, "SELECT state,generation FROM identity.event_outbox;") == "leased|1"
+    fixture.sql(database, "UPDATE identity.event_outbox SET lease_until=clock_timestamp()-interval '1 second';")
+    phase("complete")
+    with connection(port, "admin-a", "fixture-admin-a") as admin:
+        assert admin.api("STREAM.INFO")["state"]["last_seq"] == 1
+        assert admin.api("STREAM.INFO")["state"]["messages"] == 1
+    phase("observe")
+
+
 def check_held_attribution_diagnostic(fixture, database, pin):
     # The candidate Python diagnostic uses the same authoritative gate.
     class HeldFixture:
@@ -1023,6 +1048,11 @@ def run(workspace, bundle, evidence):
         candidate = ROOT / "probes" / source_path
         if candidate.exists():
             shutil.copyfile(candidate, inbox_target / candidate.name)
+    for source, target in (("postgres-outbox/repository.rs", "outbox_repository.rs"),
+                           ("inbox-ack/outbox_completion.rs", "outbox_completion.rs")):
+        path = ROOT / "probes" / source
+        if path.exists():
+            shutil.copyfile(path, inbox_target / target)
     inbox_command = ["cargo", "test", "--locked", "-p", "r-suite-messaging",
                      "--test", "inbox_ack_candidate"]
     build = compile_candidate(inbox_command, workspace)
@@ -1045,6 +1075,7 @@ def run(workspace, bundle, evidence):
     replay_broker = name + "-replay"
     held_broker = name + "-held-confirmation"
     held_cancel_broker = name + "-held-cancellation"
+    outbox_broker = name + "-outbox-admission"
     gap_broker = name + "-gap-lifecycle"
     try:
         port = start_broker(name)
@@ -1251,6 +1282,7 @@ def run(workspace, bundle, evidence):
         interrupted_replay_contract(start_broker(replay_broker), fixture, pg_port, workspace, inbox_command)
         held_confirmation_contract(start_broker(held_broker), fixture, pg_port, workspace, inbox_command)
         held_cancellation_contract(start_broker(held_cancel_broker), fixture, pg_port, workspace, inbox_command)
+        outbox_admission_contract(start_broker(outbox_broker), fixture, pg_port, workspace, inbox_command)
         gap_port = start_broker(gap_broker)
         gap_lifecycle_contract(gap_port, fixture, pg_port, workspace, inbox_command)
         gap_suffix_contract(gap_port, fixture, pg_port, workspace, inbox_command)
@@ -1271,6 +1303,7 @@ def run(workspace, bundle, evidence):
         subprocess.run(["docker", "logs", replay_broker], check=False)
         subprocess.run(["docker", "logs", held_broker], check=False)
         subprocess.run(["docker", "logs", held_cancel_broker], check=False)
+        subprocess.run(["docker", "logs", outbox_broker], check=False)
         subprocess.run(["docker", "logs", gap_broker], check=False)
         raise
     finally:
@@ -1281,6 +1314,8 @@ def run(workspace, bundle, evidence):
         subprocess.run(["docker", "rm", "-f", "-v", held_broker], check=False,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["docker", "rm", "-f", "-v", held_cancel_broker], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["docker", "rm", "-f", "-v", outbox_broker], check=False,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["docker", "rm", "-f", "-v", admission_broker], check=False,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
