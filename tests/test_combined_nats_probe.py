@@ -198,3 +198,32 @@ class CombinedNatsTests(unittest.TestCase):
                 fixture_fence_evidence(original, pins, bad, pins, "a"*64, "b"*64)
         with self.assertRaises(ValueError):
             fixture_fence_evidence(original, pins, pins, pins, "not-a-digest", "b"*64)
+
+
+    def test_mixed_cleanup_plan_prioritizes_unrecorded_absence_without_mutation(self):
+        from nats_recovery_maintenance import classify_mixed_cleanup
+        plan=classify_mixed_cleanup(4,(0,2,3,4),(False,False,False,True),(6,))
+        self.assertEqual(plan.slots,((5,"originally_missing"),(6,"retained"),
+                                    (7,"absence_unrecorded"),(8,"absence_recorded")))
+        self.assertEqual((plan.next_action,plan.next_sequence),("observe_absence",7))
+        plan=classify_mixed_cleanup(4,(0,2,3,4),(False,False,True,True),(6,))
+        self.assertEqual((plan.next_action,plan.next_sequence),("cleanup",6))
+        plan=classify_mixed_cleanup(4,(0,2,3,4),(False,True,True,True),())
+        self.assertEqual((plan.next_action,plan.next_sequence),("ready_for_seal_check",None))
+        for sources,flags,present in (
+            ((0,2),(False,True),(6,)),  # recorded absence reappears
+            ((0,2),(False,False),(5,)), # originally missing reappears
+            ((0,2),(False,False),(7,)), # outside manifest
+            ((0,2),(False,False),(6,6)), # duplicate broker position
+            ((0,2),(True,False),()), # receipt for originally missing
+            ((0,2),(False,),()), # truncated flags
+            ((0,2,2),(False,False,False),()), # duplicate source
+            ((0,0),(False,False),()), # not a mixed manifest
+            ((0,2),(False,1),()), # non-boolean flag
+            ((0,33),(False,False),()), # invalid source
+            ((0,)+tuple(range(1,33)),(False,)*33,()), # over budget
+        ):
+            with self.subTest(sources=sources,flags=flags,present=present), self.assertRaises(ValueError):
+                classify_mixed_cleanup(4,sources,flags,present)
+        with self.assertRaises(ValueError):
+            classify_mixed_cleanup(-1,(0,2),(False,False),())
