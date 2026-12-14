@@ -2002,6 +2002,27 @@ impl ScopedRecovery {
             .await.map_err(RecoveryError::Inbox)
     }
 
+    /// Reserve a first outbox admission only for the exact live fenced claim.
+    /// No send or retry is performed; uncertainty leaves the reservation intact.
+    pub async fn reserve_outbox_publication(&self, repo:&InboxRepository, pool:&PgPool,
+        claim:&crate::outbox_repository::ClaimedEvent) -> Result<u64,RecoveryError>
+    {
+        use crate::outbox_completion::{reserve_outbox_admission,AdmissionCompletionError};
+        let event=claim.envelope();
+        if event.scope()!=self.scope || repo.consumer()!="identity" {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        let cursor=self.next_advisory(repo,pool).await?-1;
+        let capacity=self.publication_capacity(cursor,event).await?;
+        self.verify_incarnation().await?;
+        reserve_outbox_admission(pool,claim,cursor as i64,capacity,self.pin.values())
+            .await.map_err(|error|match error {
+                AdmissionCompletionError::ScopeMismatch=>RecoveryError::Inbox(InboxError::ScopeMismatch),
+                AdmissionCompletionError::Storage=>RecoveryError::Inbox(InboxError::Storage),
+                _=>RecoveryError::Inbox(InboxError::TerminalConflict),
+            })
+    }
+
     /// Shared conservative capacity check for new reservations and explicit
     /// replay of the exact already reserved frame.
     async fn publication_capacity(&self,cursor:u64,envelope:&EventEnvelope)

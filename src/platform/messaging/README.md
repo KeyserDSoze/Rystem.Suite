@@ -2707,3 +2707,15 @@ current or retired confirmation. Unproven, pending and cancelled results
 return NotConfirmed without sending or releasing anything. The real combined
 fixture exercises a distinct occupied sequence and cancellation without
 outbox completion. No automatic replay, migration or privilege change.
+
+## First outbox admission under an exact live lease (#356)
+
+The combined owner-only reservation acquires the checkpoint lock before the
+outbox row lock, verifies the canonical frame, exact live lease generation,
+absence of previous admission evidence and the original pinned capacity
+checks, then delegates to the existing admission routine in the same SQL
+transaction. It cannot reserve a previously pending, confirmed or cancelled
+event. The scoped recovery adapter obtains capacity from the pinned broker;
+there is no send in this operation and a committed reservation is not a
+reusable send authorization. Rollback and expired/wrong lease contracts are
+included; no production migration or privilege change.

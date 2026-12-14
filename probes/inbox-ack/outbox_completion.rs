@@ -165,6 +165,25 @@ pub async fn complete_discovered_admission(
     }
 }
 
+/// Trusted candidate-only adapter; capacity comes from the pinned recovery
+/// observation. The database atomically validates the live lease and history.
+pub(crate) async fn reserve_outbox_admission(
+    pool: &PgPool, claim: &ClaimedEvent, cursor: i64,
+    capacity: (i64,i64,i64,i64), pin: [&str;3],
+) -> Result<u64, AdmissionCompletionError> {
+    let event=claim.envelope();
+    let (high,count,slots,budget)=capacity;
+    let sequence:i64=sqlx::query_scalar("SELECT identity.reserve_outbox_admission(
+        $1::uuid,$2::uuid,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)")
+        .bind(uuid(event.scope().organization().as_bytes()))
+        .bind(uuid(event.id().as_bytes())).bind(event.encode()).bind(claim.generation())
+        .bind(cursor).bind(high).bind(count).bind(slots).bind(budget)
+        .bind(pin[0]).bind(pin[1]).bind(pin[2])
+        .fetch_one(pool).await.map_err(storage_error)?;
+    u64::try_from(sequence).ok().filter(|n|*n>0)
+        .ok_or(AdmissionCompletionError::EvidenceConflict)
+}
+
 fn storage_error(error: sqlx::Error) -> AdmissionCompletionError {
     match error.as_database_error().and_then(|db| db.code()).as_deref() {
         Some("55000") | Some("23505") => AdmissionCompletionError::EvidenceConflict,

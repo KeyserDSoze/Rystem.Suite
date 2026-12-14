@@ -324,3 +324,55 @@ BEGIN
 END;
 $body$;
 REVOKE ALL ON FUNCTION identity.inspect_outbox_admission_evidence(uuid,uuid,bytea) FROM PUBLIC;
+
+
+-- First admission for an exact live outbox lease. This is a reservation,
+-- not a broker acknowledgement; never reconstruct send permission from a
+-- previously committed pending reservation. Lock order: checkpoint, outbox.
+CREATE FUNCTION identity.reserve_outbox_admission(
+    p_org uuid,p_id uuid,p_frame bytea,p_lease_generation bigint,
+    p_cursor bigint,p_high bigint,p_count bigint,p_slots bigint,p_budget bigint,
+    p_events text,p_exhaustion text,p_durable text
+) RETURNS bigint
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    c identity.recovery_checkpoint%ROWTYPE;
+    stored identity.event_outbox%ROWTYPE;
+    evidence text;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'outbox reservation requires read committed' USING ERRCODE='25000';
+    END IF;
+    IF p_lease_generation IS NULL OR p_lease_generation<1 THEN
+        RAISE EXCEPTION 'invalid outbox lease' USING ERRCODE='23514';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity m
+                    WHERE m.singleton AND m.organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign outbox scope' USING ERRCODE='23503';
+    END IF;
+    SELECT q.* INTO c FROM identity.recovery_checkpoint q
+        WHERE q.organization_id=p_org AND q.consumer='identity' FOR UPDATE;
+    IF NOT FOUND OR c.events_created IS DISTINCT FROM p_events
+       OR c.exhaustion_created IS DISTINCT FROM p_exhaustion
+       OR c.consumer_created IS DISTINCT FROM p_durable THEN
+        RAISE EXCEPTION 'outbox reservation checkpoint conflict' USING ERRCODE='55000';
+    END IF;
+    SELECT e.status INTO evidence FROM identity.inspect_outbox_admission_evidence(p_org,p_id,p_frame) e;
+    IF NOT FOUND OR evidence IS DISTINCT FROM 'unproven' THEN
+        RAISE EXCEPTION 'outbox admission history blocks reservation' USING ERRCODE='55000';
+    END IF;
+    SELECT o.* INTO stored FROM identity.event_outbox o
+        WHERE o.organization_id=p_org AND o.event_id=p_id FOR UPDATE;
+    IF NOT FOUND OR stored.frame IS DISTINCT FROM p_frame
+       OR stored.generation IS DISTINCT FROM p_lease_generation
+       OR stored.state IS DISTINCT FROM 'leased'
+       OR stored.lease_until IS NULL OR stored.lease_until<=clock_timestamp()
+       OR EXISTS (SELECT 1 FROM identity.outbox_admission_completion l
+           WHERE l.organization_id=p_org AND l.event_id=p_id) THEN
+        RAISE EXCEPTION 'outbox lease lost or inconsistent' USING ERRCODE='55000';
+    END IF;
+    RETURN identity.reserve_recovery_admission(p_org,'identity',p_cursor,p_high,
+        p_count,p_slots,p_budget,p_id,p_frame,p_events,p_exhaustion,p_durable);
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.reserve_outbox_admission(uuid,uuid,bytea,bigint,bigint,bigint,bigint,bigint,bigint,text,text,text) FROM PUBLIC;
