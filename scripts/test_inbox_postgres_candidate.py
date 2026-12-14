@@ -1028,6 +1028,18 @@ def maintenance_hold_contract(f):
         pins=",".join(f"'{v}'" for v in pin)
         return f"SELECT identity.release_maintenance_hold('{org}','{consumer}','{id}',{generation},{pins});"
 
+    # Owner fault injection is transactional: do not repair or persist drift.
+    clear_pointer=f"UPDATE identity.recovery_checkpoint SET maintenance_hold_id=NULL WHERE consumer='{consumer}'; "
+    for operation in (reserve(pin=NEW_PIN),opening(id=event_id(249),generation=2,pin=NEW_PIN),release()):
+        f.sql(a,"BEGIN; "+clear_pointer+operation,fail="55000")
+        assert held()==hold_id
+    orphan=(f"INSERT INTO identity.maintenance_hold(organization_id,consumer,hold_id,generation,"
+            f"events_created,exhaustion_created,consumer_created) VALUES ({key},'{event_id(249)}',2,{new}); ")
+    f.sql(a,"BEGIN; "+orphan+release(),fail="55000")
+    assert held()==hold_id
+    assert f.sql(a,f"SELECT count(*) FROM identity.maintenance_hold WHERE consumer='{consumer}';")=="1"
+    assert f.sql(a,f"SELECT count(*) FROM identity.maintenance_release WHERE consumer='{consumer}';")=="0"
+
     f.sql(a,release(id=event_id(0)),fail="23514")
     f.sql(a,release(generation=1,pin=PIN),fail="55000")
     f.sql(a,release(pin=PIN),fail="55000")
