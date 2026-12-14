@@ -633,10 +633,18 @@ def gap_review_contract(f):
     for role in ("outbox_a_writer", "outbox_a_relay"):
         f.sql(a, review(), role=role, fail="42501")
         f.sql(a, "SELECT * FROM identity.recovery_gap_review;", role=role, fail="42501")
+    def revalidate(**kwargs):
+        return review(**kwargs).removesuffix(");") + ",true);"
+
+    f.sql(a, revalidate(), fail="55000")
+    assert snapshot() == "1|1|f|1|1|0"
     assert f.sql(a, "BEGIN; " + review() + " ROLLBACK;") == "recorded"
     assert snapshot() == "1|1|f|1|1|0"
     assert f.sql(a, review()) == "recorded"
     assert f.sql(a, review()) == "duplicate"
+    assert f.sql(a, revalidate()) == "duplicate"
+    f.sql(a, revalidate(review_id=204), fail="55000")
+    f.sql(a, revalidate(numbers=(201,)), fail="23505")
     f.sql(a, review(numbers=(201,)), fail="23505")
     f.sql(a, review(advisory_high=3), fail="23505")
     assert f.sql(a, f"SELECT missing_advisory,advisory_high,source_high,array_to_string(outcomes,',') "
@@ -867,8 +875,15 @@ def admission_contract(f):
     f.sql(a, "SELECT " + confirm(pin=NEW_PIN) + ";", fail="55000")
     assert f.sql(a, "BEGIN; SELECT " + confirm() + "; ROLLBACK;") == "confirmed"
     assert state(a) == "0|1|t"
+    assert f.sql(a, f"SELECT count(*) FROM identity.admission_confirmation WHERE consumer='{consumer}';") == "0"
     assert f.sql(a, "SELECT " + confirm() + ";") == "confirmed"
     assert state(a) == "1|0|f"
+    assert f.sql(a, f"SELECT generation,source_sequence,event_id FROM identity.admission_confirmation WHERE consumer='{consumer}';") == "1|1|" + event_id(161)
+    for operation in ("UPDATE identity.admission_confirmation SET source_sequence=source_sequence",
+                      "DELETE FROM identity.admission_confirmation","TRUNCATE identity.admission_confirmation"):
+        f.sql(a, operation + ";", fail="55000")
+    for role in ("outbox_a_writer", "outbox_a_relay"):
+        f.sql(a,"SELECT * FROM identity.admission_confirmation;",role=role,fail="42501")
     f.sql(a, "SELECT " + confirm() + ";", fail="55000")
     f.sql(a, "SELECT " + reserve(162) + ";", fail="55000")
     assert f.sql(a, "SELECT " + reserve(162, source_high=1, source_count=1, source_slots=1) + ";") == "2"
@@ -938,6 +953,9 @@ def cancellation_contract(f):
     assert f.sql(a, cancel(number=183, occupied=184, seq=2)) == "cancelled"
     assert state(a) == "2|0|f"
     assert f.sql(a, "SELECT count(*) FROM identity.admission_cancellation;") == "2"
+    for operation in ("UPDATE identity.admission_cancellation SET source_sequence=source_sequence",
+                      "DELETE FROM identity.admission_cancellation","TRUNCATE identity.admission_cancellation"):
+        f.sql(a, operation + ";", fail="55000")
     for role in ("outbox_a_writer", "outbox_a_relay"):
         f.sql(a, cancel(), role=role, fail="42501")
         f.sql(a, "SELECT * FROM identity.admission_cancellation;", role=role, fail="42501")
