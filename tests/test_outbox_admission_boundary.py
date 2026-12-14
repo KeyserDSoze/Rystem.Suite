@@ -182,3 +182,18 @@ class OutboxAdmissionBoundary(unittest.TestCase):
         self.assertLess(body.index("self.state=RelaySupervisorState::Started"),body.index("drive_relay_session("))
         self.assertLess(body.index("drive_relay_session("),body.index("self.state=RelaySupervisorState::Finished"))
         self.assertNotIn("tokio::spawn",body)
+
+    def test_producer_scope_checked_before_durable_relay_operations(self):
+        source = (ROOT / "probes/inbox-ack/recovery.rs").read_text(encoding="utf-8")
+        for method, operation in (
+            ("publish_admitted", "self.reserve_publication("),
+            ("publish_outbox_once", "self.reserve_outbox_publication("),
+            ("publish_next_outbox_once", "self.verify_incarnation("),
+            ("relay_tick", "recover_next_confirmed("),
+            ("run_supervised_relay", "supervisor.run("),
+            ("replay_held_pending", "self.pending_replay_evidence("),
+        ):
+            with self.subTest(method=method):
+                body = source.split("pub async fn " + method + "(", 1)[1]
+                body = body.split("\n    }", 1)[0]
+                self.assertLess(body.index("producer.scope()"), body.index(operation))

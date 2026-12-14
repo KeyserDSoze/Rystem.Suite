@@ -2426,6 +2426,21 @@ async fn real_outbox_admission_completion_recovery() {
             let before:Vec<(Vec<u8>,i64,String)>=sqlx::query_as(
                 "SELECT uuid_send(event_id),generation,state FROM identity.event_outbox ORDER BY event_id")
                 .fetch_all(&owner).await.unwrap();
+            for foreign_scope in [scope(3),EventScope::new(a.organization(),Application::Mail)] {
+                let mut wrong=ScopedProducer::new(connect(nats,"producer-a").await,foreign_scope);
+                assert_eq!(recovery.publish_admitted(&inbox,&owner,&mut wrong,&fresh_event).await.unwrap_err(),
+                    recovery::RecoveryError::Inbox(InboxError::ScopeMismatch));
+                assert_eq!(recovery.publish_next_outbox_once(&outbox,&inbox,&owner,&mut wrong,30).await.unwrap_err(),
+                    FirstPublicationTickError::ScopeMismatch);
+                assert_eq!(recovery.relay_tick(&outbox,&inbox,&owner,&mut wrong,30).await.unwrap_err(),
+                    RelayTickError::ScopeMismatch);
+                let mut supervisor=recovery::RelaySupervisor::new(a,recovery::RelayRunConfig::new(30,10,20,3).unwrap()).unwrap();
+                let (_stop,receiver)=tokio::sync::watch::channel(false);
+                assert_eq!(recovery.run_supervised_relay(&outbox,&inbox,&owner,&mut wrong,&mut supervisor,receiver).await.unwrap_err(),
+                    recovery::RelaySupervisorError::ScopeMismatch);
+                assert_eq!(supervisor.state(),recovery::RelaySupervisorState::Ready);
+                assert_eq!(inspect_admission_evidence(&owner,&fresh_event).await.unwrap(),AdmissionEvidence::Unproven);
+            }
             let ready=recovery.inspect_relay_readiness(&outbox,&inbox,&owner).await.unwrap();
             assert!(matches!(ready,RelayReadiness::ReadyToProbe{generation:2,cursor:0}));
             let after:Vec<(Vec<u8>,i64,String)>=sqlx::query_as(
@@ -2466,10 +2481,14 @@ async fn real_outbox_admission_completion_recovery() {
             tx.commit().await.unwrap();
             let claim=outbox.claim_for_first_publication(&owner,300,pin).await.unwrap().unwrap();
             assert_eq!(claim.envelope().encode(),uncertain.encode());
-            // Wrong-scope producer denies the send. Even a failed transport
-            // result must not clear the committed reservation or retry.
             let mut wrong=ScopedProducer::new(connect(nats,"producer-a").await,scope(3));
-            assert!(matches!(recovery.publish_outbox_once(&inbox,&owner,&mut wrong,&claim).await,
+            assert_eq!(recovery.publish_outbox_once(&inbox,&owner,&mut wrong,&claim).await.unwrap_err(),
+                OutboxRelayError::Reservation(recovery::RecoveryError::Inbox(InboxError::ScopeMismatch)));
+            assert_eq!(inspect_admission_evidence(&owner,&uncertain).await.unwrap(),AdmissionEvidence::Unproven);
+            // Correct configured scope but wrong independently authenticated
+            // broker credentials: the send is genuinely unconfirmed.
+            let mut wrong_credentials=ScopedProducer::new(connect(nats,"producer-b").await,a);
+            assert!(matches!(recovery.publish_outbox_once(&inbox,&owner,&mut wrong_credentials,&claim).await,
                 Err(OutboxRelayError::UncertainPublication{sequence:5,..})));
             assert_eq!(inspect_admission_evidence(&owner,&uncertain).await.unwrap(),AdmissionEvidence::Pending);
             assert_eq!(recover_claimed_admission(&owner,&claim).await.unwrap(),ClaimRecovery::Pending);
@@ -2487,6 +2506,8 @@ async fn real_outbox_admission_completion_recovery() {
                 WHERE state='leased'").execute(&owner).await.unwrap();
             // Even while a new send is blocked, one confirmed event can
             // complete. No second action may follow that recovery tick.
+            assert_eq!(recovery.relay_tick(&outbox,&inbox,&owner,&mut wrong,30).await.unwrap_err(),RelayTickError::ScopeMismatch);
+            assert!(outbox.inspect_publication(&owner,&confirmed).await.unwrap().is_none());
             let recovered=match recovery.relay_tick(&outbox,&inbox,&owner,&mut producer,30).await.unwrap() {
                 RelayTick::Recovered(receipt)=>receipt,
                 _=>panic!("recovery must take precedence"),

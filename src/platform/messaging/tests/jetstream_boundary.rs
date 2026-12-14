@@ -24,6 +24,7 @@ fn event(scope: EventScope) -> EventEnvelope {
 fn publish_derives_wire_metadata_and_reuses_identity_on_retry() {
     let own = scope(2, Application::Identity);
     let boundary = JetStreamBoundary::new(own);
+    assert_eq!(boundary.scope(), own);
     let event = event(own);
     let first = boundary.prepare(&event).unwrap();
     let retry = boundary.prepare(&event).unwrap();
