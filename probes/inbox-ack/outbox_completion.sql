@@ -31,6 +31,7 @@ LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $$
 DECLARE
     c identity.recovery_checkpoint%ROWTYPE;
     historical identity.recovery_retired%ROWTYPE;
+    stored identity.event_outbox%ROWTYPE;
     discovered record;
     changed boolean;
 BEGIN
@@ -98,6 +99,17 @@ BEGIN
        OR discovered.exhaustion_created IS DISTINCT FROM p_exhaustion
        OR discovered.consumer_created IS DISTINCT FROM p_durable THEN
         RAISE EXCEPTION 'outbox admission discovery conflict' USING ERRCODE='55000';
+    END IF;
+    -- An UPDATE predicate can be evaluated before waiting for an
+    -- unchanged tuple lock. Acquire the row explicitly, then sample the
+    -- database clock; a lease expiring during the wait is no longer live.
+    SELECT o.* INTO stored FROM identity.event_outbox o
+        WHERE o.organization_id=p_org AND o.event_id=p_id FOR UPDATE;
+    IF NOT FOUND OR stored.frame IS DISTINCT FROM p_frame
+       OR stored.generation IS DISTINCT FROM p_lease_generation
+       OR stored.state IS DISTINCT FROM 'leased'
+       OR stored.lease_until IS NULL OR stored.lease_until<=clock_timestamp() THEN
+        RETURN false;
     END IF;
     WITH updated AS (
         UPDATE identity.event_outbox

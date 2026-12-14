@@ -2854,3 +2854,14 @@ Policy stop reasons take precedence over a simultaneous shutdown. The report
 contains an exit reason and process-local counters. Dropping the outer future
 is not graceful shutdown; callers must retain and await it. No spawned task,
 production service enrollment, lease release or automatic resend.
+
+## Completion lease expiry after row lock (#369)
+
+The shared current/retired admission completion explicitly locks the exact
+outbox row after the checkpoint lock and rechecks the live generation and
+lease against the database clock after acquisition. A lease that expires
+while waiting on an unchanged row cannot complete or insert attribution.
+The real combined regression observes a lock wait using PostgreSQL blocking
+PIDs, holds the row past expiry, then verifies no completion before successor
+reclaim. The ordinary standalone outbox routines are unchanged in this
+increment. No production migration or privilege change.
