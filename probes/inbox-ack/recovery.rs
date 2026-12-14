@@ -45,6 +45,13 @@ pub enum PendingSequenceStatus {
     DistinctRetainedOccupant { sequence: u64, source_high: u64 },
 }
 
+/// Cross-system evidence snapshot, not authority to confirm, resend or cancel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingTerminalObservation {
+    Idle,
+    Pending { position: PendingSequenceStatus, terminal: TerminalOutcome },
+}
+
 /// A terminal-state snapshot for one retained source sequence.
 /// No receipt does not imply exhaustion or confer authority to mutate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1098,6 +1105,51 @@ impl ScopedRecovery {
                 Ok(PendingSequenceStatus::DistinctRetainedOccupant { sequence, source_high: high }),
             _ => Err(RecoveryError::InvalidEvidence),
         }
+    }
+
+    /// Observe the exact reserved event's durable terminal state even if
+    /// the broker position is missing or occupied by a different event.
+    /// No terminal receipt proves the reserved publication occurred.
+    pub async fn inspect_pending_terminal(&self, repo:&InboxRepository, pool:&PgPool)
+        -> Result<PendingTerminalObservation,RecoveryError>
+    {
+        if repo.consumer()!="identity" { return Err(RecoveryError::InvalidEvidence); }
+        if repo.scope()!=self.scope { return Err(RecoveryError::Inbox(InboxError::ScopeMismatch)); }
+        self.verify_incarnation().await?;
+        let before=repo.load_pending_admission(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?;
+        let position=self.inspect_pending_sequence(repo,pool).await?;
+        let result=match &before {
+            None if position==PendingSequenceStatus::Idle=>PendingTerminalObservation::Idle,
+            Some((event,sequence))=>{
+                let observed=match position {
+                    PendingSequenceStatus::Unallocated{sequence,..} |
+                    PendingSequenceStatus::AllocatedMissing{sequence,..} |
+                    PendingSequenceStatus::ExactRetainedPublication{sequence,..} |
+                    PendingSequenceStatus::DistinctRetainedOccupant{sequence,..}=>sequence,
+                    PendingSequenceStatus::Idle=>return Err(RecoveryError::Inbox(InboxError::TerminalConflict)),
+                };
+                if observed!=*sequence { return Err(RecoveryError::Inbox(InboxError::TerminalConflict)); }
+                let terminal=repo.reconcile(pool,&event.subject(),&event.encode(),*sequence)
+                    .await.map_err(RecoveryError::Inbox)?;
+                if self.inspect_pending_sequence(repo,pool).await?!=position
+                    || repo.reconcile(pool,&event.subject(),&event.encode(),*sequence)
+                        .await.map_err(RecoveryError::Inbox)?!=terminal
+                {
+                    return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+                }
+                PendingTerminalObservation::Pending{position,terminal}
+            }
+            _=>return Err(RecoveryError::Inbox(InboxError::TerminalConflict)),
+        };
+        self.verify_incarnation().await?;
+        let after=repo.load_pending_admission(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?;
+        let same=match (&before,&after) {
+            (None,None)=>true,
+            (Some((a,x)),Some((b,y)))=>x==y && a.encode()==b.encode(),
+            _=>false,
+        };
+        if !same { return Err(RecoveryError::Inbox(InboxError::TerminalConflict)); }
+        Ok(result)
     }
 
     // Confirm only the observed reservation, never a later one found by a
