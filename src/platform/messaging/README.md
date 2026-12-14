@@ -2696,3 +2696,14 @@ for the same event; ambiguity, frame collision and invalid boundaries fail
 closed. Pending, cancelled and unproven are non-actionable observations; none
 permits automatic resend. The SQL wrapper delimiters are corrected and covered
 by a static regression contract. No production migration or privilege change.
+
+## Checkpoint-locked discovered admission completion (#355)
+
+The shared SQL write boundary revalidates exact event-keyed evidence under
+the checkpoint lock, before updating the fenced lease. Multiple confirmations,
+conflicting cancellation history and stale current/retired references fail
+closed. The explicit Rust dispatcher accepts only a previously observed
+current or retired confirmation. Unproven, pending and cancelled results
+return NotConfirmed without sending or releasing anything. The real combined
+fixture exercises a distinct occupied sequence and cancellation without
+outbox completion. No automatic replay, migration or privilege change.

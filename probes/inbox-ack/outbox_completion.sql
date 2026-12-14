@@ -31,6 +31,7 @@ LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $$
 DECLARE
     c identity.recovery_checkpoint%ROWTYPE;
     historical identity.recovery_retired%ROWTYPE;
+    discovered record;
     changed boolean;
 BEGIN
     IF current_setting('transaction_isolation') <> 'read committed' THEN
@@ -84,6 +85,19 @@ BEGIN
            WHERE k.organization_id=p_org AND k.consumer='identity'
              AND k.generation=p_admission_generation AND k.source_sequence=p_sequence) THEN
         RAISE EXCEPTION 'outbox admission evidence conflict' USING ERRCODE='55000';
+    END IF;
+    -- Revalidate the event-keyed observation after acquiring the checkpoint
+    -- lock. A previously observed reference is not an independent write token.
+    SELECT e.* INTO discovered
+        FROM identity.inspect_outbox_admission_evidence(p_org,p_id,p_frame) e;
+    IF NOT FOUND
+       OR discovered.status IS DISTINCT FROM (CASE WHEN p_retired THEN 'retired' ELSE 'current' END)
+       OR discovered.admission_generation IS DISTINCT FROM p_admission_generation
+       OR discovered.source_sequence IS DISTINCT FROM p_sequence
+       OR discovered.events_created IS DISTINCT FROM p_events
+       OR discovered.exhaustion_created IS DISTINCT FROM p_exhaustion
+       OR discovered.consumer_created IS DISTINCT FROM p_durable THEN
+        RAISE EXCEPTION 'outbox admission discovery conflict' USING ERRCODE='55000';
     END IF;
     WITH updated AS (
         UPDATE identity.event_outbox

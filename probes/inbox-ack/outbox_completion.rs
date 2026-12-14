@@ -9,6 +9,7 @@ pub enum AdmissionCompletionError {
     InvalidReference,
     ScopeMismatch,
     EvidenceConflict,
+    NotConfirmed,
     LeaseLost,
     Storage,
 }
@@ -146,6 +147,21 @@ pub async fn inspect_admission_evidence(
             }
         },
         _=>Err(AdmissionCompletionError::EvidenceConflict),
+    }
+}
+
+/// Execute exactly one non-sending action using an explicitly observed
+/// confirmation. The SQL operation revalidates the reference under lock.
+pub async fn complete_discovered_admission(
+    pool: &PgPool, claim: &ClaimedEvent, observed: &AdmissionEvidence,
+) -> Result<(), AdmissionCompletionError> {
+    match observed {
+        AdmissionEvidence::Current(reference) =>
+            complete_confirmed_admission(pool,claim,reference.generation(),reference.sequence(),reference.pin()).await,
+        AdmissionEvidence::Retired(reference) =>
+            complete_retired_confirmed_admission(pool,claim,reference.generation(),reference.sequence(),reference.pin()).await,
+        AdmissionEvidence::Unproven | AdmissionEvidence::Pending | AdmissionEvidence::Cancelled =>
+            Err(AdmissionCompletionError::NotConfirmed),
     }
 }
 
