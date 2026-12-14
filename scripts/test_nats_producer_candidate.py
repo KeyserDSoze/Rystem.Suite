@@ -692,6 +692,24 @@ def interrupted_replay_contract(port, fixture, pg_port, workspace, command):
     print("Interrupted replay: intent, exact send, recovery-only confirmation, drain/release and broker-loss observation verified.", flush=True)
 
 
+def check_held_attribution_diagnostic(fixture, database, pin):
+    # The candidate Python diagnostic uses the same authoritative gate.
+    class HeldFixture:
+        def sql(self, db, *args, **kwargs):
+            assert db == "outbox_a"
+            return fixture.sql(database, *args, **kwargs)
+
+    diagnostic = HeldFixture()
+    before = admission_blockers(diagnostic, ORG_A, pin)
+    assert before["maintenance_held"] and not before["pending_reservation"]
+    fixture.sql(database, "UPDATE identity.recovery_checkpoint SET admission_floor=0;")
+    try:
+        expect_invalid(admission_blockers, diagnostic, ORG_A, pin)
+    finally:
+        fixture.sql(database, "UPDATE identity.recovery_checkpoint SET admission_floor=1;")
+    assert admission_blockers(diagnostic, ORG_A, pin) == before
+
+
 def seal_and_replace_drained_held_fixture(port, fixture, database, pin):
     # The independent fixture consumer has already ACKed the exact event.
     # Only the supervisor can mutate topology; no runtime rotation authority.
@@ -731,6 +749,7 @@ def held_confirmation_contract(port, fixture, pg_port, workspace, command):
 
     phase("sent")
     phase("confirm")
+    check_held_attribution_diagnostic(fixture, "held_confirmation_a", pin)
     phase("drain")
     fresh = seal_and_replace_drained_held_fixture(port, fixture, "held_confirmation_a", pin)
     phase("finalized")
@@ -754,6 +773,7 @@ def held_cancellation_contract(port, fixture, pg_port, workspace, command):
         assert admin.api("STREAM.INFO")["state"]["last_seq"] == 0
     phase("occupied")
     phase("cancel")
+    check_held_attribution_diagnostic(fixture, "held_cancellation_a", pin)
     phase("drain")
     fresh = seal_and_replace_drained_held_fixture(port, fixture, "held_cancellation_a", pin)
     phase("finalized")

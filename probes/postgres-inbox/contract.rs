@@ -529,6 +529,13 @@ async fn real_retired_admission_finalization_receipts() {
     assert_eq!(repo.cancel_held_admission(&owner,&pending,cancel_hold,2,&occupant,old).await.unwrap_err(),InboxError::TerminalConflict);
     assert_eq!(repo.inspect_replay_status(&owner,&pending,cancel_hold,2,old).await.unwrap(),ReplayIntentStatus::Cancelled);
     repo.release_maintenance_hold(&owner,cancel_hold,old).await.unwrap();
+    sqlx::query("UPDATE identity.recovery_checkpoint SET admission_floor=1 WHERE consumer='retired-admission-projection'")
+        .execute(&owner).await.unwrap();
+    assert_eq!(repo.open_maintenance_hold(&owner,repository::MaintenanceHoldCommand{hold_id:[249;16],generation:1},old)
+        .await.unwrap_err(),InboxError::TerminalConflict);
+    sqlx::query("UPDATE identity.recovery_checkpoint SET admission_floor=2 WHERE consumer='retired-admission-projection'")
+        .execute(&owner).await.unwrap();
+    assert!(repo.inspect_admission_blockers(&owner,old).await.unwrap().is_clear());
     assert_eq!(repo.inspect_retired_admission(&owner,&first,1,1,old).await.unwrap_err(),InboxError::TerminalConflict);
     sqlx::query("SELECT identity.seal_recovery_checkpoint(organization_id,'retired-admission-projection',0,$1,$2,$3)
         FROM r_suite.organization_identity").bind(old[0]).bind(old[1]).bind(old[2]).execute(&owner).await.unwrap();
@@ -792,6 +799,7 @@ async fn real_held_confirmation_requires_exact_current_hold() {
         .execute(&owner).await.unwrap();
     assert_eq!(repo.inspect_admission_blockers(&owner,pin).await.unwrap_err(),InboxError::TerminalConflict);
     assert_eq!(repo.load_pending_admission(&owner,pin).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.open_maintenance_hold(&owner,hold,pin).await.unwrap_err(),InboxError::TerminalConflict);
     assert!(repo.release_maintenance_hold(&owner,hold,pin).await.is_err());
     assert!(sqlx::query("SELECT identity.seal_recovery_checkpoint(organization_id,'rust-held-confirmation',0,$1,$2,$3)
         FROM r_suite.organization_identity").bind(pin[0]).bind(pin[1]).bind(pin[2]).execute(&owner).await.is_err());
