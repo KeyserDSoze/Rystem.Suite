@@ -26,3 +26,16 @@ class OutboxAdmissionBoundary(unittest.TestCase):
         self.assertIn("STABLE SECURITY INVOKER", body)
         self.assertNotRegex(body, r"\b(INSERT INTO|UPDATE identity|DELETE FROM|TRUNCATE|FOR UPDATE)\b")
         self.assertIn("LIMIT 2", body)
+
+    def test_outbox_reservation_locks_checkpoint_before_lease(self):
+        source = SQL.read_text(encoding="utf-8")
+        body = source.split("CREATE FUNCTION identity.reserve_outbox_admission(", 1)[1]
+        body = body.split("REVOKE ALL ON FUNCTION", 1)[0]
+        self.assertIn("VOLATILE SECURITY INVOKER", body)
+        checks = ("FROM identity.recovery_checkpoint", "FOR UPDATE",
+                  "identity.inspect_outbox_admission_evidence", "FROM identity.event_outbox",
+                  "FOR UPDATE", "lease_until", "identity.reserve_recovery_admission")
+        offset = 0
+        for check in checks:
+            offset = body.index(check, offset) + len(check)
+        self.assertIn("'unproven'", body)

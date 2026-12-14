@@ -2139,8 +2139,30 @@ async fn real_outbox_admission_completion_recovery() {
             let nats=std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
             let recovery=recovery::ScopedRecovery::new(connect(nats,"recovery-a").await,a,recovery_pin("a")).unwrap();
             let mut producer=ScopedProducer::new(connect(nats,"producer-a").await,a);
-            let sequence=recovery.reserve_publication(&inbox,&owner,claim.envelope()).await.unwrap();
+            // A rollback of the exact lease-bound reservation leaves no
+            // admission state; an expired lease must not reserve at all.
+            let reserve="SELECT identity.reserve_outbox_admission(
+                o.organization_id,o.event_id,o.frame,o.generation,0,0,0,8,8,$1,$2,$3)
+                FROM identity.event_outbox o";
+            let mut rollback=owner.begin().await.unwrap();
+            let reserved:i64=sqlx::query_scalar(reserve).bind(pin[0]).bind(pin[1]).bind(pin[2])
+                .fetch_one(&mut *rollback).await.unwrap();
+            assert_eq!(reserved,1);
+            rollback.rollback().await.unwrap();
+            assert_eq!(inspect_admission_evidence(&owner,claim.envelope()).await.unwrap(),AdmissionEvidence::Unproven);
+            let mut expired=owner.begin().await.unwrap();
+            sqlx::query("UPDATE identity.event_outbox SET lease_until=clock_timestamp()-interval '1 second'")
+                .execute(&mut *expired).await.unwrap();
+            let denied=sqlx::query_scalar::<_,i64>(reserve).bind(pin[0]).bind(pin[1]).bind(pin[2])
+                .fetch_one(&mut *expired).await.unwrap_err();
+            assert_eq!(denied.as_database_error().and_then(|db|db.code()).as_deref(),Some("55000"));
+            expired.rollback().await.unwrap();
+            assert_eq!(inspect_admission_evidence(&owner,claim.envelope()).await.unwrap(),AdmissionEvidence::Unproven);
+            let wrong=reserve.replace("o.generation,0","o.generation+1,0");
+            assert!(sqlx::query_scalar::<_,i64>(&wrong).bind(pin[0]).bind(pin[1]).bind(pin[2]).fetch_one(&owner).await.is_err());
+            let sequence=recovery.reserve_outbox_publication(&inbox,&owner,&claim).await.unwrap();
             assert_eq!(sequence,1);
+            assert!(recovery.reserve_outbox_publication(&inbox,&owner,&claim).await.is_err());
             assert_eq!(inspect_admission_evidence(&owner,claim.envelope()).await.unwrap(),AdmissionEvidence::Pending);
             assert_eq!(complete_discovered_admission(&owner,&claim,&AdmissionEvidence::Pending).await.unwrap_err(),AdmissionCompletionError::NotConfirmed);
             producer.publish_expected(claim.envelope(),sequence).await.unwrap();
@@ -2156,6 +2178,9 @@ async fn real_outbox_admission_completion_recovery() {
             let AdmissionEvidence::Current(ref reference)=evidence else {panic!("expected current confirmation")};
             assert_eq!((reference.generation(),reference.sequence()),(1,1));
             assert_eq!(reference.pin(),pin);
+            let nats=std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
+            let recovery=recovery::ScopedRecovery::new(connect(nats,"recovery-a").await,a,recovery_pin("a")).unwrap();
+            assert!(recovery.reserve_outbox_publication(&inbox,&owner,&claim).await.is_err());
             let altered=EventEnvelope::new(original.id(),a,original.kind().clone(),original.version(),101,b"changed").unwrap();
             assert_eq!(inspect_admission_evidence(&owner,&altered).await.unwrap_err(),AdmissionCompletionError::EvidenceConflict);
             assert_eq!(inspect_admission_evidence(&owner,&event(scope(3),235)).await.unwrap_err(),AdmissionCompletionError::ScopeMismatch);
@@ -2196,7 +2221,10 @@ async fn real_outbox_admission_completion_recovery() {
             let nats=std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
             let recovery=recovery::ScopedRecovery::new(connect(nats,"recovery-a").await,a,recovery_pin("a")).unwrap();
             let mut producer=ScopedProducer::new(connect(nats,"producer-a").await,a);
-            assert_eq!(recovery.publish_admitted(&inbox,&owner,&mut producer,claim.envelope()).await.unwrap(),2);
+            let seq=recovery.reserve_outbox_publication(&inbox,&owner,&claim).await.unwrap();
+            assert_eq!(seq,2);
+            producer.publish_expected(claim.envelope(),seq).await.unwrap();
+            assert_eq!(recovery.reconcile_publication(&inbox,&owner,claim.envelope()).await.unwrap(),2);
             assert!(outbox.inspect_publication(&owner,&second).await.unwrap().is_none());
         }
         "drain"=>{
@@ -2269,13 +2297,14 @@ async fn real_outbox_admission_completion_recovery() {
             let nats=std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
             let recovery=recovery::ScopedRecovery::new(connect(nats,"recovery-a").await,a,recovery_pin("a")).unwrap();
             let mut producer=ScopedProducer::new(connect(nats,"producer-a").await,a);
-            let seq=recovery.reserve_publication(&inbox,&owner,claim.envelope()).await.unwrap();
+            let seq=recovery.reserve_outbox_publication(&inbox,&owner,&claim).await.unwrap();
             assert_eq!(seq,2);
             // Deliberate competing publisher outside trusted admission.
             producer.publish_expected(&occupant,seq).await.unwrap();
             assert_eq!(recovery.cancel_fenced_pending(&inbox,&owner).await.unwrap(),seq);
             let observed=inspect_admission_evidence(&owner,claim.envelope()).await.unwrap();
             assert_eq!(observed,AdmissionEvidence::Cancelled);
+            assert!(recovery.reserve_outbox_publication(&inbox,&owner,&claim).await.is_err());
             assert_eq!(complete_discovered_admission(&owner,&claim,&observed).await.unwrap_err(),AdmissionCompletionError::NotConfirmed);
             assert_eq!(complete_confirmed_admission(&owner,&claim,2,seq,pin).await.unwrap_err(),AdmissionCompletionError::EvidenceConflict);
             assert!(outbox.inspect_publication(&owner,&cancelled).await.unwrap().is_none());
