@@ -845,6 +845,42 @@ def mixed_gap_manifest_contract(f):
     assert f.sql(a,f"SELECT count(*) FROM identity.recovery_mixed_gap_manifest WHERE consumer='{consumer}';")=="0"
     assert f.sql(a,manifest())=="recorded"
     assert f.sql(a,manifest())=="duplicate"
+    # Exact cleanup query revalidates terminal evidence and cannot return
+    # a slot that was missing when the manifest was captured.
+    def cleanup(sequence=3,ref=fence,pin=PIN):
+        pins=",".join(f"'{v}'" for v in pin)
+        return f"SELECT identity.inspect_mixed_gap_cleanup({key},'{review}','{ref}','{hold}',{sequence},{pins});"
+    import json
+    evidence=json.loads(f.sql(a,cleanup()))
+    assert (evidence["cursor"],evidence["high"],evidence["source_sequence"])==(1,4,2)
+    assert evidence["advisory_hex"]==payload and evidence["source_hex"]==envelope(ORG_A,218).hex()
+    f.sql(a,cleanup(2),fail="55000")
+    f.sql(a,cleanup(4),fail="55000")
+    f.sql(a,cleanup(ref=event_id(219)),fail="55000")
+    f.sql(a,cleanup(pin=NEW_PIN),fail="55000")
+    for role in ("outbox_a_writer","outbox_a_relay"):
+        f.sql(a,cleanup(),role=role,fail="42501")
+    # Manifest freezes the original cursor even if a trusted caller
+    # supplies a seemingly valid frame for the next missing advisory.
+    advance="SELECT "+checkpoint(ORG_A,218,2,consumer=consumer,sequence=2)+";"
+    assert f.sql(a,"SELECT "+checkpoint(ORG_A,217,1,consumer=consumer,sequence=1)+";")=="duplicate"
+    f.sql(a,advance,fail="55000")
+    lost=f"DELETE FROM identity.recovery_incident WHERE consumer='{consumer}'; "
+    release=f"SELECT identity.release_maintenance_hold({key},'{hold}',1,{old});"
+    generic_seal=f"SELECT identity.seal_recovery_checkpoint({key},1,{old});"
+    rotation=f"SELECT identity.rotate_recovery_checkpoint({key},1,{old},{new});"
+    f.sql(a,"BEGIN; "+lost+release,fail="55000")
+    f.sql(a,"BEGIN; "+lost+generic_seal,fail="55000")
+    f.sql(a,"BEGIN; "+lost+advance,fail="55000")
+    f.sql(a,"BEGIN; "+lost+cleanup(),fail="55000")
+    f.sql(a,"BEGIN; "+lost+f"UPDATE identity.recovery_checkpoint SET sealed=true WHERE consumer='{consumer}'; "+rotation,fail="55000")
+    # A forged release plus lost incident must not authorize new admission.
+    released=(f"INSERT INTO identity.maintenance_release(organization_id,consumer,hold_id,generation,"
+              f"events_created,exhaustion_created,consumer_created) VALUES ({key},'{hold}',1,{old}); ")
+    pointer=f"UPDATE identity.recovery_checkpoint SET maintenance_hold_id=NULL WHERE consumer='{consumer}'; "
+    reserve=(f"SELECT identity.reserve_recovery_admission({key},1,2,2,3,8,'{event_id(221)}',"
+             f"decode('{envelope(ORG_A,221).hex()}','hex'),{old});")
+    f.sql(a,"BEGIN; "+lost+released+pointer+reserve,fail="55000")
     f.sql(a,manifest(ref=event_id(219)),fail="23505")
     f.sql(a,manifest(sources="0,0,2",bodies=f"'','','{payload}'"),fail="23505")
     assert f.sql(a,f"SELECT last_advisory,sealed FROM identity.recovery_checkpoint WHERE consumer='{consumer}';")=="1|f"
