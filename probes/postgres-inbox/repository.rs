@@ -276,6 +276,26 @@ pub enum ReviewedRotation {
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum RotationRecoveryStatus { Sealed, RotatedHeld, Activated }
 
+/// Only an exact current boundary, not a seal or rotation authorization.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum ReviewedMaintenanceBoundary { Original, Successor }
+
+impl ReviewedRotation {
+    pub fn original_boundary(self)->Result<(u64,u64),InboxError> {
+        match self {
+            Self::Gap(c)=>{gap_command_bounds(c)?; Ok((c.hold.generation,c.cursor))}
+            Self::GapRange(c)=>{gap_range_command_bounds(c)?; Ok((c.seal.hold.generation,c.seal.cursor))}
+            Self::Saturation(c)=>{
+                if c.review_id==[0;16] || c.fence_id==[0;16] || c.generation==0
+                    || c.generation>=i64::MAX as u64 || c.cursor>i64::MAX as u64 {
+                    return Err(InboxError::InvalidTerminalDecision);
+                }
+                Ok((c.generation,c.cursor))
+            }
+        }
+    }
+}
+
 /// Historical proof of a reviewed rotation and its committed activation.
 /// Both named generations are retired; no live authority is conferred.
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -947,6 +967,45 @@ impl InboxRepository {
                 Some(GapResolutionReceipt { generation:generation as u64,cursor:cursor as u64,
                     missing_advisory:missing as u64,missing_advisory_high:high as u64,
                     source_high:source as u64,mixed_suffix,review_id,fence_id,hold_id }),
+            _=>return Err(InboxError::TerminalConflict),
+        };
+        tx.commit().await.map_err(|_|InboxError::Storage)?;
+        Ok(result)
+    }
+
+    /// Select only the original boundary or its exact immediate current
+    /// successor. Never infer a new pin from discovery or fall back on
+    /// errors from another scoped query. No mutation or audit authority.
+    pub async fn inspect_reviewed_maintenance_boundary(&self,pool:&PgPool,command:ReviewedRotation,
+        old:[&str;3],fresh:Option<[&str;3]>)->Result<ReviewedMaintenanceBoundary,InboxError>
+    {
+        let (generation,cursor)=command.original_boundary()?;
+        let valid_pin=|pin:[&str;3]| pin.iter().all(|v|(20..=64).contains(&v.len())
+            && v.is_ascii() && v.ends_with('Z') && v.contains('T'));
+        if !valid_pin(old) || fresh.is_some_and(|pin|!valid_pin(pin)
+            || old.iter().zip(pin.iter()).any(|(a,b)|a==b)) {
+            return Err(InboxError::InvalidTerminalDecision);
+        }
+        let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let status:Option<String>=sqlx::query_scalar(
+            "SELECT CASE
+                WHEN c.generation=$3 AND c.last_advisory=$4 AND c.events_created=$5
+                    AND c.exhaustion_created=$6 AND c.consumer_created=$7 THEN 'original'
+                WHEN c.generation=$3+1 AND c.events_created=$8 AND c.exhaustion_created=$9
+                    AND c.consumer_created=$10 THEN 'successor'
+                ELSE 'conflict' END
+             FROM identity.recovery_checkpoint c
+             WHERE c.organization_id=$1::uuid AND c.consumer=$2
+               AND identity.maintenance_openings_consistent(c.organization_id,c.consumer,c.maintenance_hold_id)
+               AND identity.replay_intents_consistent(c.organization_id,c.consumer,c.generation)",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(generation as i64).bind(cursor as i64)
+            .bind(old[0]).bind(old[1]).bind(old[2])
+            .bind(fresh.map(|p|p[0])).bind(fresh.map(|p|p[1])).bind(fresh.map(|p|p[2]))
+            .fetch_optional(&mut *tx).await.map_err(registration_error)?;
+        let result=match status.as_deref() {
+            Some("original")=>ReviewedMaintenanceBoundary::Original,
+            Some("successor")=>ReviewedMaintenanceBoundary::Successor,
             _=>return Err(InboxError::TerminalConflict),
         };
         tx.commit().await.map_err(|_|InboxError::Storage)?;
