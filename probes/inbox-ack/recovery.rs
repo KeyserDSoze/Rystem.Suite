@@ -1,6 +1,6 @@
 //! Isolated read-only broker recovery; fixed reviewed stream incarnation.
 use crate::producer::ScopedProducer;
-use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason, ReviewDisposition, SaturationResolutionCommand, CommittedSealReceipt, CommittedRotationReceipt, ResolutionStatus, ActivationDisposition};
+use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason, ReviewDisposition, SaturationResolutionCommand, CommittedSealReceipt, CommittedRotationReceipt, ResolutionStatus, ActivationDisposition, MaintenanceHoldCommand, MaintenanceHoldStatus, MaintenanceDisposition};
 use async_nats::{Client, Request};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use r_suite_messaging::{Application, EventEnvelope, EventScope};
@@ -732,6 +732,58 @@ impl ScopedRecovery {
         }
         repo.activate_rotated_generation(pool, command, self.pin.values())
             .await.map_err(RecoveryError::Inbox)
+    }
+
+    /// Observe the durable hold for the exact current pin. No mutation.
+    pub async fn inspect_maintenance_hold(&self,repo:&InboxRepository,pool:&PgPool)
+        ->Result<MaintenanceHoldStatus,RecoveryError>
+    {
+        if repo.consumer()!="identity" { return Err(RecoveryError::InvalidEvidence); }
+        if repo.scope()!=self.scope { return Err(RecoveryError::Inbox(InboxError::ScopeMismatch)); }
+        self.verify_incarnation().await?;
+        let state=repo.inspect_maintenance_hold(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?;
+        self.verify_incarnation().await?;
+        Ok(state)
+    }
+
+    /// Block new database admission before independent credential revocation.
+    /// Existing reservations may still be reconciled; this is not a broker fence.
+    pub async fn open_maintenance_hold(&self,repo:&InboxRepository,pool:&PgPool,command:MaintenanceHoldCommand)
+        ->Result<MaintenanceDisposition,RecoveryError>
+    {
+        if repo.consumer()!="identity" { return Err(RecoveryError::InvalidEvidence); }
+        if repo.scope()!=self.scope { return Err(RecoveryError::Inbox(InboxError::ScopeMismatch)); }
+        self.verify_incarnation().await?;
+        repo.open_maintenance_hold(pool,command,self.pin.values()).await.map_err(RecoveryError::Inbox)
+    }
+
+    /// An independent operator barrier must remain in force through commit.
+    /// The stable broker observation is a prerequisite, not that barrier.
+    pub async fn release_maintenance_hold(&self,repo:&InboxRepository,pool:&PgPool,command:MaintenanceHoldCommand)
+        ->Result<MaintenanceDisposition,RecoveryError>
+    {
+        if repo.consumer()!="identity" { return Err(RecoveryError::InvalidEvidence); }
+        if repo.scope()!=self.scope { return Err(RecoveryError::Inbox(InboxError::ScopeMismatch)); }
+        if command.hold_id==[0;16] || command.generation==0 || command.generation>i64::MAX as u64 {
+            return Err(RecoveryError::Inbox(InboxError::InvalidTerminalDecision));
+        }
+        let status=repo.inspect_resolution(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?;
+        let ResolutionStatus::Unsealed{generation,cursor}=status else {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        };
+        if generation!=command.generation { return Err(RecoveryError::Inbox(InboxError::TerminalConflict)); }
+        let observed=self.inspect_drain().await?;
+        if !observed.is_drained() || observed.advisory_high!=cursor
+            || self.advisory_capacity().await?.saturated() || self.inspect_drain().await?!=observed
+        {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        if repo.inspect_resolution(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?
+            != (ResolutionStatus::Unsealed{generation,cursor})
+        {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        repo.release_maintenance_hold(pool,command,self.pin.values()).await.map_err(RecoveryError::Inbox)
     }
 
     async fn collect_saturation_review(&self, repo: &InboxRepository, pool: &PgPool)

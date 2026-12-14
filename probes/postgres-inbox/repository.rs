@@ -221,6 +221,22 @@ pub enum AdmissionFinalization {
 
 pub type RetiredAdmission = AdmissionFinalization;
 
+/// Explicit operator admission hold. This identifier is not a broker fence.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct MaintenanceHoldCommand {
+    pub hold_id:[u8;16],
+    pub generation:u64,
+}
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum MaintenanceDisposition { Held, Released, Duplicate }
+
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub enum MaintenanceHoldStatus {
+    Clear { generation:u64 },
+    Held { generation:u64, opened_generation:u64, hold_id:String },
+}
+
 pub type EffectFuture<'a> = Pin<Box<dyn Future<Output = Result<(), InboxError>> + Send + 'a>>;
 
 /// A trusted caller supplies a DB-local handler and authenticated pool.
@@ -699,6 +715,96 @@ impl InboxRepository {
         };
         tx.commit().await.map_err(|_| InboxError::Storage)?;
         Ok(status)
+    }
+
+    /// Observe the exact current pinned hold, including a sealed generation.
+    /// Clear is not proof of permission to admit or of external fence release.
+    pub async fn inspect_maintenance_hold(&self,pool:&PgPool,pin:[&str;3])
+        -> Result<MaintenanceHoldStatus,InboxError>
+    {
+        let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let row:Option<(i64,Option<String>,Option<i64>,bool)>=sqlx::query_as(
+            "SELECT c.generation,c.maintenance_hold_id::text,h.generation,
+                CASE WHEN c.maintenance_hold_id IS NULL THEN true ELSE coalesce(
+                    h.generation>0 AND h.generation<=c.generation
+                    AND r.hold_id IS NULL AND (
+                        (h.generation=c.generation AND h.events_created=c.events_created
+                          AND h.exhaustion_created=c.exhaustion_created AND h.consumer_created=c.consumer_created)
+                        OR (h.generation<c.generation AND EXISTS (
+                          SELECT 1 FROM identity.recovery_retired t WHERE t.organization_id=c.organization_id
+                            AND t.consumer=c.consumer AND t.generation=h.generation
+                            AND t.events_created=h.events_created AND t.exhaustion_created=h.exhaustion_created
+                            AND t.consumer_created=h.consumer_created AND t.pruned_through=t.last_advisory))
+                    ),false) END
+             FROM identity.recovery_checkpoint c
+             LEFT JOIN identity.maintenance_hold h ON h.organization_id=c.organization_id
+                AND h.consumer=c.consumer AND h.hold_id=c.maintenance_hold_id
+             LEFT JOIN identity.maintenance_release r ON r.organization_id=h.organization_id
+                AND r.consumer=h.consumer AND r.hold_id=h.hold_id
+             WHERE c.organization_id=$1::uuid AND c.consumer=$2
+                AND c.events_created=$3 AND c.exhaustion_created=$4 AND c.consumer_created=$5",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(pin[0]).bind(pin[1]).bind(pin[2])
+            .fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
+        let (generation,id,opened,valid)=row.ok_or(InboxError::TerminalConflict)?;
+        if generation<=0 || !valid { return Err(InboxError::TerminalConflict); }
+        let status=match (id,opened) {
+            (None,None)=>MaintenanceHoldStatus::Clear{generation:generation as u64},
+            (Some(hold_id),Some(opened)) if opened>0 && opened<=generation =>
+                MaintenanceHoldStatus::Held{generation:generation as u64,opened_generation:opened as u64,hold_id},
+            _=>return Err(InboxError::TerminalConflict),
+        };
+        tx.commit().await.map_err(|_|InboxError::Storage)?;
+        Ok(status)
+    }
+
+    pub async fn open_maintenance_hold(&self,pool:&PgPool,command:MaintenanceHoldCommand,pin:[&str;3])
+        ->Result<MaintenanceDisposition,InboxError>
+    {
+        self.change_maintenance_hold(pool,command,pin,false).await
+    }
+
+    /// Trusted owner must independently maintain the external barrier.
+    pub async fn release_maintenance_hold(&self,pool:&PgPool,command:MaintenanceHoldCommand,pin:[&str;3])
+        ->Result<MaintenanceDisposition,InboxError>
+    {
+        self.change_maintenance_hold(pool,command,pin,true).await
+    }
+
+    async fn change_maintenance_hold(&self,pool:&PgPool,command:MaintenanceHoldCommand,pin:[&str;3],release:bool)
+        ->Result<MaintenanceDisposition,InboxError>
+    {
+        if command.hold_id==[0;16] { return Err(InboxError::InvalidTerminalDecision); }
+        let generation=i64::try_from(command.generation).ok().filter(|n|*n>0)
+            .ok_or(InboxError::InvalidTerminalDecision)?;
+        let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
+        let result=async {
+            self.verify_marker(&mut tx).await?;
+            let sql=if release {
+                "SELECT identity.release_maintenance_hold($1::uuid,$2,$3::uuid,$4,$5,$6,$7)"
+            } else {
+                "SELECT identity.open_maintenance_hold($1::uuid,$2,$3::uuid,$4,$5,$6,$7)"
+            };
+            let status:String=sqlx::query_scalar(sql)
+                .bind(&self.organization).bind(self.consumer.as_str()).bind(uuid(&command.hold_id))
+                .bind(generation).bind(pin[0]).bind(pin[1]).bind(pin[2])
+                .fetch_one(&mut *tx).await.map_err(registration_error)?;
+            match status.as_str() {
+                "held" if !release=>Ok(MaintenanceDisposition::Held),
+                "released" if release=>Ok(MaintenanceDisposition::Released),
+                "duplicate"=>Ok(MaintenanceDisposition::Duplicate),
+                _=>Err(InboxError::Storage),
+            }
+        }.await;
+        let disposition=match result {
+            Ok(value)=>value,
+            Err(error)=>{
+                tx.rollback().await.map_err(|_|InboxError::Storage)?;
+                return Err(error);
+            }
+        };
+        tx.commit().await.map_err(|_|InboxError::Storage)?;
+        Ok(disposition)
     }
 
     /// Scoped database-only observation; the reservation routine rechecks
