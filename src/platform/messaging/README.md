@@ -1489,3 +1489,30 @@ latch; the estimate is not an exact broker storage reservation.
 The real isolated fixture exercises healthy capacity, byte pressure,
 count pressure and restored capacity, preserving the original incident
 and terminal state. No production dependency, migration or ACL changes.
+
+## Bounded saturation resolution preflight (#245)
+
+ScopedRecovery::review_saturation is a read-only diagnostic preflight
+for an explicit saturation-only incident review. It rejects a latched
+gap, remaining saturation, unprocessed or retained advisory messages,
+a pending producer admission, and unsupported source ranges. A
+nonempty contiguous source range from sequence one through a maximum
+of 32 is required. Each exact retained canonical frame must have an
+existing applied or quarantined terminal receipt. Missing source
+evidence and missing receipts are distinct blockers, never inferred
+terminal outcomes.
+
+The adapter rechecks the active generation and incident observations,
+advisory capacity, source high watermark, and pending admission before
+reporting EvidenceComplete. This is not a distributed atomic snapshot,
+proof of external producer/consumer fencing, or an authorization to
+clear the incident. A later owner-reviewed resolution operation must
+independently fence concurrent operations, revalidate durable evidence
+and record an immutable audit before any release. A gap requires
+independent reconciliation and cannot use this saturation-only path.
+
+The real isolated contract exercises healthy, byte/count pressure,
+restored but undrained capacity, fully reconciled retained sources,
+a separate tenant's gap, nonterminal sources and pending admission.
+No incident, journal, checkpoint or terminal state is changed by
+review. No production dependencies, migrations or ACL changes.
