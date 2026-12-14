@@ -1935,7 +1935,7 @@ REVOKE ALL ON FUNCTION identity.recovery_activation_pending(uuid,text,bigint) FR
 
 CREATE FUNCTION identity.activate_gap_generation(
     p_org uuid,p_consumer text,p_review uuid,p_fence uuid,p_hold uuid,p_previous bigint,p_final bigint,
-    p_events text,p_exhaustion text,p_durable text
+    p_events text,p_exhaustion text,p_durable text,p_missing_high bigint DEFAULT NULL
 ) RETURNS text
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
 DECLARE
@@ -1949,7 +1949,8 @@ BEGIN
        OR p_fence IS NULL OR p_fence='00000000-0000-0000-0000-000000000000'
        OR p_hold IS NULL OR p_hold='00000000-0000-0000-0000-000000000000'
        OR p_previous IS NULL OR p_previous<1 OR p_previous=9223372036854775807
-       OR p_final IS NULL OR p_final<0 THEN
+       OR p_final IS NULL OR p_final<0 OR p_final=9223372036854775807
+       OR (p_missing_high IS NOT NULL AND (p_missing_high<=p_final OR p_missing_high-p_final NOT BETWEEN 2 AND 32)) THEN
         RAISE EXCEPTION 'invalid gap activation reference' USING ERRCODE='23514';
     END IF;
     IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity
@@ -1976,7 +1977,8 @@ BEGIN
         RAISE EXCEPTION 'gap activation resolution mismatch' USING ERRCODE='55000';
     END IF;
     IF x.review_id IS DISTINCT FROM p_review OR x.fence_id IS DISTINCT FROM p_fence
-       OR x.hold_id IS DISTINCT FROM p_hold THEN
+       OR x.hold_id IS DISTINCT FROM p_hold
+       OR x.missing_advisory_high IS DISTINCT FROM coalesce(p_missing_high,p_final+1) THEN
         RAISE EXCEPTION 'gap activation reference collision' USING ERRCODE='23505';
     END IF;
     IF EXISTS (SELECT 1 FROM identity.recovery_gap_activation a
@@ -2002,7 +2004,7 @@ BEGIN
     RETURN 'activated';
 END;
 $body$;
-REVOKE ALL ON FUNCTION identity.activate_gap_generation(uuid,text,uuid,uuid,uuid,bigint,bigint,text,text,text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION identity.activate_gap_generation(uuid,text,uuid,uuid,uuid,bigint,bigint,text,text,text,bigint) FROM PUBLIC;
 
 
 -- Every intent in the current generation must have exactly one lifecycle
@@ -2089,7 +2091,8 @@ REVOKE ALL ON FUNCTION identity.pending_replay_matches(uuid,text,bigint,bigint) 
 -- returned state never performs rotation, activation or hold release.
 CREATE FUNCTION identity.inspect_reviewed_rotation(
     p_org uuid,p_consumer text,p_generation bigint,p_cursor bigint,p_review uuid,p_fence uuid,p_hold uuid,
-    p_events text,p_exhaustion text,p_durable text,p_new_events text,p_new_exhaustion text,p_new_durable text
+    p_events text,p_exhaustion text,p_durable text,p_new_events text,p_new_exhaustion text,p_new_durable text,
+    p_missing_high bigint DEFAULT NULL
 ) RETURNS text
 LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $body$
 DECLARE
@@ -2106,6 +2109,9 @@ BEGIN
     END IF;
     IF p_generation IS NULL OR p_generation<1 OR p_generation=9223372036854775807
        OR p_cursor IS NULL OR p_cursor<0 OR p_review IS NULL OR p_fence IS NULL
+       OR (p_hold IS NOT NULL AND p_cursor=9223372036854775807)
+       OR (p_missing_high IS NOT NULL AND (p_hold IS NULL OR p_missing_high<=p_cursor
+           OR p_missing_high-p_cursor NOT BETWEEN 2 AND 32))
        OR p_review='00000000-0000-0000-0000-000000000000'
        OR p_fence='00000000-0000-0000-0000-000000000000'
        OR p_hold='00000000-0000-0000-0000-000000000000'
@@ -2127,7 +2133,8 @@ BEGIN
             RAISE EXCEPTION 'gap rotation audit missing' USING ERRCODE='55000';
         END IF;
         IF g.review_id IS DISTINCT FROM p_review OR g.fence_id IS DISTINCT FROM p_fence
-           OR g.hold_id IS DISTINCT FROM p_hold THEN
+           OR g.hold_id IS DISTINCT FROM p_hold
+           OR g.missing_advisory_high IS DISTINCT FROM coalesce(p_missing_high,p_cursor+1) THEN
             RAISE EXCEPTION 'rotation reference collision' USING ERRCODE='23505';
         END IF;
     ELSE
@@ -2188,14 +2195,15 @@ BEGIN
     RETURN 'rotated_held';
 END;
 $body$;
-REVOKE ALL ON FUNCTION identity.inspect_reviewed_rotation(uuid,text,bigint,bigint,uuid,uuid,uuid,text,text,text,text,text,text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION identity.inspect_reviewed_rotation(uuid,text,bigint,bigint,uuid,uuid,uuid,text,text,text,text,text,text,bigint) FROM PUBLIC;
 
 
 -- Historical evidence of an activated reviewed rotation whose immediate
 -- successor has itself been retired. Never substitute the live boundary.
 CREATE FUNCTION identity.inspect_retired_reviewed_rotation(
     p_org uuid,p_consumer text,p_generation bigint,p_cursor bigint,p_review uuid,p_fence uuid,p_hold uuid,
-    p_events text,p_exhaustion text,p_durable text,p_new_events text,p_new_exhaustion text,p_new_durable text
+    p_events text,p_exhaustion text,p_durable text,p_new_events text,p_new_exhaustion text,p_new_durable text,
+    p_missing_high bigint DEFAULT NULL
 ) RETURNS text
 LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $body$
 DECLARE
@@ -2210,6 +2218,9 @@ BEGIN
     END IF;
     IF p_generation IS NULL OR p_generation<1 OR p_generation=9223372036854775807
        OR p_cursor IS NULL OR p_cursor<0 OR p_review IS NULL OR p_fence IS NULL
+       OR (p_hold IS NOT NULL AND p_cursor=9223372036854775807)
+       OR (p_missing_high IS NOT NULL AND (p_hold IS NULL OR p_missing_high<=p_cursor
+           OR p_missing_high-p_cursor NOT BETWEEN 2 AND 32))
        OR p_review='00000000-0000-0000-0000-000000000000'
        OR p_fence='00000000-0000-0000-0000-000000000000'
        OR p_hold='00000000-0000-0000-0000-000000000000' THEN
@@ -2258,7 +2269,8 @@ BEGIN
             RAISE EXCEPTION 'historical gap audit mismatch' USING ERRCODE='55000';
         END IF;
         IF g.review_id IS DISTINCT FROM p_review OR g.fence_id IS DISTINCT FROM p_fence
-           OR g.hold_id IS DISTINCT FROM p_hold THEN
+           OR g.hold_id IS DISTINCT FROM p_hold
+           OR g.missing_advisory_high IS DISTINCT FROM coalesce(p_missing_high,p_cursor+1) THEN
             RAISE EXCEPTION 'historical rotation reference collision' USING ERRCODE='23505';
         END IF;
         IF NOT EXISTS (SELECT 1 FROM identity.recovery_gap_activation a WHERE a.organization_id=p_org
@@ -2274,4 +2286,4 @@ BEGIN
     RETURN 'activated';
 END;
 $body$;
-REVOKE ALL ON FUNCTION identity.inspect_retired_reviewed_rotation(uuid,text,bigint,bigint,uuid,uuid,uuid,text,text,text,text,text,text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION identity.inspect_retired_reviewed_rotation(uuid,text,bigint,bigint,uuid,uuid,uuid,text,text,text,text,text,text,bigint) FROM PUBLIC;
