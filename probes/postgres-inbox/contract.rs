@@ -450,6 +450,13 @@ async fn real_retired_admission_finalization_receipts() {
     repo.authorize_pending_replay(&owner,&first,hold,0,1,old).await.unwrap();
     assert!(repo.inspect_replay_intent(&owner,&first,hold,1,old).await.unwrap());
     assert_eq!(repo.inspect_replay_status(&owner,&first,hold,1,old).await.unwrap(),ReplayIntentStatus::Pending);
+    assert!(repo.inspect_admission_blockers(&owner,old).await.unwrap().pending_reservation);
+    sqlx::query("UPDATE identity.recovery_checkpoint SET admission_sequence=2 WHERE consumer='retired-admission-projection'")
+        .execute(&owner).await.unwrap();
+    assert_eq!(repo.inspect_admission_blockers(&owner,old).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.load_pending_admission(&owner,old).await.unwrap_err(),InboxError::TerminalConflict);
+    sqlx::query("UPDATE identity.recovery_checkpoint SET admission_sequence=1 WHERE consumer='retired-admission-projection'")
+        .execute(&owner).await.unwrap();
     sqlx::query("UPDATE identity.recovery_checkpoint SET maintenance_hold_id=NULL WHERE consumer='retired-admission-projection'")
         .execute(&owner).await.unwrap();
     assert_eq!(repo.inspect_replay_status(&owner,&first,hold,1,old).await.unwrap_err(),InboxError::TerminalConflict);

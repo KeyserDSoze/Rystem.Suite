@@ -16,7 +16,7 @@ import tomllib
 from nats_events_contract import (ORG_A, ORG_B, Client, check_state, connection, create_stream,
                                   create_consumer, publish, pull, confirm_ack, raw_request, route, PULL)
 from nats_exhaustion_contract import setup as setup_exhaustion, expect_invalid
-from nats_recovery_maintenance import cleanup_committed, inspect_next, capacity_snapshot, observe_incident, admission_status
+from nats_recovery_maintenance import cleanup_committed, inspect_next, capacity_snapshot, observe_incident, admission_status, admission_blockers
 from nats_exhaustion import ADVISORY, validate_advisory
 from probe_nats import MANIFEST
 from probe_postgres_workspace import ROOT
@@ -593,6 +593,20 @@ def admitted_producer_contract(port, fixture, pg_port, workspace, command, suffi
                                 "RSUITE_PENDING_HOLE_PHASE": phase,
                                 "RSUITE_NATS_FIXTURE_PORT": str(port), "RSUITE_INBOX_FIXTURE_PORT": pg_port})
         pending_hole("reserve")
+        # Map only the fixed tenant-B diagnostic to this isolated admission
+        # fixture database, without repinning the original recovery fixture.
+        class AdmissionFixture:
+            def sql(self, db, *args, **kwargs):
+                assert db == "outbox_b"
+                return fixture.sql(database, *args, **kwargs)
+        diagnostic = AdmissionFixture()
+        assert admission_blockers(diagnostic, org, pin)["pending_reservation"]
+        fixture.sql(database, "UPDATE identity.recovery_checkpoint SET admission_sequence=4;")
+        try:
+            expect_invalid(admission_blockers, diagnostic, org, pin)
+        finally:
+            fixture.sql(database, "UPDATE identity.recovery_checkpoint SET admission_sequence=3;")
+        assert admission_blockers(diagnostic, org, pin)["pending_reservation"]
         with connection(port, "producer-b", "fixture-producer-b") as producer:
             publish(producer, org, 237, b"allocated-hole-fixture", 3)
         with connection(port, "admin-b", "fixture-admin-b") as admin:

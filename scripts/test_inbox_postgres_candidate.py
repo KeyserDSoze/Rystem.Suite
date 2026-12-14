@@ -1129,6 +1129,19 @@ def maintenance_hold_contract(f):
     for drift,n in ((altered,249),(pointer,248)):
         for operation in (confirmation(n),cancellation(n)):
             f.sql(a,"BEGIN; "+drift+operation,fail="55000")
+    lost=f"UPDATE identity.recovery_checkpoint SET admission_event=NULL,admission_frame=NULL,admission_sequence=NULL WHERE consumer='{consumer}'; "
+    shifted=f"UPDATE identity.recovery_checkpoint SET admission_sequence=2 WHERE consumer='{consumer}'; "
+    for operation in (f"SELECT identity.seal_recovery_checkpoint({key},0,{old});",
+                      f"SELECT identity.release_maintenance_hold({key},'{hold_id}',1,{old});"):
+        f.sql(a,"BEGIN; "+lost+operation,fail="55000")
+    f.sql(a,"BEGIN; "+shifted+confirmation(248).replace(f",1,{old});",f",2,{old});"),fail="55000")
+    f.sql(a,"BEGIN; "+shifted+intent(sequence=2),fail="55000")
+    f.sql(a,"BEGIN; "+lost+f"UPDATE identity.recovery_checkpoint SET sealed=true WHERE consumer='{consumer}'; "+
+          f"SELECT identity.rotate_recovery_checkpoint({key},0,{old},{new});",fail="55000")
+    # Simulate both a lost reservation and a forged release in rollback.
+    released=(f"INSERT INTO identity.maintenance_release(organization_id,consumer,hold_id,generation,"
+              f"events_created,exhaustion_created,consumer_created) VALUES ({key},'{hold_id}',1,{old}); ")
+    f.sql(a,"BEGIN; "+lost+released+pointer+reserve(),fail="55000")
     # Previously reserved publication may still be reconciled, but no
     # new reservation can enter while the hold is active.
     assert f.sql(a,f"SELECT identity.confirm_recovery_admission({key},'{event_id(248)}',decode('{envelope(ORG_A,248).hex()}','hex'),1,{old});")=="confirmed"
