@@ -582,6 +582,73 @@ def saturation_review_contract(f):
     print("Saturation review rollback, exact terminal evidence, collision, append-only and scope verified.")
 
 
+def saturation_resolution_contract(f):
+    a, b = "outbox_a", "outbox_b"
+    consumer = "resolution-projection"
+    key = f"'{ORG_A}','{consumer}'"
+    args = ",".join(f"'{v}'" for v in PIN)
+    new = ",".join(f"'{v}'" for v in NEW_PIN)
+    f.sql(a, f"INSERT INTO identity.recovery_checkpoint(organization_id,consumer,"
+             f"events_created,exhaustion_created,consumer_created) VALUES ({key},{args});")
+    assert f.sql(a, "SELECT " + checkpoint(ORG_A, 195, 1, consumer=consumer, sequence=1) + ";") == "stored"
+    assert f.sql(a, f"SELECT identity.record_recovery_incident({key},1,1,'saturated',{args});") == "recorded"
+    review = (f"SELECT identity.record_saturation_review({key},'{event_id(196)}',1,1,1,1,{args},"
+              f"ARRAY['{event_id(195)}'],ARRAY['{envelope(ORG_A,195).hex()}']);")
+    assert f.sql(a, review) == "recorded"
+
+    def resolve(review_id=196, fence=197, generation=1, cursor=1, pin=PIN, org=ORG_A):
+        pins = ",".join(f"'{v}'" for v in pin)
+        return (f"SELECT identity.resolve_saturation_and_seal('{org}','{consumer}',"
+                f"'{event_id(review_id)}','{event_id(fence)}',{generation},{cursor},{pins});")
+
+    def snapshot():
+        return f.sql(a, f"SELECT generation,last_advisory,sealed,(SELECT count(*) FROM identity.recovery_incident "
+                        f"WHERE consumer='{consumer}'),(SELECT count(*) FROM identity.recovery_resolution "
+                        f"WHERE consumer='{consumer}') FROM identity.recovery_checkpoint WHERE consumer='{consumer}';")
+
+    def reserve():
+        return (f"SELECT identity.reserve_recovery_admission({key},1,1,1,2,8,'{event_id(198)}',"
+                f"decode('{envelope(ORG_A,198).hex()}','hex'),{args});")
+
+    assert snapshot() == "1|1|f|1|0"
+    for invalid in (resolve(review_id=199), resolve(generation=2), resolve(cursor=0), resolve(pin=NEW_PIN)):
+        f.sql(a, invalid, fail="55000")
+    f.sql(a, resolve(fence=0), fail="23514")
+    f.sql(a, resolve(org=ORG_B), fail="23503")
+    f.sql(a, "BEGIN ISOLATION LEVEL REPEATABLE READ; " + resolve(), fail="25000")
+    for role in ("outbox_a_writer", "outbox_a_relay"):
+        f.sql(a, resolve(), role=role, fail="42501")
+        f.sql(a, "SELECT * FROM identity.recovery_resolution;", role=role, fail="42501")
+    f.sql(a, "BEGIN; " + f"SELECT identity.record_recovery_incident({key},1,2,'gap',{args}); " + resolve(), fail="55000")
+    f.sql(a, "BEGIN; " + f"UPDATE identity.recovery_checkpoint SET admission_event='{event_id(198)}',"
+          f"admission_frame=decode('{envelope(ORG_A,198).hex()}','hex'),admission_sequence=2 "
+          f"WHERE consumer='{consumer}'; " + resolve(), fail="55000")
+    f.sql(a, "BEGIN; " + f"UPDATE identity.event_quarantine SET frame=decode('{envelope(ORG_A,195,b'changed').hex()}','hex') "
+          f"WHERE consumer='{consumer}'; " + resolve(), fail="23505")
+    f.sql(a, "BEGIN; " + f"DELETE FROM identity.recovery_journal WHERE consumer='{consumer}'; " + resolve(), fail="55000")
+    assert snapshot() == "1|1|f|1|0"
+    assert f.sql(a, "BEGIN; " + resolve() + " ROLLBACK;") == "sealed"
+    assert snapshot() == "1|1|f|1|0"
+    f.sql(a, reserve(), fail="55000")
+    assert f.sql(a, resolve()) == "sealed"
+    assert snapshot() == "1|1|t|0|1"
+    assert f.sql(a, resolve()) == "duplicate"
+    f.sql(a, resolve(fence=199), fail="23505")
+    f.sql(a, reserve(), fail="55000")
+    assert f.sql(a, f"SELECT review_id,fence_id,generation,final_cursor FROM identity.recovery_resolution "
+                    f"WHERE consumer='{consumer}';") == f"{event_id(196)}|{event_id(197)}|1|1"
+    for operation in ("UPDATE identity.recovery_resolution SET final_cursor=final_cursor",
+                      "DELETE FROM identity.recovery_resolution", "TRUNCATE identity.recovery_resolution"):
+        f.sql(a, operation + ";", fail="55000")
+    assert f.sql(a, f"SELECT identity.rotate_recovery_checkpoint({key},1,{args},{new});") == "rotated"
+    assert snapshot() == "2|0|f|0|1"
+    f.sql(a, resolve(), fail="55000")
+    assert f.sql(a, f"SELECT count(*) FROM identity.recovery_review WHERE consumer='{consumer}';") == "1"
+    assert f.sql(a, f"SELECT count(*) FROM identity.event_quarantine WHERE consumer='{consumer}';") == "1"
+    assert f.sql(b, "SELECT count(*) FROM identity.recovery_resolution;") == "0"
+    print("Atomic saturation resolution, seal, rollback, replay, audit and explicit rotation verified.")
+
+
 def admission_contract(f):
     a, b = "outbox_a", "outbox_b"
     consumer = "admission-projection"
@@ -796,6 +863,7 @@ def main():
         retention_contract(f)
         incident_contract(f)
         saturation_review_contract(f)
+        saturation_resolution_contract(f)
         admission_contract(f)
         cancellation_contract(f)
         rust_contract(f)
