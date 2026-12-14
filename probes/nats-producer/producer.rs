@@ -21,6 +21,11 @@ impl ScopedProducer {
         }
     }
 
+    /// Configured scope only, not proof of broker credential authorization.
+    pub fn scope(&self) -> EventScope {
+        self.boundary.scope()
+    }
+
     pub async fn publish(
         &mut self,
         envelope: &EventEnvelope,

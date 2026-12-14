@@ -2259,6 +2259,9 @@ impl ScopedRecovery {
     pub async fn publish_admitted(&self, repo: &InboxRepository, pool: &PgPool,
         producer: &mut ScopedProducer, envelope: &EventEnvelope) -> Result<u64, RecoveryError>
     {
+        if producer.scope()!=self.scope {
+            return Err(RecoveryError::Inbox(InboxError::ScopeMismatch));
+        }
         let sequence = self.reserve_publication(repo, pool, envelope).await?;
         self.verify_incarnation().await?;
         producer.publish_expected(envelope, sequence).await.map_err(|_| RecoveryError::Unavailable)?;
@@ -2309,6 +2312,9 @@ impl ScopedRecovery {
     {
         use crate::outbox_completion::{inspect_admission_evidence,complete_discovered_admission,
             AdmissionEvidence,AdmissionCompletionError};
+        if producer.scope()!=self.scope {
+            return Err(OutboxRelayError::Reservation(RecoveryError::Inbox(InboxError::ScopeMismatch)));
+        }
         let event=claim.envelope();
         let sequence=self.reserve_outbox_publication(repo,pool,claim).await
             .map_err(OutboxRelayError::Reservation)?;
@@ -2337,7 +2343,7 @@ impl ScopedRecovery {
         outbox:&crate::outbox_repository::OutboxRepository,repo:&InboxRepository,pool:&PgPool,
         producer:&mut ScopedProducer,seconds:i32,
     )->Result<Option<u64>,FirstPublicationTickError> {
-        if outbox.scope()!=self.scope || repo.scope()!=self.scope || repo.consumer()!="identity" {
+        if producer.scope()!=self.scope || outbox.scope()!=self.scope || repo.scope()!=self.scope || repo.consumer()!="identity" {
             return Err(FirstPublicationTickError::ScopeMismatch);
         }
         self.verify_incarnation().await.map_err(FirstPublicationTickError::Recovery)?;
@@ -2354,7 +2360,7 @@ impl ScopedRecovery {
         producer:&mut ScopedProducer,seconds:i32,
     )->Result<RelayTick,RelayTickError> {
         use crate::outbox_completion::recover_next_confirmed;
-        if outbox.scope()!=self.scope || repo.scope()!=self.scope || repo.consumer()!="identity" {
+        if producer.scope()!=self.scope || outbox.scope()!=self.scope || repo.scope()!=self.scope || repo.consumer()!="identity" {
             return Err(RelayTickError::ScopeMismatch);
         }
         if let Some(receipt)=recover_next_confirmed(outbox,pool,seconds).await
@@ -2426,7 +2432,7 @@ impl ScopedRecovery {
         producer:&mut ScopedProducer,supervisor:&mut RelaySupervisor,
         stop:tokio::sync::watch::Receiver<bool>,
     )->Result<RelayRunReport,RelaySupervisorError> {
-        if outbox.scope()!=self.scope || repo.scope()!=self.scope || repo.consumer()!="identity" {
+        if producer.scope()!=self.scope || outbox.scope()!=self.scope || repo.scope()!=self.scope || repo.consumer()!="identity" {
             return Err(RelaySupervisorError::ScopeMismatch);
         }
         let seconds=supervisor.config.lease_seconds;
@@ -2899,6 +2905,9 @@ impl ScopedRecovery {
     pub async fn replay_held_pending(&self,repo:&InboxRepository,pool:&PgPool,producer:&mut ScopedProducer,
         command:PendingReplayCommand)->Result<u64,RecoveryError>
     {
+        if producer.scope()!=self.scope {
+            return Err(RecoveryError::Inbox(InboxError::ScopeMismatch));
+        }
         let (event,cursor)=self.pending_replay_evidence(repo,pool,command).await?;
         self.verify_incarnation().await?;
         repo.authorize_pending_replay(pool,&event,command.hold,cursor,command.sequence,self.pin.values())

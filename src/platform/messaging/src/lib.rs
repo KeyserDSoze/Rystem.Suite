@@ -337,6 +337,11 @@ pub mod jetstream {
             Self { scope }
         }
 
+        /// Immutable configured transport scope; not proof of broker authorization.
+        pub fn scope(&self) -> EventScope {
+            self.scope
+        }
+
         pub fn prepare(&self, event: &EventEnvelope) -> Result<PublishRequest, TransportError> {
             if event.scope() != self.scope {
                 return Err(TransportError::ScopeMismatch);

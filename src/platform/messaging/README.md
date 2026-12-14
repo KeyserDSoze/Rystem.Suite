@@ -2899,3 +2899,14 @@ is refused before starting. This is a local single-use lifecycle, not durable
 leader election, process fencing or production service supervision; the existing
 broker/database admission checks remain authoritative, and creating a new
 supervisor is an explicit caller decision. No automatic task spawn or restart.
+
+## Producer scope preflight (#373)
+
+The configured producer scope is read from the immutable JetStream boundary.
+Admitted publication, first outbox publication, held replay authorization,
+relay tick and supervised session reject a foreign organization/application
+before claiming, recovering, reserving or starting. A known local configuration
+error must not create durable uncertainty. A matching configured scope is not
+proof of broker credentials, connection health or authorization: a genuinely
+unconfirmed send after reservation still leaves the pending reservation intact.
+No automatic release, retry, production enrollment or privilege change.
