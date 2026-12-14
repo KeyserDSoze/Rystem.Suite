@@ -1490,7 +1490,10 @@ async fn real_drained_gap_lifecycle() {
 
 #[tokio::test]
 async fn real_gap_suffix_observation() {
-    use recovery::{ScopedRecovery,RecoveryError,GapSuffixEntry,GapSuffixObservation,GapLatch,Incarnation};
+    use recovery::{ScopedRecovery,RecoveryError,GapSuffixEntry,GapSuffixObservation,GapLatch,Incarnation,
+        GapRangeRetirementReadiness,RotationRecovery};
+    use repository::{GapSealCommand,GapRangeSealCommand,MaintenanceHoldCommand,ReviewDisposition,
+        SealDisposition,ReviewedRotation,RotationRecoveryStatus,ActivationDisposition,MaintenanceDisposition};
     let phase=std::env::var("RSUITE_GAP_SUFFIX_PHASE").unwrap();
     let nats=std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
     let pg=std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
@@ -1499,6 +1502,44 @@ async fn real_gap_suffix_observation() {
     let other=pool(pg,"outbox_a").await;
     let repo=InboxRepository::new(b,"identity").unwrap();
     let recovery=ScopedRecovery::new(connect(nats,"recovery-b").await,b,recovery_pin("b")).unwrap();
+    let hold=MaintenanceHoldCommand{hold_id:[249;16],generation:1};
+    let review_id=[250;16];
+    let seal=GapSealCommand{hold,review_id,fence_id:[251;16],cursor:0};
+    let command=GapRangeSealCommand{seal,missing_advisory_high:2};
+    let reviewed=ReviewedRotation::Gap(seal);
+    if phase=="terminal" {
+        for (number,payload) in [(247,b"suffix-first".as_slice()),(248,b"suffix-second".as_slice()),(252,b"suffix-drain".as_slice())] {
+            let frame=EventEnvelope::new(EventId::new([number;16]).unwrap(),b,
+                EventKind::new("organization-updated").unwrap(),EventVersion::new(1).unwrap(),1_700_000_000,payload).unwrap();
+            repo.process(&owner,&frame.subject(),&frame.encode(),effect).await.unwrap();
+        }
+        assert_eq!(state(&owner).await,(3,3));
+        return;
+    }
+    if phase=="rotate" || phase=="activate" {
+        let raw:Vec<String>=serde_json::from_str(&std::env::var("RSUITE_FRESH_PIN_B").unwrap()).unwrap();
+        let fresh=ScopedRecovery::new(connect(nats,"recovery-b").await,b,Incarnation::new(&raw[0],&raw[1],&raw[2]).unwrap()).unwrap();
+        let pin=[&raw[0][..],&raw[1][..],&raw[2][..]];
+        if phase=="rotate" {
+            assert!(matches!(recovery.recover_reviewed_rotation(&fresh,&repo,&owner,reviewed).await.unwrap(),RotationRecovery::Committed(_)));
+            assert!(matches!(recovery.recover_reviewed_rotation(&fresh,&repo,&owner,reviewed).await.unwrap(),
+                RotationRecovery::AlreadyCommitted(RotationRecoveryStatus::RotatedHeld)));
+            return;
+        }
+        let old_raw:Vec<String>=serde_json::from_str(&std::env::var("RSUITE_RECOVERY_PIN_B").unwrap()).unwrap();
+        let old_pin=[&old_raw[0][..],&old_raw[1][..],&old_raw[2][..]];
+        let receipt=repo.inspect_retired_gap_resolution(&owner,1,old_pin).await.unwrap().unwrap();
+        assert_eq!((receipt.cursor,receipt.missing_advisory,receipt.missing_advisory_high,receipt.source_high),(0,1,2,3));
+        assert!(repo.inspect_admission_blockers(&owner,pin).await.unwrap().activation_pending);
+        assert_eq!(fresh.activate_gap_generation(&repo,&owner,seal).await.unwrap(),ActivationDisposition::Activated);
+        assert_eq!(fresh.release_maintenance_hold(&repo,&owner,MaintenanceHoldCommand{generation:2,..hold}).await.unwrap(),MaintenanceDisposition::Released);
+        let mut producer=ScopedProducer::new(connect(nats,"producer-b").await,b);
+        assert_eq!(fresh.publish_admitted(&repo,&owner,&mut producer,&event(b,253)).await.unwrap(),1);
+        assert_eq!(fresh.activate_gap_generation(&repo,&owner,seal).await.unwrap(),ActivationDisposition::Duplicate);
+        assert_eq!(recovery.inspect_reviewed_rotation(&fresh,&repo,&owner,reviewed).await.unwrap(),RotationRecoveryStatus::Activated);
+        assert_eq!(state(&owner).await,(3,3));
+        return;
+    }
     if phase=="retained" {
         assert_eq!(recovery.inspect_gap_suffix(&repo,&owner).await.unwrap_err(),RecoveryError::InvalidEvidence);
         assert!(matches!(recovery.latch_next_gap(&repo,&owner).await.unwrap(),
@@ -1536,18 +1577,13 @@ async fn real_gap_suffix_observation() {
     let stale=ScopedRecovery::new(connect(nats,"recovery-b").await,b,
         Incarnation::new("2026-01-01T00:00:00Z","2026-01-01T00:00:01Z","2026-01-01T00:00:02Z").unwrap()).unwrap();
     assert_eq!(stale.inspect_gap_suffix(&repo,&owner).await.unwrap_err(),RecoveryError::IncarnationMismatch);
-    use repository::{GapSealCommand,MaintenanceHoldCommand,ReviewDisposition};
     use recovery::{GapRetirementCommand,GapRetirementReadiness};
-    let hold=MaintenanceHoldCommand{hold_id:[249;16],generation:1};
-    let review_id=[250;16];
     if phase=="retained" {
-        for (number,payload) in [(247,b"suffix-first".as_slice()),(248,b"suffix-second".as_slice())] {
-            let frame=EventEnvelope::new(EventId::new([number;16]).unwrap(),b,
-                EventKind::new("organization-updated").unwrap(),EventVersion::new(1).unwrap(),1_700_000_000,payload).unwrap();
-            repo.process(&owner,&frame.subject(),&frame.encode(),effect).await.unwrap();
-        }
         recovery.open_maintenance_hold(&repo,&owner,hold).await.unwrap();
         assert_eq!(recovery.record_gap_review(&repo,&owner,review_id).await.unwrap(),ReviewDisposition::Recorded);
+        assert_eq!(recovery.inspect_gap_range_retirement(&repo,&owner,command).await.unwrap(),
+            GapRangeRetirementReadiness::RetainedAdvisories);
+        assert_eq!(recovery.resolve_reviewed_gap_range(&repo,&owner,command).await.unwrap_err(),RecoveryError::InvalidEvidence);
     }
     assert_eq!(recovery.inspect_gap_retirement(&repo,&owner,GapRetirementCommand{hold,review_id}).await.unwrap(),
         GapRetirementReadiness::BrokerNotDrained);
@@ -1557,7 +1593,17 @@ async fn real_gap_suffix_observation() {
         (SELECT count(*) FROM identity.recovery_gap_resolution) FROM identity.recovery_checkpoint")
         .fetch_one(&owner).await.unwrap();
     assert_eq!(counts,(0,0,0));
-    assert_eq!(state(&owner).await,(2,2));
+    assert_eq!(state(&owner).await,(3,3));
+    if phase=="missing" {
+        assert_eq!(recovery.inspect_gap_range_retirement(&repo,&owner,command).await.unwrap(),
+            GapRangeRetirementReadiness::EvidenceReady{generation:1,cursor:0,source_high:3,missing_advisory_high:2});
+        assert_eq!(recovery.resolve_reviewed_gap_range(&repo,&owner,command).await.unwrap(),SealDisposition::Sealed);
+        assert_eq!(recovery.resolve_reviewed_gap_range(&repo,&owner,command).await.unwrap(),SealDisposition::Duplicate);
+        assert_eq!(recovery.resolve_reviewed_gap(&repo,&owner,seal).await.unwrap_err(),RecoveryError::Inbox(InboxError::Collision));
+        let cursor:i64=sqlx::query_scalar("SELECT last_advisory FROM identity.recovery_checkpoint").fetch_one(&owner).await.unwrap();
+        let journal:i64=sqlx::query_scalar("SELECT count(*) FROM identity.recovery_journal").fetch_one(&owner).await.unwrap();
+        assert_eq!((cursor,journal),(0,0));
+    }
 }
 
 
