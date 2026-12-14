@@ -1786,3 +1786,17 @@ A gap review neither manufactures a missing advisory identity nor
 clears an incident, advances the checkpoint, changes the recovery
 journal or authorizes a seal or publication. All changes remain in the
 isolated candidate; no production migration, ACL or dependency changes.
+
+## Bounded credential fence proof artifact (#261)
+
+Only after the real isolated credential reload contract succeeds and
+the derived candidate lock remains byte-identical, the runner publishes
+credential-fence.json atomically in the existing producer evidence
+artifact. The versioned bounded record binds the combined candidate
+lock, derived fixture lock and original/fenced/fresh configuration
+SHA-256 digests, exact unchanged source and consumer pins for both
+tenants and successful fixed observations. It excludes configuration
+text and credentials and explicitly denies production fence attestation.
+Missing, malformed or changed pins and invalid digests fail closed.
+The artifact is test evidence, not an operator authorization or proof
+of a complete in-flight work barrier.
