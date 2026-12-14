@@ -1606,6 +1606,8 @@ CREATE TABLE identity.recovery_gap_resolution (
     hold_id uuid NOT NULL,
     final_cursor bigint NOT NULL CHECK (final_cursor>=0),
     missing_advisory bigint NOT NULL CHECK (missing_advisory>0 AND missing_advisory-1=final_cursor),
+    missing_advisory_high bigint NOT NULL CHECK (missing_advisory_high>=missing_advisory
+        AND missing_advisory_high-missing_advisory BETWEEN 0 AND 31),
     source_high bigint NOT NULL CHECK (source_high BETWEEN 1 AND 32),
     resolved_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (organization_id,consumer,generation),
@@ -1636,7 +1638,10 @@ CREATE FUNCTION identity.gap_resolution_matches(
           AND x.final_cursor=p_cursor AND x.missing_advisory-1=p_cursor
           AND x.source_high>=p_floor AND x.source_high=r.source_high
           AND r.generation=x.generation AND r.missing_advisory=x.missing_advisory
-          AND r.advisory_high=x.missing_advisory AND r.observed_high=x.missing_advisory
+          AND r.advisory_high=x.missing_advisory_high
+          AND x.missing_advisory_high>=x.missing_advisory
+          AND x.missing_advisory_high-x.missing_advisory BETWEEN 0 AND 31
+          AND r.observed_high BETWEEN x.missing_advisory AND x.missing_advisory_high
           AND r.observed_cursor=x.final_cursor
           AND r.events_created=p_events AND r.exhaustion_created=p_exhaustion AND r.consumer_created=p_durable
           AND cardinality(r.event_ids)=x.source_high AND cardinality(r.frames_hex)=x.source_high
@@ -1658,9 +1663,13 @@ REVOKE ALL ON FUNCTION identity.gap_resolution_matches(uuid,text,bigint,bigint,b
 
 -- Trusted operator must maintain independent external fencing and prove the
 -- exact pinned source and consumer drain, with no retained advisory suffix.
-CREATE FUNCTION identity.resolve_gap_and_seal(
+-- Shared trusted-owner seal implementation. p_high is an explicit
+-- attestation that EVERY allocated advisory after p_cursor through that
+-- bound is absent, independently verified by the scoped broker adapter.
+-- The old cursor is never advanced and no missing identity is invented.
+CREATE FUNCTION identity.resolve_missing_gap_interval(
     p_org uuid,p_consumer text,p_review uuid,p_fence uuid,p_hold uuid,p_generation bigint,p_cursor bigint,
-    p_events text,p_exhaustion text,p_durable text
+    p_high bigint,p_events text,p_exhaustion text,p_durable text
 ) RETURNS text
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
 DECLARE
@@ -1676,7 +1685,8 @@ BEGIN
        OR p_fence IS NULL OR p_fence='00000000-0000-0000-0000-000000000000'
        OR p_hold IS NULL OR p_hold='00000000-0000-0000-0000-000000000000'
        OR p_generation IS NULL OR p_generation<1 OR p_cursor IS NULL OR p_cursor<0
-       OR p_cursor=9223372036854775807 THEN
+       OR p_cursor=9223372036854775807 OR p_high IS NULL OR p_high<=p_cursor
+       OR p_high-p_cursor NOT BETWEEN 1 AND 32 THEN
         RAISE EXCEPTION 'invalid gap resolution reference' USING ERRCODE='23514';
     END IF;
     IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity
@@ -1697,7 +1707,8 @@ BEGIN
         WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.generation=c.generation;
     IF FOUND THEN
         IF prior.review_id IS DISTINCT FROM p_review OR prior.fence_id IS DISTINCT FROM p_fence
-           OR prior.hold_id IS DISTINCT FROM p_hold OR prior.final_cursor IS DISTINCT FROM p_cursor THEN
+           OR prior.hold_id IS DISTINCT FROM p_hold OR prior.final_cursor IS DISTINCT FROM p_cursor
+           OR prior.missing_advisory_high IS DISTINCT FROM p_high THEN
             RAISE EXCEPTION 'gap resolution collision' USING ERRCODE='23505';
         END IF;
         IF NOT c.sealed OR NOT identity.gap_resolution_matches(p_org,p_consumer,c.generation,c.last_advisory,
@@ -1717,9 +1728,9 @@ BEGIN
     SELECT q.* INTO r FROM identity.recovery_gap_review q
         WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.review_id=p_review;
     IF NOT FOUND OR r.generation<>c.generation OR r.missing_advisory-1<>p_cursor
-       OR r.advisory_high<>r.missing_advisory OR r.observed_high<>r.missing_advisory
+       OR r.advisory_high<>p_high OR r.observed_high NOT BETWEEN r.missing_advisory AND p_high
        OR r.source_high<c.admission_floor THEN
-        RAISE EXCEPTION 'single gap review mismatch' USING ERRCODE='55000';
+        RAISE EXCEPTION 'missing gap interval review mismatch' USING ERRCODE='55000';
     END IF;
     -- Reuse the existing-only exact terminal evidence comparison under
     -- checkpoint/event-key locks. No new review can be inserted.
@@ -1730,8 +1741,8 @@ BEGIN
         RAISE EXCEPTION 'gap review not revalidated' USING ERRCODE='55000';
     END IF;
     INSERT INTO identity.recovery_gap_resolution(organization_id,consumer,generation,review_id,fence_id,
-        hold_id,final_cursor,missing_advisory,source_high)
-    VALUES(p_org,p_consumer,c.generation,p_review,p_fence,p_hold,p_cursor,r.missing_advisory,r.source_high);
+        hold_id,final_cursor,missing_advisory,missing_advisory_high,source_high)
+    VALUES(p_org,p_consumer,c.generation,p_review,p_fence,p_hold,p_cursor,r.missing_advisory,p_high,r.source_high);
     IF NOT identity.gap_resolution_matches(p_org,p_consumer,c.generation,c.last_advisory,
         c.admission_floor,c.events_created,c.exhaustion_created,c.consumer_created) THEN
         RAISE EXCEPTION 'gap resolution evidence mismatch' USING ERRCODE='55000';
@@ -1743,6 +1754,40 @@ BEGIN
     RETURN identity.seal_recovery_checkpoint(p_org,p_consumer,p_cursor,p_events,p_exhaustion,p_durable);
 END;
 $body$;
+REVOKE ALL ON FUNCTION identity.resolve_missing_gap_interval(uuid,text,uuid,uuid,uuid,bigint,bigint,bigint,text,text,text) FROM PUBLIC;
+
+-- Preserve the existing single-gap policy and exact signature.
+CREATE FUNCTION identity.resolve_gap_and_seal(
+    p_org uuid,p_consumer text,p_review uuid,p_fence uuid,p_hold uuid,p_generation bigint,p_cursor bigint,
+    p_events text,p_exhaustion text,p_durable text
+) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+BEGIN
+    IF p_cursor IS NULL OR p_cursor<0 OR p_cursor=9223372036854775807 THEN
+        RAISE EXCEPTION 'invalid single gap cursor' USING ERRCODE='23514';
+    END IF;
+    RETURN identity.resolve_missing_gap_interval(p_org,p_consumer,p_review,p_fence,p_hold,
+        p_generation,p_cursor,p_cursor+1,p_events,p_exhaustion,p_durable);
+END;
+$body$;
+
+-- Separate explicit range operation: at least two allocated missing
+-- positions, at most 32. It cannot silently substitute a single gap.
+CREATE FUNCTION identity.resolve_gap_range_and_seal(
+    p_org uuid,p_consumer text,p_review uuid,p_fence uuid,p_hold uuid,p_generation bigint,p_cursor bigint,
+    p_high bigint,p_events text,p_exhaustion text,p_durable text
+) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+BEGIN
+    IF p_cursor IS NULL OR p_cursor<0 OR p_high IS NULL OR p_high<=p_cursor
+       OR p_high-p_cursor NOT BETWEEN 2 AND 32 THEN
+        RAISE EXCEPTION 'invalid missing gap interval' USING ERRCODE='23514';
+    END IF;
+    RETURN identity.resolve_missing_gap_interval(p_org,p_consumer,p_review,p_fence,p_hold,
+        p_generation,p_cursor,p_high,p_events,p_exhaustion,p_durable);
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.resolve_gap_range_and_seal(uuid,text,uuid,uuid,uuid,bigint,bigint,bigint,text,text,text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION identity.resolve_gap_and_seal(uuid,text,uuid,uuid,uuid,bigint,bigint,text,text,text) FROM PUBLIC;
 
 CREATE TABLE identity.recovery_gap_activation (
