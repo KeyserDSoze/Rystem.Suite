@@ -2370,6 +2370,19 @@ impl InboxRepository {
     pub async fn inspect_held_admission_confirmation(&self,pool:&PgPool,envelope:&EventEnvelope,
         hold:MaintenanceHoldCommand,sequence:u64,pin:[&str;3])->Result<bool,InboxError>
     {
+        self.inspect_held_confirmation_at(pool,envelope,hold,sequence,pin,false).await
+    }
+
+    /// Exact fully retired generation; never current admission authority.
+    pub async fn inspect_retired_held_admission_confirmation(&self,pool:&PgPool,envelope:&EventEnvelope,
+        hold:MaintenanceHoldCommand,sequence:u64,pin:[&str;3])->Result<bool,InboxError>
+    {
+        self.inspect_held_confirmation_at(pool,envelope,hold,sequence,pin,true).await
+    }
+
+    async fn inspect_held_confirmation_at(&self,pool:&PgPool,envelope:&EventEnvelope,
+        hold:MaintenanceHoldCommand,sequence:u64,pin:[&str;3],retired:bool)->Result<bool,InboxError>
+    {
         if hold.hold_id==[0;16] { return Err(InboxError::InvalidTerminalDecision); }
         let generation=i64::try_from(hold.generation).ok().filter(|n|*n>0)
             .ok_or(InboxError::InvalidTerminalDecision)?;
@@ -2380,41 +2393,60 @@ impl InboxRepository {
         let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
         self.verify_marker(&mut tx).await?;
         let row:Option<(Option<String>,Option<String>,Option<Vec<u8>>,bool)>=sqlx::query_as(
-            "SELECT x.hold_id::text,a.event_id::text,a.frame,
+            "WITH boundary AS (
+                SELECT c.organization_id,c.consumer,c.generation,c.events_created,c.exhaustion_created,
+                    c.consumer_created,c.admission_floor,c.admission_sequence
+                FROM identity.recovery_checkpoint c
+                WHERE NOT $8 AND c.organization_id=$1::uuid AND c.consumer=$2 AND c.generation=$3
+                UNION ALL
+                SELECT t.organization_id,t.consumer,t.generation,t.events_created,t.exhaustion_created,
+                    t.consumer_created,t.admission_floor,NULL::bigint
+                FROM identity.recovery_retired t JOIN identity.recovery_checkpoint c
+                    ON c.organization_id=t.organization_id AND c.consumer=t.consumer AND c.generation>t.generation
+                WHERE $8 AND t.organization_id=$1::uuid AND t.consumer=$2 AND t.generation=$3
+                    AND t.pruned_through=t.last_advisory
+             )
+             SELECT x.hold_id::text,a.event_id::text,a.frame,
                 CASE WHEN x.hold_id IS NULL THEN true ELSE coalesce(
-                    a.source_sequence<=c.admission_floor
-                    AND (c.admission_sequence IS NULL OR c.admission_sequence>a.source_sequence)
-                    AND a.events_created=c.events_created AND a.exhaustion_created=c.exhaustion_created
-                    AND a.consumer_created=c.consumer_created
-                    AND h.generation>0 AND h.generation<=c.generation
-                    AND ((h.generation=c.generation AND h.events_created=c.events_created
-                          AND h.exhaustion_created=c.exhaustion_created AND h.consumer_created=c.consumer_created)
+                    a.source_sequence<=b.admission_floor
+                    AND (b.admission_sequence IS NULL OR b.admission_sequence>a.source_sequence)
+                    AND a.events_created=b.events_created AND a.exhaustion_created=b.exhaustion_created
+                    AND a.consumer_created=b.consumer_created
+                    AND h.generation>0 AND h.generation<=b.generation
+                    AND ((h.generation=b.generation AND h.events_created=b.events_created
+                          AND h.exhaustion_created=b.exhaustion_created AND h.consumer_created=b.consumer_created)
                         OR EXISTS (SELECT 1 FROM identity.recovery_retired t
-                            WHERE t.organization_id=c.organization_id AND t.consumer=c.consumer
-                              AND t.generation=h.generation AND t.generation<c.generation
+                            WHERE t.organization_id=b.organization_id AND t.consumer=b.consumer
+                              AND t.generation=h.generation AND t.generation<b.generation
                               AND t.events_created=h.events_created AND t.exhaustion_created=h.exhaustion_created
                               AND t.consumer_created=h.consumer_created AND t.pruned_through=t.last_advisory))
                     AND ((r.hold_id IS NULL AND c.maintenance_hold_id=x.hold_id)
-                        OR (r.generation=c.generation AND r.events_created=c.events_created
-                          AND r.exhaustion_created=c.exhaustion_created AND r.consumer_created=c.consumer_created
-                          AND c.maintenance_hold_id IS DISTINCT FROM x.hold_id))
+                        OR (r.generation>=b.generation AND r.generation<=c.generation
+                          AND c.maintenance_hold_id IS DISTINCT FROM x.hold_id
+                          AND ((r.generation=c.generation AND r.events_created=c.events_created
+                            AND r.exhaustion_created=c.exhaustion_created AND r.consumer_created=c.consumer_created)
+                            OR EXISTS (SELECT 1 FROM identity.recovery_retired t
+                                WHERE t.organization_id=b.organization_id AND t.consumer=b.consumer
+                                  AND t.generation=r.generation AND t.generation<c.generation
+                                  AND t.events_created=r.events_created AND t.exhaustion_created=r.exhaustion_created
+                                  AND t.consumer_created=r.consumer_created AND t.pruned_through=t.last_advisory))))
                     AND NOT EXISTS (SELECT 1 FROM identity.admission_cancellation k
-                        WHERE k.organization_id=c.organization_id AND k.consumer=c.consumer
-                          AND k.generation=c.generation AND k.source_sequence=x.source_sequence),false) END
-             FROM identity.recovery_checkpoint c
-             LEFT JOIN identity.held_admission_confirmation x ON x.organization_id=c.organization_id
-                AND x.consumer=c.consumer AND x.generation=c.generation AND x.source_sequence=$4
+                        WHERE k.organization_id=b.organization_id AND k.consumer=b.consumer
+                          AND k.generation=b.generation AND k.source_sequence=x.source_sequence),false) END
+             FROM boundary b
+             JOIN identity.recovery_checkpoint c ON c.organization_id=b.organization_id AND c.consumer=b.consumer
+             LEFT JOIN identity.held_admission_confirmation x ON x.organization_id=b.organization_id
+                AND x.consumer=b.consumer AND x.generation=b.generation AND x.source_sequence=$4
              LEFT JOIN identity.admission_confirmation a ON a.organization_id=x.organization_id
                 AND a.consumer=x.consumer AND a.generation=x.generation AND a.source_sequence=x.source_sequence
              LEFT JOIN identity.maintenance_hold h ON h.organization_id=x.organization_id
                 AND h.consumer=x.consumer AND h.hold_id=x.hold_id
              LEFT JOIN identity.maintenance_release r ON r.organization_id=x.organization_id
                 AND r.consumer=x.consumer AND r.hold_id=x.hold_id
-             WHERE c.organization_id=$1::uuid AND c.consumer=$2 AND c.generation=$3
-                AND c.events_created=$5 AND c.exhaustion_created=$6 AND c.consumer_created=$7
+             WHERE b.events_created=$5 AND b.exhaustion_created=$6 AND b.consumer_created=$7
                 AND identity.maintenance_openings_consistent(c.organization_id,c.consumer,c.maintenance_hold_id)",
         ).bind(&self.organization).bind(self.consumer.as_str()).bind(generation).bind(sequence)
-            .bind(pin[0]).bind(pin[1]).bind(pin[2]).fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
+            .bind(pin[0]).bind(pin[1]).bind(pin[2]).bind(retired).fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
         let (stored_hold,id,stored,valid)=row.ok_or(InboxError::TerminalConflict)?;
         if !valid { return Err(InboxError::TerminalConflict); }
         let found=match (stored_hold,id,stored) {

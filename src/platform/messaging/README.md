@@ -2487,3 +2487,13 @@ ordinary send, explicit hold, confirmation without replay intent, and
 read-only recognition after source stream replacement. It checks exactly
 one admission and held receipt, zero replay intents and no handler effect
 or implicit hold release.
+
+## Historical held confirmation observation (#336)
+
+The shared single-snapshot projection distinguishes the exact current and
+fully retired generations. A historical held confirmation remains visible
+when its named hold survives rotation or is released in a later generation.
+The opening, release, original admission floor, exact frame and pins must
+match their durable boundaries; inconsistent evidence fails closed. No
+broker request, historical mutation or current admission authorization is
+introduced. Ordinary confirmations remain unattributed.
