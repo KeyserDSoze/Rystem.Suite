@@ -88,6 +88,22 @@ pub enum AdvisoryObservation {
     Ready { advisory_sequence: u64, source_sequence: u64 },
 }
 
+/// A bounded observation of an allocated advisory position, not authority
+/// to recreate missing identity or advance the durable cursor.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum GapSuffixEntry {
+    Missing { advisory_sequence:u64 },
+    Retained { advisory_sequence:u64,source_sequence:u64,event_id:[u8;16] },
+}
+
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct GapSuffixObservation {
+    pub generation:u64,
+    pub cursor:u64,
+    pub high:u64,
+    pub entries:Vec<GapSuffixEntry>,
+}
+
 /// A committed gap latch, or a fresh observation without an allocated gap.
 /// NotObserved does not mean that no earlier incident exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -411,6 +427,57 @@ impl ScopedRecovery {
             return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
         }
         Ok(observation)
+    }
+
+    /// Inspect the entire bounded allocated suffix starting at the latched
+    /// gap. Missing positions deliberately carry no inferred event ID.
+    /// Two exact observations of the suffix, source high, capacity and
+    /// durable incident must agree. No receipt or cursor is changed.
+    pub async fn inspect_gap_suffix(&self,repo:&InboxRepository,pool:&PgPool)
+        ->Result<GapSuffixObservation,RecoveryError>
+    {
+        let incident=self.inspect_incidents(repo,pool).await?;
+        let gap=incident.incidents.iter().find(|i|i.reason==IncidentReason::Gap)
+            .ok_or(RecoveryError::InvalidEvidence)?;
+        let next=incident.current_cursor.checked_add(1).ok_or(RecoveryError::InvalidEvidence)?;
+        let capacity=self.advisory_capacity().await?;
+        if gap.observed_cursor!=incident.current_cursor || capacity.high<gap.observed_high
+            || capacity.high<next || capacity.high-next>=MAX_SOURCE_PAGE as u64 {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        let source_high=self.source_high_watermark().await?;
+        let first=self.gap_suffix_entries(next,capacity.high,source_high).await?;
+        if !matches!(first.first(),Some((GapSuffixEntry::Missing{..},None,None))) {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        if self.gap_suffix_entries(next,capacity.high,source_high).await?!=first
+            || self.advisory_capacity().await?!=capacity
+            || self.source_high_watermark().await?!=source_high
+            || self.inspect_incidents(repo,pool).await?!=incident
+            || self.next_advisory(repo,pool).await?!=next {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        Ok(GapSuffixObservation { generation:incident.generation,cursor:incident.current_cursor,
+            high:capacity.high,entries:first.into_iter().map(|(entry,_,_)|entry).collect() })
+    }
+
+    async fn gap_suffix_entries(&self,next:u64,high:u64,source_high:u64)
+        ->Result<Vec<(GapSuffixEntry,Option<Vec<u8>>,Option<Vec<u8>>)>,RecoveryError>
+    {
+        let mut entries=Vec::with_capacity((high-next+1) as usize);
+        for sequence in next..=high {
+            match self.retained_optional("EXHAUSTION",sequence,4096).await? {
+                None=>entries.push((GapSuffixEntry::Missing{advisory_sequence:sequence},None,None)),
+                Some((subject,body))=>{
+                    let evidence=self.decode_retained_advisory(sequence,subject,body.clone()).await?;
+                    if evidence.sequence()>source_high { return Err(RecoveryError::InvalidEvidence); }
+                    entries.push((GapSuffixEntry::Retained { advisory_sequence:sequence,
+                        source_sequence:evidence.sequence(),event_id:*evidence.envelope().id().as_bytes() },
+                        Some(body),Some(evidence.envelope().encode())));
+                }
+            }
+        }
+        Ok(entries)
     }
 
     /// Persist only a freshly observed allocated gap. Never consume a

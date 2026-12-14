@@ -2184,3 +2184,29 @@ The typed receipt carries no live admission or topology authority.
 The SQLx fixtures now rotate both a gap and a saturation successor again,
 verify the historical receipt, inject retired-boundary drift and refuse
 reuse of each individual creation marker from an earlier generation.
+
+
+## Real gap lifecycle and bounded suffix diagnostics (#303–305)
+
+The independent gap lifecycle fixture uses a real max-delivery advisory,
+removes that one advisory as an administrator fault injection, and
+requires real terminal evidence and a subsequent real consumer ACK to
+demonstrate the broker drain. The reviewed seal keeps cursor zero and
+creates no journal row for the missing position. Separate process
+invocations replace the topology, recover the committed rotation,
+activate under the original hold, release it and publish once.
+No fake ACK floor, synthetic advisory or deployment fence is used.
+
+The read-only gap suffix diagnostic enumerates at most 32 allocated
+positions, from the latched missing position through the stable advisory
+high watermark. It distinguishes missing positions (no event identity)
+from retained advisory/source pairs (validated canonical exact frame and
+scope). It compares two exact scans and durable incident/cursor, source
+high and advisory capacity. The independent tenant B fixture observes a
+real retained suffix, then two missing positions after administrator
+deletion. This is diagnostic only: a multi-gap suffix still cannot be
+sealed by the existing single-gap resolution policy.
+
+The gap review append-only regression separately checks plain TRUNCATE
+foreign-key rejection (0A000) and TRUNCATE CASCADE trigger rejection
+(55000); neither deletion nor mutation is permitted.
