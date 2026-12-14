@@ -45,7 +45,7 @@ LANGUAGE sql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $$
     )
     UPDATE identity.event_outbox o
        SET state='leased',generation=o.generation+1,
-           lease_until=s.at+make_interval(secs=>p_seconds)
+           lease_until=clock_timestamp()+make_interval(secs=>p_seconds)
       FROM chosen c CROSS JOIN stamp s
      WHERE o.event_id=c.event_id AND o.organization_id=p_org
     RETURNING o.*
@@ -54,17 +54,27 @@ REVOKE ALL ON FUNCTION identity.claim_outbox(uuid,integer) FROM PUBLIC;
 
 CREATE FUNCTION identity.release_outbox(p_org uuid, p_id uuid, p_generation bigint, p_delay integer)
 RETURNS boolean
-LANGUAGE sql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $$
-    WITH changed AS (
-        UPDATE identity.event_outbox
-           SET state='pending',lease_until=NULL,
-               due_at=clock_timestamp()+make_interval(secs=>p_delay)
-         WHERE organization_id=p_org AND event_id=p_id AND generation=p_generation
-           AND state='leased' AND lease_until>clock_timestamp()
-           AND p_delay BETWEEN 0 AND 86400
-        RETURNING 1
-    )
-    SELECT EXISTS(SELECT 1 FROM changed)
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $$
+DECLARE
+    stored identity.event_outbox%ROWTYPE;
+BEGIN
+    IF p_generation IS NULL OR p_generation<=0 OR p_delay IS NULL OR p_delay NOT BETWEEN 0 AND 86400 THEN
+        RETURN false;
+    END IF;
+    -- The lease may expire while waiting on an unchanged tuple.
+    SELECT o.* INTO stored FROM identity.event_outbox o
+        WHERE o.organization_id=p_org AND o.event_id=p_id FOR UPDATE;
+    IF NOT FOUND OR stored.generation IS DISTINCT FROM p_generation
+       OR stored.state IS DISTINCT FROM 'leased'
+       OR stored.lease_until IS NULL OR stored.lease_until<=clock_timestamp() THEN
+        RETURN false;
+    END IF;
+    UPDATE identity.event_outbox SET state='pending',lease_until=NULL,
+        due_at=clock_timestamp()+make_interval(secs=>p_delay)
+        WHERE organization_id=p_org AND event_id=p_id AND generation=p_generation
+          AND state='leased' AND lease_until>clock_timestamp();
+    RETURN FOUND;
+END;
 $$;
 REVOKE ALL ON FUNCTION identity.release_outbox(uuid,uuid,bigint,integer) FROM PUBLIC;
 
@@ -72,16 +82,27 @@ REVOKE ALL ON FUNCTION identity.release_outbox(uuid,uuid,bigint,integer) FROM PU
 -- Sequence alone is not broker authentication or proof of consumer completion.
 CREATE FUNCTION identity.complete_outbox(p_org uuid, p_id uuid, p_generation bigint, p_sequence bigint)
 RETURNS boolean
-LANGUAGE sql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $$
-    WITH changed AS (
-        UPDATE identity.event_outbox
-           SET state='published',lease_until=NULL,broker_sequence=p_sequence,
-               published_at=clock_timestamp()
-         WHERE organization_id=p_org AND event_id=p_id AND generation=p_generation
-           AND state='leased' AND lease_until>clock_timestamp() AND p_sequence>0
-        RETURNING 1
-    )
-    SELECT EXISTS(SELECT 1 FROM changed)
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $$
+DECLARE
+    stored identity.event_outbox%ROWTYPE;
+BEGIN
+    IF p_generation IS NULL OR p_generation<=0 OR p_sequence IS NULL OR p_sequence<=0 THEN
+        RETURN false;
+    END IF;
+    -- The lease may expire while waiting on an unchanged tuple.
+    SELECT o.* INTO stored FROM identity.event_outbox o
+        WHERE o.organization_id=p_org AND o.event_id=p_id FOR UPDATE;
+    IF NOT FOUND OR stored.generation IS DISTINCT FROM p_generation
+       OR stored.state IS DISTINCT FROM 'leased'
+       OR stored.lease_until IS NULL OR stored.lease_until<=clock_timestamp() THEN
+        RETURN false;
+    END IF;
+    UPDATE identity.event_outbox SET state='published',lease_until=NULL,broker_sequence=p_sequence,
+        published_at=clock_timestamp()
+        WHERE organization_id=p_org AND event_id=p_id AND generation=p_generation
+          AND state='leased' AND lease_until>clock_timestamp();
+    RETURN FOUND;
+END;
 $$;
 REVOKE ALL ON FUNCTION identity.complete_outbox(uuid,uuid,bigint,bigint) FROM PUBLIC;
 

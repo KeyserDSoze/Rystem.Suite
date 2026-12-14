@@ -2865,3 +2865,14 @@ The real combined regression observes a lock wait using PostgreSQL blocking
 PIDs, holds the row past expiry, then verifies no completion before successor
 reclaim. The ordinary standalone outbox routines are unchanged in this
 increment. No production migration or privilege change.
+
+## Standalone outbox post-lock fencing (#370)
+
+The standalone candidate release and completion routines retain their
+signatures and existing restricted relay ACL. Both acquire the outbox row
+before sampling the database clock and validating the generation/lease;
+expiry behind an unchanged row lock cannot mutate the row. New claims stamp
+the lease after row selection. Restricted-role SQLx regressions hold an
+unchanged tuple across expiry, observe the wait, reject release/completion
+and verify successor reclaim. No registered production migration or privilege
+change is introduced.
