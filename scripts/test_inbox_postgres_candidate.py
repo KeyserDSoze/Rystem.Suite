@@ -745,6 +745,63 @@ def gap_review_contract(f):
     print("Gap seal, unchanged cursor, rotation and explicit activation barrier verified.")
 
 
+def gap_range_contract(f):
+    a,b="outbox_a","outbox_b"
+    consumer="gap-range-projection"
+    key=f"'{ORG_A}','{consumer}'"
+    old=",".join(f"'{v}'" for v in PIN)
+    new=",".join(f"'{v}'" for v in NEW_PIN)
+    hold,review,fence=event_id(208),event_id(209),event_id(210)
+    f.sql(a,f"INSERT INTO identity.recovery_checkpoint(organization_id,consumer,events_created,exhaustion_created,consumer_created) VALUES ({key},{old});")
+    assert f.sql(a,"SELECT "+checkpoint(ORG_A,211,1,consumer=consumer,sequence=1)+";")=="stored"
+    assert f.sql(a,"SELECT "+register(ORG_A,212,consumer=consumer)+";")=="new"
+    assert f.sql(a,f"SELECT identity.record_recovery_incident({key},1,4,'gap',{old});")=="recorded"
+    assert f.sql(a,f"SELECT identity.open_maintenance_hold({key},'{hold}',1,{old});")=="held"
+    assert f.sql(a,f"SELECT identity.record_gap_review({key},'{review}',1,1,1,4,4,{old},"
+                   f"ARRAY['{event_id(211)}','{event_id(212)}'],"
+                   f"ARRAY['{envelope(ORG_A,211).hex()}','{envelope(ORG_A,212).hex()}']);")=="recorded"
+
+    def resolve(high=4,ref=fence,hold_id=hold,pin=PIN,org=ORG_A):
+        pins=",".join(f"'{v}'" for v in pin)
+        return (f"SELECT identity.resolve_gap_range_and_seal('{org}','{consumer}','{review}',"
+                f"'{ref}','{hold_id}',1,1,{high},{pins});")
+    single=f"SELECT identity.resolve_gap_and_seal({key},'{review}','{fence}','{hold}',1,1,{old});"
+    def snapshot():
+        return f.sql(a,f"SELECT generation,last_advisory,sealed,(SELECT count(*) FROM identity.recovery_journal WHERE consumer='{consumer}'),"
+                     f"(SELECT count(*) FROM identity.recovery_gap_resolution WHERE consumer='{consumer}'),"
+                     f"(SELECT count(*) FROM identity.recovery_incident WHERE consumer='{consumer}') FROM identity.recovery_checkpoint WHERE consumer='{consumer}';")
+    assert snapshot()=="1|1|f|1|0|1"
+    f.sql(a,single,fail="55000")
+    for high in (0,1,2,34):
+        f.sql(a,resolve(high=high),fail="23514")
+    for high in (3,5):
+        f.sql(a,resolve(high=high),fail="55000")
+    f.sql(a,resolve(hold_id=event_id(213)),fail="55000")
+    f.sql(a,resolve(pin=NEW_PIN),fail="55000")
+    f.sql(a,resolve(org=ORG_B),fail="23503")
+    f.sql(a,"BEGIN ISOLATION LEVEL REPEATABLE READ; "+resolve(),fail="25000")
+    for role in ("outbox_a_writer","outbox_a_relay"):
+        f.sql(a,resolve(),role=role,fail="42501")
+    f.sql(a,"BEGIN; "+f"SELECT identity.record_recovery_incident({key},1,1,'saturated',{old}); "+resolve(),fail="55000")
+    f.sql(a,"BEGIN; "+f"DELETE FROM identity.recovery_journal WHERE consumer='{consumer}'; "+resolve(),fail="55000")
+    assert f.sql(a,"BEGIN; "+resolve()+" ROLLBACK;")=="sealed"
+    assert snapshot()=="1|1|f|1|0|1"
+    assert f.sql(a,resolve())=="sealed"
+    assert f.sql(a,resolve())=="duplicate"
+    f.sql(a,resolve(high=3),fail="23505")
+    f.sql(a,single,fail="23505")
+    assert snapshot()=="1|1|t|1|1|0"
+    assert f.sql(a,f"SELECT final_cursor,missing_advisory,missing_advisory_high,source_high FROM identity.recovery_gap_resolution WHERE consumer='{consumer}';")=="1|2|4|2"
+    assert f.sql(a,f"SELECT identity.rotate_recovery_checkpoint({key},1,{old},{new});")=="rotated"
+    assert f.sql(a,f"SELECT identity.recovery_activation_pending({key},2);")=="t"
+    assert f.sql(a,f"SELECT identity.activate_gap_generation({key},'{review}','{fence}','{hold}',1,1,{new});")=="activated"
+    assert f.sql(a,f"SELECT identity.release_maintenance_hold({key},'{hold}',2,{new});")=="released"
+    assert f.sql(a,f"SELECT identity.recovery_activation_pending({key},2);")=="f"
+    assert f.sql(a,f"SELECT missing_advisory,missing_advisory_high FROM identity.recovery_gap_resolution WHERE consumer='{consumer}';")=="2|4"
+    assert f.sql(b,f"SELECT count(*) FROM identity.recovery_gap_resolution WHERE consumer='{consumer}';")=="0"
+    print("Explicit bounded all-missing gap range seal, unchanged cursor, activation and historical interval verified.")
+
+
 def saturation_resolution_contract(f):
     a, b = "outbox_a", "outbox_b"
     consumer = "resolution-projection"
@@ -1313,6 +1370,7 @@ def main():
         incident_contract(f)
         saturation_review_contract(f)
         gap_review_contract(f)
+        gap_range_contract(f)
         saturation_resolution_contract(f)
         admission_contract(f)
         cancellation_contract(f)

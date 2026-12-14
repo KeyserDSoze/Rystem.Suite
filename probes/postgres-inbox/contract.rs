@@ -575,7 +575,7 @@ async fn real_gap_resolution_current_retired_and_activation() {
         .bind(old[0]).bind(old[1]).bind(old[2]).execute(&owner).await.unwrap();
     let event=event(a,253,b"gap-resolved");
     repo.resolve_checkpointed(&owner,&event.subject(),&event.encode(),1,1,old).await.unwrap();
-    repo.record_gap_incident(&owner,1,2,old).await.unwrap();
+    repo.record_gap_incident(&owner,2,2,old).await.unwrap();
     let snapshot=repo.incident_snapshot(&owner,old).await.unwrap();
     let hold=MaintenanceHoldCommand { hold_id:[249;16],generation:1 };
     let command=GapSealCommand { hold,review_id:[250;16],fence_id:[251;16],cursor:1 };
@@ -587,7 +587,7 @@ async fn real_gap_resolution_current_retired_and_activation() {
     assert_eq!(repo.resolve_gap_and_seal(&owner,command,old).await.unwrap(),SealDisposition::Sealed);
     assert_eq!(repo.resolve_gap_and_seal(&owner,command,old).await.unwrap(),SealDisposition::Duplicate);
     assert_eq!(repo.resolve_gap_and_seal(&owner,GapSealCommand { fence_id:[252;16],..command },old).await.unwrap_err(),InboxError::Collision);
-    let receipt=GapResolutionReceipt { generation:1,cursor:1,missing_advisory:2,source_high:1,
+    let receipt=GapResolutionReceipt { generation:1,cursor:1,missing_advisory:2,missing_advisory_high:2,source_high:1,
         review_id:"fafafafa-fafa-fafa-fafa-fafafafafafa".to_owned(),
         fence_id:"fbfbfbfb-fbfb-fbfb-fbfb-fbfbfbfbfbfb".to_owned(),
         hold_id:"f9f9f9f9-f9f9-f9f9-f9f9-f9f9f9f9f9f9".to_owned() };
@@ -656,4 +656,45 @@ async fn real_gap_resolution_current_retired_and_activation() {
     sqlx::query("DELETE FROM identity.recovery_incident WHERE consumer='rust-gap-resolution' AND generation=2")
         .execute(&owner).await.unwrap();
     assert!(repo.inspect_retired_reviewed_rotation(&owner,reviewed,old,fresh).await.is_ok());
+}
+
+
+#[tokio::test]
+async fn real_gap_range_resolution_and_retirement() {
+    use repository::{GapSealCommand,GapRangeSealCommand,MaintenanceHoldCommand,SealDisposition,ActivationDisposition};
+    let port=std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
+    let owner=pool(port,"outbox_a","outbox_fixture_owner","fixture-outbox-owner").await;
+    let other=pool(port,"outbox_b","outbox_fixture_owner","fixture-outbox-owner").await;
+    let a=scope(2,Application::Identity);
+    let repo=InboxRepository::new(a,"rust-gap-range").unwrap();
+    let old=["2026-11-04T00:00:00Z","2026-11-04T00:00:01Z","2026-11-04T00:00:02Z"];
+    let fresh=["2026-11-05T00:00:00Z","2026-11-05T00:00:01Z","2026-11-05T00:00:02Z"];
+    sqlx::query("INSERT INTO identity.recovery_checkpoint(organization_id,consumer,events_created,exhaustion_created,consumer_created)
+        SELECT organization_id,'rust-gap-range',$1,$2,$3 FROM r_suite.organization_identity")
+        .bind(old[0]).bind(old[1]).bind(old[2]).execute(&owner).await.unwrap();
+    let original=event(a,252,b"range-terminal");
+    repo.resolve_checkpointed(&owner,&original.subject(),&original.encode(),1,1,old).await.unwrap();
+    repo.record_gap_incident(&owner,2,4,old).await.unwrap();
+    let snapshot=repo.incident_snapshot(&owner,old).await.unwrap();
+    let hold=MaintenanceHoldCommand { hold_id:[249;16],generation:1 };
+    let seal=GapSealCommand { hold,review_id:[250;16],fence_id:[251;16],cursor:1 };
+    let command=GapRangeSealCommand { seal,missing_advisory_high:4 };
+    repo.open_maintenance_hold(&owner,hold,old).await.unwrap();
+    repo.record_gap_review(&owner,seal.review_id,&snapshot,4,&[original.encode()],old).await.unwrap();
+    assert_eq!(repo.resolve_gap_and_seal(&owner,seal,old).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.resolve_gap_range_and_seal(&other,command,old).await.unwrap_err(),InboxError::ScopeMismatch);
+    assert_eq!(repo.resolve_gap_range_and_seal(&owner,GapRangeSealCommand {missing_advisory_high:2,..command},old).await.unwrap_err(),InboxError::InvalidTerminalDecision);
+    assert_eq!(repo.resolve_gap_range_and_seal(&owner,GapRangeSealCommand {missing_advisory_high:3,..command},old).await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.resolve_gap_range_and_seal(&owner,command,old).await.unwrap(),SealDisposition::Sealed);
+    assert_eq!(repo.resolve_gap_range_and_seal(&owner,command,old).await.unwrap(),SealDisposition::Duplicate);
+    assert_eq!(repo.resolve_gap_and_seal(&owner,seal,old).await.unwrap_err(),InboxError::Collision);
+    assert_eq!(repo.resolve_gap_range_and_seal(&owner,GapRangeSealCommand {missing_advisory_high:5,..command},old).await.unwrap_err(),InboxError::Collision);
+    let receipt=repo.inspect_gap_resolution(&owner,old).await.unwrap().unwrap();
+    assert_eq!((receipt.cursor,receipt.missing_advisory,receipt.missing_advisory_high,receipt.source_high),(1,2,4,1));
+    assert_eq!(repo.rotate_gap_generation(&owner,seal,old,fresh).await.unwrap().generation(),2);
+    assert_eq!(repo.inspect_retired_gap_resolution(&owner,1,old).await.unwrap(),Some(receipt));
+    assert!(repo.activation_pending(&owner,fresh).await.unwrap());
+    assert_eq!(repo.activate_gap_generation(&owner,seal,fresh).await.unwrap(),ActivationDisposition::Activated);
+    assert!(!repo.activation_pending(&owner,fresh).await.unwrap());
+    repo.release_maintenance_hold(&owner,MaintenanceHoldCommand { generation:2,..hold },fresh).await.unwrap();
 }
