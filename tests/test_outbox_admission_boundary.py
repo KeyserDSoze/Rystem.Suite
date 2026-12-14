@@ -127,3 +127,11 @@ class OutboxAdmissionBoundary(unittest.TestCase):
         self.assertIn("MATERIALIZED", body)
         self.assertIn("identity.inspect_outbox_admission_evidence", body)
         self.assertNotRegex(body, r"\b(INSERT INTO|UPDATE identity|DELETE FROM|TRUNCATE|FOR UPDATE)\b")
+
+    def test_relay_reports_durable_blockers_before_broker_send(self):
+        source = (ROOT / "probes/inbox-ack/recovery.rs").read_text(encoding="utf-8")
+        body = source.split("pub async fn relay_tick(", 1)[1]
+        body = body.split("\n    }", 1)[0]
+        self.assertLess(body.index("return Ok(RelayTick::Recovered"), body.index("repo.inspect_admission_blockers("))
+        self.assertLess(body.index("return Ok(RelayTick::Blocked"), body.index("self.publish_next_outbox_once("))
+        self.assertNotIn("verify_incarnation(", body)

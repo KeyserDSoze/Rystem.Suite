@@ -2443,7 +2443,11 @@ async fn real_outbox_admission_completion_recovery() {
             assert_eq!((recovered.lease_generation,recovered.admission_generation,recovered.source_sequence),(2,2,4));
             assert_eq!(recover_claimed_admission(&owner,&confirmed_claim).await.unwrap_err(),AdmissionCompletionError::LeaseLost);
             assert!(recover_next_confirmed(&outbox,&owner,30).await.unwrap().is_none());
-            assert_eq!(recovery.relay_tick(&outbox,&inbox,&owner,&mut producer,30).await.unwrap(),RelayTick::Idle);
+            let blocked=recovery.relay_tick(&outbox,&inbox,&owner,&mut producer,30).await.unwrap();
+            let RelayTick::Blocked(blockers)=blocked else {panic!("expected pending admission blocker")};
+            assert_eq!(blockers.generation,2);
+            assert!(blockers.pending_reservation && !blockers.is_clear());
+            assert!(!blockers.sealed && !blockers.maintenance_held);
             assert!(outbox.inspect_publication(&owner,&unproven).await.unwrap().is_none());
             assert!(outbox.inspect_publication(&owner,&uncertain).await.unwrap().is_none());
             use outbox_completion::{inspect_backlog_page,BacklogLeaseState,BacklogEvidence};
@@ -2520,6 +2524,12 @@ fn relay_scheduler_backs_off_only_safe_observations_and_stops_stickily() {
         assert_eq!(policy.observe(&idle),RelayDecision::Stop(reason));
         assert_eq!(policy.observe(&Ok(RelayTick::Published{sequence:3})),RelayDecision::Stop(reason));
     }
+    let mut blocked_policy=RelaySchedule::new(10,100).unwrap();
+    let blockers=repository::AdmissionBlockers{generation:1,cursor:0,sealed:false,
+        incident_latched:false,activation_pending:false,maintenance_held:false,pending_reservation:true};
+    assert_eq!(blocked_policy.observe(&Ok(RelayTick::Blocked(blockers))),
+        RelayDecision::Stop(RelayStopReason::AdmissionBlocked));
+    assert_eq!(blocked_policy.observe(&idle),RelayDecision::Stop(RelayStopReason::AdmissionBlocked));
     let mut policy=RelaySchedule::new(200000,300000).unwrap();
     for _ in 0..100 {
         let RelayDecision::AgainAfter{milliseconds}=policy.observe(&idle) else {panic!("idle cannot stop")};
