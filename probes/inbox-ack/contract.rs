@@ -2536,3 +2536,36 @@ fn relay_scheduler_backs_off_only_safe_observations_and_stops_stickily() {
         assert!(milliseconds<=300000);
     }
 }
+
+
+#[test]
+fn relay_metrics_classify_ticks_without_payloads() {
+    use recovery::{RelayMetrics,RelayTick,RelayTickError,FirstPublicationTickError,
+        OutboxRelayError,RecoveryError};
+    use outbox_completion::{OutboxAdmissionReceipt,AdmissionCompletionError};
+    let mut metrics=RelayMetrics::default();
+    let blockers=repository::AdmissionBlockers{generation:1,cursor:0,sealed:false,
+        incident_latched:false,activation_pending:false,maintenance_held:false,pending_reservation:true};
+    let results=[
+        Ok(RelayTick::Idle),
+        Ok(RelayTick::Published{sequence:42}),
+        Ok(RelayTick::Recovered(OutboxAdmissionReceipt{lease_generation:2,
+            admission_generation:1,source_sequence:43,pin:vec!["private-marker".to_owned()]})),
+        Ok(RelayTick::Blocked(blockers)),
+        Err(RelayTickError::ScopeMismatch),
+        Err(RelayTickError::Publication(FirstPublicationTickError::Recovery(RecoveryError::Unavailable))),
+        Err(RelayTickError::Publication(FirstPublicationTickError::Publication(
+            OutboxRelayError::UncertainPublication{sequence:44,error:RecoveryError::Unavailable}))),
+        Err(RelayTickError::Publication(FirstPublicationTickError::Publication(
+            OutboxRelayError::Completion{sequence:45,error:AdmissionCompletionError::Storage}))),
+    ];
+    for result in &results {metrics.record(result);}
+    assert_eq!((metrics.ticks,metrics.idle,metrics.published,metrics.recovered,metrics.blocked,metrics.errors),
+        (8,1,1,1,1,4));
+    assert_eq!((metrics.preclaim_unavailable,metrics.uncertain_publication,metrics.uncertain_completion),(1,1,1));
+    assert!(!format!("{metrics:?}").contains("private-marker"));
+    metrics.ticks=u64::MAX;
+    metrics.idle=u64::MAX;
+    metrics.record(&Ok(RelayTick::Idle));
+    assert_eq!((metrics.ticks,metrics.idle),(u64::MAX,u64::MAX));
+}

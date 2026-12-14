@@ -1119,7 +1119,9 @@ def run(workspace, bundle, evidence):
     build = compile_candidate(inbox_command, workspace)
     for pure in ("held_pending_plan_policy_is_conservative","reviewed_maintenance_reference_validation",
                  "retired_held_finalization_policy_is_observation_only",
-                 "held_missing_publication_diagnostic_is_conservative"):
+                 "held_missing_publication_diagnostic_is_conservative",
+                 "relay_scheduler_backs_off_only_safe_observations_and_stops_stickily",
+                 "relay_metrics_classify_ticks_without_payloads"):
         subprocess.run([*inbox_command,pure,"--","--exact"],cwd=workspace,check=True,timeout=30)
     executables = [item["executable"] for item in map(json.loads, build.splitlines())
                    if item.get("reason") == "compiler-artifact"
