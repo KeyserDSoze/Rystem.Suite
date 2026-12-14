@@ -2742,3 +2742,14 @@ for the same lease generation; a stale claim cannot adopt a successor's
 receipt. The projection independently rechecks bounded event history and
 the completion path validates its persisted postcondition. Ambiguous history
 fails closed. No send, release, migration or production privilege change.
+
+## Selective database-only outbox recovery tick (#359)
+
+The combined candidate claims at most one due or expired row with an existing
+confirmation. It acquires the checkpoint lock before selecting an outbox row
+with SKIP LOCKED, validates exact current or retired evidence, then commits the
+fenced claim only after canonical decoding. Unproven, cancelled and pending
+rows are not selected, and active leases remain untouched. Two competing
+claimers cannot acquire the same live lease. The database-only worker tick
+completes one selected event or observes no eligible work; it neither sends
+nor loops. No new production migration or privilege change.

@@ -1,5 +1,5 @@
 //! Isolated owner-only bridge. No broker capability or resend path.
-use crate::outbox_repository::ClaimedEvent;
+use crate::outbox_repository::{ClaimedEvent,OutboxRepository,RepositoryError};
 use r_suite_messaging::EventEnvelope;
 use sqlx::PgPool;
 use std::fmt::Write;
@@ -220,6 +220,25 @@ pub async fn recover_claimed_admission(
     }
     if completed { Ok(ClaimRecovery::Completed(receipt)) }
     else { Ok(ClaimRecovery::AlreadyCompleted(receipt)) }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryTickError {
+    Claim(RepositoryError),
+    Admission(AdmissionCompletionError),
+}
+
+/// At most one durable confirmation is recovered per call. None means no
+/// eligible row was claimed in this observation, not an empty global queue.
+pub async fn recover_next_confirmed(
+    outbox:&OutboxRepository,pool:&PgPool,seconds:i32,
+)->Result<Option<OutboxAdmissionReceipt>,RecoveryTickError> {
+    let Some(claim)=outbox.claim_for_recovery(pool,seconds).await.map_err(RecoveryTickError::Claim)?
+        else {return Ok(None)};
+    match recover_claimed_admission(pool,&claim).await.map_err(RecoveryTickError::Admission)? {
+        ClaimRecovery::Completed(receipt) | ClaimRecovery::AlreadyCompleted(receipt)=>Ok(Some(receipt)),
+        _=>Err(RecoveryTickError::Admission(AdmissionCompletionError::EvidenceConflict)),
+    }
 }
 
 /// Trusted candidate-only adapter; capacity comes from the pinned recovery

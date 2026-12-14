@@ -67,6 +67,8 @@ impl OutboxRepository {
         })
     }
 
+    pub fn scope(&self) -> EventScope { self.scope }
+
     /// The caller owns commit/rollback of the domain transaction.
     pub async fn enqueue(
         &self,
@@ -97,14 +99,29 @@ impl OutboxRepository {
         pool: &PgPool,
         seconds: i32,
     ) -> Result<Option<ClaimedEvent>, RepositoryError> {
+        self.claim_using(pool,seconds,
+            "SELECT uuid_send(organization_id),uuid_send(event_id),generation,frame
+             FROM identity.claim_outbox($1::uuid,$2)").await
+    }
+
+    /// Combined owner-only candidate. Requires the admission schema and
+    /// selects only due work with existing durable confirmation.
+    pub async fn claim_for_recovery(
+        &self, pool:&PgPool, seconds:i32,
+    ) -> Result<Option<ClaimedEvent>,RepositoryError> {
+        self.claim_using(pool,seconds,
+            "SELECT uuid_send(organization_id),uuid_send(event_id),generation,frame
+             FROM identity.claim_confirmed_outbox($1::uuid,$2)").await
+    }
+
+    async fn claim_using(
+        &self,pool:&PgPool,seconds:i32,statement:&str,
+    )->Result<Option<ClaimedEvent>,RepositoryError> {
         if !(1..=300).contains(&seconds) {
             return Err(RepositoryError::InvalidArgument);
         }
         let mut tx = pool.begin().await.map_err(|_| RepositoryError::Storage)?;
-        let row: Option<(Vec<u8>, Vec<u8>, i64, Vec<u8>)> = sqlx::query_as(
-            "SELECT uuid_send(organization_id),uuid_send(event_id),generation,frame
-             FROM identity.claim_outbox($1::uuid,$2)",
-        )
+        let row: Option<(Vec<u8>, Vec<u8>, i64, Vec<u8>)> = sqlx::query_as(statement)
         .bind(&self.organization)
         .bind(seconds)
         .fetch_optional(&mut *tx)

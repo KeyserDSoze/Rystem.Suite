@@ -386,3 +386,61 @@ BEGIN
 END;
 $body$;
 REVOKE ALL ON FUNCTION identity.reserve_outbox_admission(uuid,uuid,bytea,bigint,bigint,bigint,bigint,bigint,bigint,text,text,text) FROM PUBLIC;
+
+
+-- Recovery-only selection. Do not spend a lease on an event whose
+-- publication is uncertain or whose admission was cancelled.
+CREATE FUNCTION identity.claim_confirmed_outbox(p_org uuid,p_seconds integer)
+RETURNS SETOF identity.event_outbox
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    c identity.recovery_checkpoint%ROWTYPE;
+    stored identity.event_outbox%ROWTYPE;
+    evidence text;
+    at_time timestamptz;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'outbox recovery claim requires read committed' USING ERRCODE='25000';
+    END IF;
+    IF p_seconds IS NULL OR p_seconds NOT BETWEEN 1 AND 300 THEN
+        RAISE EXCEPTION 'invalid recovery lease duration' USING ERRCODE='23514';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity m
+                    WHERE m.singleton AND m.organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign outbox scope' USING ERRCODE='23503';
+    END IF;
+    SELECT q.* INTO c FROM identity.recovery_checkpoint q
+        WHERE q.organization_id=p_org AND q.consumer='identity' FOR UPDATE;
+    IF NOT FOUND
+       OR NOT identity.maintenance_openings_consistent(p_org,'identity',c.maintenance_hold_id)
+       OR NOT identity.replay_intents_consistent(p_org,'identity',c.generation) THEN
+        RAISE EXCEPTION 'outbox recovery checkpoint conflict' USING ERRCODE='55000';
+    END IF;
+    at_time := clock_timestamp();
+    SELECT o.* INTO stored FROM identity.event_outbox o
+        WHERE o.organization_id=p_org AND o.generation<9223372036854775807
+          AND ((o.state='pending' AND o.due_at<=at_time)
+               OR (o.state='leased' AND o.lease_until<=at_time))
+          AND EXISTS (SELECT 1 FROM identity.admission_confirmation a
+              WHERE a.organization_id=p_org AND a.consumer='identity' AND a.event_id=o.event_id)
+        ORDER BY o.due_at,o.event_id
+        LIMIT 1 FOR UPDATE OF o SKIP LOCKED;
+    IF NOT FOUND THEN
+        RETURN;
+    END IF;
+    SELECT e.status INTO evidence FROM identity.inspect_outbox_admission_evidence(
+        p_org,stored.event_id,stored.frame) e;
+    IF NOT FOUND OR evidence NOT IN ('current','retired')
+       OR EXISTS (SELECT 1 FROM identity.outbox_admission_completion l
+           WHERE l.organization_id=p_org AND l.event_id=stored.event_id) THEN
+        RAISE EXCEPTION 'outbox recovery evidence conflict' USING ERRCODE='55000';
+    END IF;
+    RETURN QUERY UPDATE identity.event_outbox o
+        SET state='leased',generation=o.generation+1,
+            lease_until=clock_timestamp()+make_interval(secs=>p_seconds)
+        WHERE o.organization_id=p_org AND o.event_id=stored.event_id
+          AND o.generation=stored.generation
+        RETURNING o.*;
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.claim_confirmed_outbox(uuid,integer) FROM PUBLIC;
