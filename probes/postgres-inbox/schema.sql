@@ -1139,6 +1139,11 @@ BEGIN
        OR c.admission_sequence IS DISTINCT FROM p_sequence THEN
         RAISE EXCEPTION 'admission confirmation collision' USING ERRCODE='23505';
     END IF;
+    IF EXISTS (SELECT 1 FROM identity.admission_cancellation x
+        WHERE x.organization_id=p_org AND x.consumer=p_consumer
+          AND x.generation=c.generation AND x.source_sequence=p_sequence) THEN
+        RAISE EXCEPTION 'contradictory admission finalization' USING ERRCODE='55000';
+    END IF;
     INSERT INTO identity.admission_confirmation(organization_id,consumer,generation,source_sequence,
         event_id,frame,events_created,exhaustion_created,consumer_created)
     VALUES(p_org,p_consumer,c.generation,p_sequence,p_event,p_frame,p_events,p_exhaustion,p_durable);
@@ -1219,6 +1224,11 @@ BEGIN
        OR c.admission_frame IS DISTINCT FROM p_frame
        OR c.admission_sequence IS DISTINCT FROM p_sequence THEN
         RAISE EXCEPTION 'admission cancellation collision' USING ERRCODE='23505';
+    END IF;
+    IF EXISTS (SELECT 1 FROM identity.admission_confirmation x
+        WHERE x.organization_id=p_org AND x.consumer=p_consumer
+          AND x.generation=c.generation AND x.source_sequence=p_sequence) THEN
+        RAISE EXCEPTION 'contradictory admission finalization' USING ERRCODE='55000';
     END IF;
     INSERT INTO identity.admission_cancellation(
         organization_id,consumer,generation,source_sequence,pending_event,pending_frame,

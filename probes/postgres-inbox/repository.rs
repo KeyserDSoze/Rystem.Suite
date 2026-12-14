@@ -1262,7 +1262,10 @@ impl InboxRepository {
             "SELECT a.event_id::text,a.frame,CASE WHEN a.event_id IS NULL THEN true ELSE
                 a.events_created=c.events_created AND a.exhaustion_created=c.exhaustion_created
                 AND a.consumer_created=c.consumer_created AND a.source_sequence<=c.admission_floor
-                AND (c.admission_sequence IS NULL OR c.admission_sequence>a.source_sequence) END
+                AND (c.admission_sequence IS NULL OR c.admission_sequence>a.source_sequence)
+                AND NOT EXISTS(SELECT 1 FROM identity.admission_cancellation x
+                    WHERE x.organization_id=c.organization_id AND x.consumer=c.consumer
+                      AND x.generation=c.generation AND x.source_sequence=a.source_sequence) END
              FROM identity.recovery_checkpoint c
              LEFT JOIN identity.admission_confirmation a ON a.organization_id=c.organization_id
                 AND a.consumer=c.consumer AND a.generation=c.generation AND a.source_sequence=$4
@@ -1323,7 +1326,10 @@ impl InboxRepository {
                 CASE WHEN a.pending_event IS NULL THEN true ELSE
                     a.events_created=c.events_created AND a.exhaustion_created=c.exhaustion_created
                     AND a.consumer_created=c.consumer_created AND a.source_sequence<=c.admission_floor
-                    AND (c.admission_sequence IS NULL OR c.admission_sequence>a.source_sequence) END
+                    AND (c.admission_sequence IS NULL OR c.admission_sequence>a.source_sequence)
+                AND NOT EXISTS(SELECT 1 FROM identity.admission_confirmation x
+                    WHERE x.organization_id=c.organization_id AND x.consumer=c.consumer
+                      AND x.generation=c.generation AND x.source_sequence=a.source_sequence) END
              FROM identity.recovery_checkpoint c
              LEFT JOIN identity.admission_cancellation a ON a.organization_id=c.organization_id
                 AND a.consumer=c.consumer AND a.generation=c.generation AND a.source_sequence=$4
