@@ -213,11 +213,13 @@ impl AdmissionCancellationReceipt {
 
 /// Historical admission evidence for the exact retired generation and frame.
 #[derive(Debug)]
-pub enum RetiredAdmission {
+pub enum AdmissionFinalization {
     NoReceipt,
     Confirmed,
     Cancelled(AdmissionCancellationReceipt),
 }
+
+pub type RetiredAdmission = AdmissionFinalization;
 
 pub type EffectFuture<'a> = Pin<Box<dyn Future<Output = Result<(), InboxError>> + Send + 'a>>;
 
@@ -1196,6 +1198,19 @@ impl InboxRepository {
     pub async fn inspect_retired_admission(&self,pool:&PgPool,envelope:&EventEnvelope,
         generation:u64,sequence:u64,pin:[&str;3])->Result<RetiredAdmission,InboxError>
     {
+        self.inspect_finalization(pool,envelope,generation,sequence,pin,true).await
+    }
+
+    /// One scoped database snapshot for both mutually exclusive outcomes.
+    pub async fn inspect_admission_finalization(&self,pool:&PgPool,envelope:&EventEnvelope,
+        generation:u64,sequence:u64,pin:[&str;3])->Result<AdmissionFinalization,InboxError>
+    {
+        self.inspect_finalization(pool,envelope,generation,sequence,pin,false).await
+    }
+
+    async fn inspect_finalization(&self,pool:&PgPool,envelope:&EventEnvelope,
+        generation:u64,sequence:u64,pin:[&str;3],retired:bool)->Result<AdmissionFinalization,InboxError>
+    {
         let g=i64::try_from(generation).ok().filter(|n|*n>0).ok_or(InboxError::InvalidTerminalDecision)?;
         let seq=i64::try_from(sequence).ok().filter(|n|*n>0).ok_or(InboxError::InvalidTerminalDecision)?;
         let frame=envelope.encode();
@@ -1204,25 +1219,38 @@ impl InboxRepository {
         self.verify_marker(&mut tx).await?;
         let row:Option<(i64,Option<String>,Option<Vec<u8>>,Option<String>,Option<Vec<u8>>,
             Option<String>,Option<Vec<u8>>,bool,bool)>=sqlx::query_as(
-            "SELECT r.admission_floor,a.event_id::text,a.frame,k.pending_event::text,k.pending_frame,
+            "WITH boundary AS (
+                SELECT r.organization_id,r.consumer,r.generation,r.events_created,r.exhaustion_created,
+                    r.consumer_created,r.admission_floor,NULL::bigint AS admission_sequence
+                FROM identity.recovery_retired r JOIN identity.recovery_checkpoint c
+                    ON c.organization_id=r.organization_id AND c.consumer=r.consumer AND c.generation>r.generation
+                WHERE $8 AND r.organization_id=$1::uuid AND r.consumer=$2 AND r.generation=$3
+                    AND r.pruned_through=r.last_advisory
+                UNION ALL
+                SELECT c.organization_id,c.consumer,c.generation,c.events_created,c.exhaustion_created,
+                    c.consumer_created,c.admission_floor,c.admission_sequence
+                FROM identity.recovery_checkpoint c
+                WHERE NOT $8 AND c.organization_id=$1::uuid AND c.consumer=$2 AND c.generation=$3
+             )
+             SELECT r.admission_floor,a.event_id::text,a.frame,k.pending_event::text,k.pending_frame,
                     k.occupied_event::text,k.occupied_frame,
                     CASE WHEN a.event_id IS NULL THEN true ELSE
                       a.events_created=r.events_created AND a.exhaustion_created=r.exhaustion_created
-                      AND a.consumer_created=r.consumer_created END,
+                      AND a.consumer_created=r.consumer_created
+                      AND (r.admission_sequence IS NULL OR r.admission_sequence>a.source_sequence) END,
                     CASE WHEN k.pending_event IS NULL THEN true ELSE
                       k.events_created=r.events_created AND k.exhaustion_created=r.exhaustion_created
-                      AND k.consumer_created=r.consumer_created END
-             FROM identity.recovery_retired r JOIN identity.recovery_checkpoint c
-               ON c.organization_id=r.organization_id AND c.consumer=r.consumer AND c.generation>r.generation
+                      AND k.consumer_created=r.consumer_created
+                      AND (r.admission_sequence IS NULL OR r.admission_sequence>k.source_sequence) END
+             FROM boundary r
              LEFT JOIN identity.admission_confirmation a ON a.organization_id=r.organization_id
                AND a.consumer=r.consumer AND a.generation=r.generation AND a.source_sequence=$4
              LEFT JOIN identity.admission_cancellation k ON k.organization_id=r.organization_id
                AND k.consumer=r.consumer AND k.generation=r.generation AND k.source_sequence=$4
              WHERE r.organization_id=$1::uuid AND r.consumer=$2 AND r.generation=$3
-               AND r.events_created=$5 AND r.exhaustion_created=$6 AND r.consumer_created=$7
-               AND r.pruned_through=r.last_advisory",
+               AND r.events_created=$5 AND r.exhaustion_created=$6 AND r.consumer_created=$7",
         ).bind(&self.organization).bind(self.consumer.as_str()).bind(g).bind(seq)
-            .bind(pin[0]).bind(pin[1]).bind(pin[2]).fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
+            .bind(pin[0]).bind(pin[1]).bind(pin[2]).bind(retired).fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
         let (floor,confirmed,confirmed_frame,cancelled,cancelled_frame,occupant_id,occupant_frame,a_valid,k_valid)
             =row.ok_or(InboxError::TerminalConflict)?;
         if floor<0 || !a_valid || !k_valid { return Err(InboxError::TerminalConflict); }
