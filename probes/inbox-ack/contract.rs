@@ -1416,6 +1416,17 @@ async fn real_held_cancellation_without_intent() {
             assert_eq!(recovery.inspect_held_pending_plan(&repo,&owner,&pending,command).await.unwrap(),HeldPendingAction::Cancelled);
             assert!(repo.inspect_held_admission_cancellation(&owner,&pending,hold,1,&occupied,pin).await.unwrap());
         }
+        "drain"=>{
+            // Cancellation/confirmation itself never runs a handler.
+            assert_eq!(state(&owner).await,(0,0));
+            let mut consumer=ScopedConsumer::new(connect(nats,"consumer-a").await,a);
+            let delivery=next(&mut consumer).await;
+            assert_eq!(delivery.envelope().id(),occupied.id());
+            commit_delivery(&repo,&owner,delivery,effect).await.unwrap().acknowledge().await.unwrap();
+            drop(consumer);
+            assert!(recovery.inspect_drain().await.unwrap().is_drained());
+            assert!(repo.inspect_admission_blockers(&owner,pin).await.unwrap().maintenance_held);
+        }
         "finalized"=>{
             assert_eq!(recovery.inspect_drain().await.unwrap_err(),RecoveryError::IncarnationMismatch);
             assert_eq!(recovery.inspect_interrupted_replay(&repo,&owner,&pending,command).await.unwrap(),ReplayRecoveryStatus::NoIntent);
@@ -1430,7 +1441,22 @@ async fn real_held_cancellation_without_intent() {
                 (SELECT count(*) FROM identity.admission_cancellation),
                 (SELECT count(*) FROM identity.held_admission_cancellation)").fetch_one(&owner).await.unwrap();
             assert_eq!(counts,(0,0,1,1));
-            assert_eq!(state(&owner).await,(0,0));
+            assert_eq!(state(&owner).await,(1,1));
+            assert_eq!(recovery.inspect_retired_held_pending(&repo,&owner,&pending,command).await.unwrap_err(),
+                RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        "retired"=>{
+            assert_eq!(recovery.inspect_drain().await.unwrap_err(),RecoveryError::IncarnationMismatch);
+            assert_eq!(recovery.inspect_retired_held_pending(&repo,&owner,&pending,command).await.unwrap(),
+                recovery::RetiredHeldOutcome::Cancelled);
+            let wrong_hold=PendingReplayCommand{hold:MaintenanceHoldCommand{hold_id:[240;16],..hold},..command};
+            assert_eq!(recovery.inspect_retired_held_pending(&repo,&owner,&pending,wrong_hold).await.unwrap_err(),
+                RecoveryError::Inbox(InboxError::Collision));
+            assert!(recovery.inspect_held_pending_plan(&repo,&owner,&pending,command).await.is_err());
+            assert_eq!(state(&owner).await,(1,1));
+            let checkpoint:(i64,i64,bool)=sqlx::query_as("SELECT generation,admission_floor,maintenance_hold_id IS NOT NULL
+                FROM identity.recovery_checkpoint").fetch_one(&owner).await.unwrap();
+            assert_eq!(checkpoint,(2,0,true));
         }
         _=>panic!("unknown held cancellation fixture phase"),
     }
@@ -1470,6 +1496,17 @@ async fn real_held_confirmation_without_intent() {
             assert_eq!(recovery.inspect_held_pending_plan(&repo,&owner,&original,command).await.unwrap(),HeldPendingAction::Confirmed);
             assert!(repo.inspect_held_admission_confirmation(&owner,&original,hold,1,pin).await.unwrap());
         }
+        "drain"=>{
+            // Cancellation/confirmation itself never runs a handler.
+            assert_eq!(state(&owner).await,(0,0));
+            let mut consumer=ScopedConsumer::new(connect(nats,"consumer-a").await,a);
+            let delivery=next(&mut consumer).await;
+            assert_eq!(delivery.envelope().id(),original.id());
+            commit_delivery(&repo,&owner,delivery,effect).await.unwrap().acknowledge().await.unwrap();
+            drop(consumer);
+            assert!(recovery.inspect_drain().await.unwrap().is_drained());
+            assert!(repo.inspect_admission_blockers(&owner,pin).await.unwrap().maintenance_held);
+        }
         "finalized"=>{
             assert_eq!(recovery.inspect_drain().await.unwrap_err(),RecoveryError::IncarnationMismatch);
             assert_eq!(recovery.inspect_interrupted_replay(&repo,&owner,&original,command).await.unwrap(),ReplayRecoveryStatus::NoIntent);
@@ -1480,7 +1517,22 @@ async fn real_held_confirmation_without_intent() {
                 (SELECT count(*) FROM identity.admission_confirmation),
                 (SELECT count(*) FROM identity.held_admission_confirmation)").fetch_one(&owner).await.unwrap();
             assert_eq!(counts,(0,1,1));
-            assert_eq!(state(&owner).await,(0,0));
+            assert_eq!(state(&owner).await,(1,1));
+            assert_eq!(recovery.inspect_retired_held_pending(&repo,&owner,&original,command).await.unwrap_err(),
+                RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        "retired"=>{
+            assert_eq!(recovery.inspect_drain().await.unwrap_err(),RecoveryError::IncarnationMismatch);
+            assert_eq!(recovery.inspect_retired_held_pending(&repo,&owner,&original,command).await.unwrap(),
+                recovery::RetiredHeldOutcome::Confirmed);
+            let wrong_hold=PendingReplayCommand{hold:MaintenanceHoldCommand{hold_id:[240;16],..hold},..command};
+            assert_eq!(recovery.inspect_retired_held_pending(&repo,&owner,&original,wrong_hold).await.unwrap_err(),
+                RecoveryError::Inbox(InboxError::Collision));
+            assert!(recovery.inspect_held_pending_plan(&repo,&owner,&original,command).await.is_err());
+            assert_eq!(state(&owner).await,(1,1));
+            let checkpoint:(i64,i64,bool)=sqlx::query_as("SELECT generation,admission_floor,maintenance_hold_id IS NOT NULL
+                FROM identity.recovery_checkpoint").fetch_one(&owner).await.unwrap();
+            assert_eq!(checkpoint,(2,0,true));
         }
         _=>panic!("unknown held confirmation fixture phase"),
     }

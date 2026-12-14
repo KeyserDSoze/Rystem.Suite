@@ -692,6 +692,32 @@ def interrupted_replay_contract(port, fixture, pg_port, workspace, command):
     print("Interrupted replay: intent, exact send, recovery-only confirmation, drain/release and broker-loss observation verified.", flush=True)
 
 
+def seal_and_replace_drained_held_fixture(port, fixture, database, pin):
+    # The independent fixture consumer has already ACKed the exact event.
+    # Only the supervisor can mutate topology; no runtime rotation authority.
+    args = ",".join(f"'{value}'" for value in pin)
+    assert fixture.sql(database, f"SELECT identity.seal_recovery_checkpoint('{ORG_A}','identity',0,{args});") == "sealed"
+    with connection(port, "admin-a", "fixture-admin-a") as admin:
+        assert admin.api("STREAM.INFO")["state"]["last_seq"] == 1
+        assert admin.request("$JS.API.CONSUMER.INFO.EVENTS.IDENTITY", b"")["ack_floor"]["stream_seq"] == 1
+        assert admin.api("STREAM.DELETE")["success"]
+        create_stream(admin, ORG_A)
+        create_consumer(admin, ORG_A)
+        config = admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["config"]
+        assert admin.request("$JS.API.STREAM.DELETE.EXHAUSTION", b"")["success"]
+        created = admin.request("$JS.API.STREAM.CREATE.EXHAUSTION", json.dumps(config).encode())
+        assert "error" not in created, created
+        fresh = [admin.api("STREAM.INFO")["created"], created["created"],
+                 admin.request("$JS.API.CONSUMER.INFO.EVENTS.IDENTITY", b"")["created"]]
+        assert all(old != new for old, new in zip(pin, fresh))
+    return fresh
+
+
+def rotate_drained_held_fixture(fixture, database, pin, fresh):
+    args = ",".join(f"'{value}'" for value in [*pin, *fresh])
+    assert fixture.sql(database, f"SELECT identity.rotate_recovery_checkpoint('{ORG_A}','identity',0,{args});") == "rotated"
+
+
 def held_confirmation_contract(port, fixture, pg_port, workspace, command):
     pin = setup_admission_fixture(port, fixture, "a", "held_confirmation_a")
 
@@ -705,13 +731,11 @@ def held_confirmation_contract(port, fixture, pg_port, workspace, command):
 
     phase("sent")
     phase("confirm")
-    with connection(port, "admin-a", "fixture-admin-a") as admin:
-        assert admin.api("STREAM.INFO")["state"]["last_seq"] == 1
-        assert admin.api("STREAM.DELETE")["success"]
-        create_stream(admin, ORG_A)
-        create_consumer(admin, ORG_A)
-        assert admin.api("STREAM.INFO")["created"] != pin[0]
+    phase("drain")
+    fresh = seal_and_replace_drained_held_fixture(port, fixture, "held_confirmation_a", pin)
     phase("finalized")
+    rotate_drained_held_fixture(fixture, "held_confirmation_a", pin, fresh)
+    phase("retired")
 
 
 def held_cancellation_contract(port, fixture, pg_port, workspace, command):
@@ -730,13 +754,11 @@ def held_cancellation_contract(port, fixture, pg_port, workspace, command):
         assert admin.api("STREAM.INFO")["state"]["last_seq"] == 0
     phase("occupied")
     phase("cancel")
-    with connection(port, "admin-a", "fixture-admin-a") as admin:
-        assert admin.api("STREAM.INFO")["state"]["last_seq"] == 1
-        assert admin.api("STREAM.DELETE")["success"]
-        create_stream(admin, ORG_A)
-        create_consumer(admin, ORG_A)
-        assert admin.api("STREAM.INFO")["created"] != pin[0]
+    phase("drain")
+    fresh = seal_and_replace_drained_held_fixture(port, fixture, "held_cancellation_a", pin)
     phase("finalized")
+    rotate_drained_held_fixture(fixture, "held_cancellation_a", pin, fresh)
+    phase("retired")
 
 
 def gap_lifecycle_contract(port, fixture, pg_port, workspace, command):
