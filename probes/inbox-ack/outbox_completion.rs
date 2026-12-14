@@ -93,6 +93,62 @@ pub async fn inspect_admission_completion(
     }
 }
 
+/// Exact database observation, never a capability to publish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmissionReference {
+    generation: u64,
+    sequence: u64,
+    pin: [String;3],
+}
+
+impl AdmissionReference {
+    pub fn generation(&self)->u64 { self.generation }
+    pub fn sequence(&self)->u64 { self.sequence }
+    pub fn pin(&self)->[&str;3] { [&self.pin[0],&self.pin[1],&self.pin[2]] }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdmissionEvidence {
+    Unproven,
+    Pending,
+    Cancelled,
+    Current(AdmissionReference),
+    Retired(AdmissionReference),
+}
+
+pub async fn inspect_admission_evidence(
+    pool: &PgPool, event: &EventEnvelope,
+) -> Result<AdmissionEvidence, AdmissionCompletionError> {
+    use r_suite_messaging::Application;
+    if event.scope().application()!=Application::Identity {
+        return Err(AdmissionCompletionError::ScopeMismatch);
+    }
+    let row: (String,Option<i64>,Option<i64>,Option<String>,Option<String>,Option<String>) =
+        sqlx::query_as("SELECT status,admission_generation,source_sequence,events_created,exhaustion_created,consumer_created
+            FROM identity.inspect_outbox_admission_evidence($1::uuid,$2::uuid,$3)")
+        .bind(uuid(event.scope().organization().as_bytes()))
+        .bind(uuid(event.id().as_bytes()))
+        .bind(event.encode())
+        .fetch_one(pool).await.map_err(storage_error)?;
+    match row {
+        (status,None,None,None,None,None) => match status.as_str() {
+            "unproven"=>Ok(AdmissionEvidence::Unproven),
+            "pending"=>Ok(AdmissionEvidence::Pending),
+            "cancelled"=>Ok(AdmissionEvidence::Cancelled),
+            _=>Err(AdmissionCompletionError::EvidenceConflict),
+        },
+        (status,Some(g),Some(s),Some(e),Some(x),Some(c)) if g>0 && s>0 => {
+            let reference=AdmissionReference { generation:g as u64,sequence:s as u64,pin:[e,x,c] };
+            match status.as_str() {
+                "current"=>Ok(AdmissionEvidence::Current(reference)),
+                "retired"=>Ok(AdmissionEvidence::Retired(reference)),
+                _=>Err(AdmissionCompletionError::EvidenceConflict),
+            }
+        },
+        _=>Err(AdmissionCompletionError::EvidenceConflict),
+    }
+}
+
 fn storage_error(error: sqlx::Error) -> AdmissionCompletionError {
     match error.as_database_error().and_then(|db| db.code()).as_deref() {
         Some("55000") | Some("23505") => AdmissionCompletionError::EvidenceConflict,

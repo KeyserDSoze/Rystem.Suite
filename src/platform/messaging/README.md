@@ -2686,3 +2686,13 @@ exact frame, stored publication state, confirmation exclusion and the current
 or retired boundary. The combined fixture checks rollback, historical
 observation, mutation denial, foreign scope and ordinary completion remaining
 unattributed. No new runtime grant or registered migration is introduced.
+
+## Event-keyed outbox admission evidence discovery (#354)
+
+The owner-only combined candidate now discovers exact current or retired
+confirmation references from the canonical event, without relying on process
+memory. Indexed lookups examine at most two confirmations and two cancellations
+for the same event; ambiguity, frame collision and invalid boundaries fail
+closed. Pending, cancelled and unproven are non-actionable observations; none
+permits automatic resend. The SQL wrapper delimiters are corrected and covered
+by a static regression contract. No production migration or privilege change.

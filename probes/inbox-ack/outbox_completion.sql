@@ -109,20 +109,20 @@ CREATE FUNCTION identity.complete_outbox_from_confirmed_admission(
     p_org uuid,p_id uuid,p_frame bytea,p_lease_generation bigint,
     p_admission_generation bigint,p_sequence bigint,p_events text,p_exhaustion text,p_durable text
 ) RETURNS boolean
-LANGUAGE sql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $
+LANGUAGE sql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
     SELECT identity.complete_outbox_from_admission_at(
         p_org,p_id,p_frame,p_lease_generation,p_admission_generation,p_sequence,p_events,p_exhaustion,p_durable,false)
-$;
+$body$;
 REVOKE ALL ON FUNCTION identity.complete_outbox_from_confirmed_admission(uuid,uuid,bytea,bigint,bigint,bigint,text,text,text) FROM PUBLIC;
 
 CREATE FUNCTION identity.complete_outbox_from_retired_admission(
     p_org uuid,p_id uuid,p_frame bytea,p_lease_generation bigint,
     p_admission_generation bigint,p_sequence bigint,p_events text,p_exhaustion text,p_durable text
 ) RETURNS boolean
-LANGUAGE sql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $
+LANGUAGE sql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $body$
     SELECT identity.complete_outbox_from_admission_at(
         p_org,p_id,p_frame,p_lease_generation,p_admission_generation,p_sequence,p_events,p_exhaustion,p_durable,true)
-$;
+$body$;
 REVOKE ALL ON FUNCTION identity.complete_outbox_from_retired_admission(uuid,uuid,bytea,bigint,bigint,bigint,text,text,text) FROM PUBLIC;
 
 
@@ -190,3 +190,123 @@ BEGIN
 END;
 $$;
 REVOKE ALL ON FUNCTION identity.inspect_outbox_admission_completion(uuid,uuid,bytea) FROM PUBLIC;
+
+
+-- Bounded lookup by event identity across retained durable history.
+-- No state, lease or broker operation is authorized by this observation.
+CREATE INDEX outbox_confirmation_by_event ON identity.admission_confirmation
+    (organization_id,consumer,event_id,generation,source_sequence);
+CREATE INDEX outbox_cancellation_by_event ON identity.admission_cancellation
+    (organization_id,consumer,pending_event,generation,source_sequence);
+
+CREATE FUNCTION identity.inspect_outbox_admission_evidence(p_org uuid,p_id uuid,p_frame bytea)
+RETURNS TABLE(status text,admission_generation bigint,source_sequence bigint,
+    events_created text,exhaustion_created text,consumer_created text)
+LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    c identity.recovery_checkpoint%ROWTYPE;
+    a identity.admission_confirmation%ROWTYPE;
+    k identity.admission_cancellation%ROWTYPE;
+    t identity.recovery_retired%ROWTYPE;
+    stored identity.event_outbox%ROWTYPE;
+    confirmations integer := 0;
+    cancellations integer := 0;
+    boundary text;
+    found_generation bigint;
+    found_sequence bigint;
+    found_events text;
+    found_exhaustion text;
+    found_durable text;
+BEGIN
+    IF p_org IS NULL OR p_id IS NULL OR p_id='00000000-0000-0000-0000-000000000000'
+       OR p_frame IS NULL OR octet_length(p_frame) NOT BETWEEN 53 AND 65636
+       OR substring(p_frame FROM 1 FOR 4)<>decode('52534501','hex')
+       OR substring(p_frame FROM 5 FOR 16)<>uuid_send(p_id)
+       OR substring(p_frame FROM 21 FOR 16)<>uuid_send(p_org)
+       OR substring(p_frame FROM 37 FOR 1)<>decode('01','hex') THEN
+        RAISE EXCEPTION 'invalid outbox admission event' USING ERRCODE='23514';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity m
+                    WHERE m.singleton AND m.organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign outbox scope' USING ERRCODE='23503';
+    END IF;
+    SELECT q.* INTO c FROM identity.recovery_checkpoint q
+        WHERE q.organization_id=p_org AND q.consumer='identity';
+    IF NOT FOUND
+       OR NOT identity.maintenance_openings_consistent(p_org,'identity',c.maintenance_hold_id)
+       OR NOT identity.replay_intents_consistent(p_org,'identity',c.generation) THEN
+        RAISE EXCEPTION 'outbox admission checkpoint conflict' USING ERRCODE='55000';
+    END IF;
+    SELECT o.* INTO stored FROM identity.event_outbox o
+        WHERE o.organization_id=p_org AND o.event_id=p_id;
+    IF FOUND AND stored.frame IS DISTINCT FROM p_frame THEN
+        RAISE EXCEPTION 'outbox event frame conflict' USING ERRCODE='55000';
+    END IF;
+    FOR a IN SELECT q.* FROM identity.admission_confirmation q
+        WHERE q.organization_id=p_org AND q.consumer='identity' AND q.event_id=p_id
+        ORDER BY q.generation,q.source_sequence LIMIT 2
+    LOOP
+        confirmations := confirmations+1;
+        IF confirmations>1 OR a.frame IS DISTINCT FROM p_frame
+           OR EXISTS (SELECT 1 FROM identity.admission_cancellation x
+               WHERE x.organization_id=p_org AND x.consumer='identity'
+                 AND x.generation=a.generation AND x.source_sequence=a.source_sequence) THEN
+            RAISE EXCEPTION 'ambiguous outbox confirmation' USING ERRCODE='55000';
+        END IF;
+        IF a.generation=c.generation THEN
+            IF a.source_sequence>c.admission_floor
+               OR (c.admission_sequence IS NOT NULL AND c.admission_sequence<=a.source_sequence)
+               OR a.events_created IS DISTINCT FROM c.events_created
+               OR a.exhaustion_created IS DISTINCT FROM c.exhaustion_created
+               OR a.consumer_created IS DISTINCT FROM c.consumer_created THEN
+                RAISE EXCEPTION 'current outbox confirmation conflict' USING ERRCODE='55000';
+            END IF;
+            boundary := 'current';
+        ELSE
+            SELECT q.* INTO t FROM identity.recovery_retired q
+                WHERE q.organization_id=p_org AND q.consumer='identity' AND q.generation=a.generation;
+            IF NOT FOUND OR a.generation>=c.generation
+               OR a.source_sequence>t.admission_floor OR t.pruned_through<>t.last_advisory
+               OR a.events_created IS DISTINCT FROM t.events_created
+               OR a.exhaustion_created IS DISTINCT FROM t.exhaustion_created
+               OR a.consumer_created IS DISTINCT FROM t.consumer_created THEN
+                RAISE EXCEPTION 'retired outbox confirmation conflict' USING ERRCODE='55000';
+            END IF;
+            boundary := 'retired';
+        END IF;
+        found_generation := a.generation;
+        found_sequence := a.source_sequence;
+        found_events := a.events_created;
+        found_exhaustion := a.exhaustion_created;
+        found_durable := a.consumer_created;
+    END LOOP;
+    FOR k IN SELECT q.* FROM identity.admission_cancellation q
+        WHERE q.organization_id=p_org AND q.consumer='identity' AND q.pending_event=p_id
+        ORDER BY q.generation,q.source_sequence LIMIT 2
+    LOOP
+        cancellations := cancellations+1;
+        IF cancellations>1 OR k.pending_frame IS DISTINCT FROM p_frame
+           OR confirmations<>0
+           OR EXISTS (SELECT 1 FROM identity.admission_confirmation x
+               WHERE x.organization_id=p_org AND x.consumer='identity'
+                 AND x.generation=k.generation AND x.source_sequence=k.source_sequence) THEN
+            RAISE EXCEPTION 'ambiguous outbox cancellation history' USING ERRCODE='55000';
+        END IF;
+        -- A cancellation observation only blocks autonomous action.
+        -- It is not proof of non-publication or authorization to retry.
+    END LOOP;
+    IF c.admission_event=p_id THEN
+        IF c.admission_frame IS DISTINCT FROM p_frame OR confirmations<>0 OR cancellations<>0 THEN
+            RAISE EXCEPTION 'outbox pending evidence conflict' USING ERRCODE='55000';
+        END IF;
+        boundary := 'pending';
+    ELSIF cancellations=1 THEN
+        boundary := 'cancelled';
+    ELSIF confirmations=0 THEN
+        boundary := 'unproven';
+    END IF;
+    RETURN QUERY SELECT boundary,found_generation,found_sequence,
+        found_events,found_exhaustion,found_durable;
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.inspect_outbox_admission_evidence(uuid,uuid,bytea) FROM PUBLIC;
