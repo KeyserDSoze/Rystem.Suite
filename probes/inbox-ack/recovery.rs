@@ -1,6 +1,6 @@
 //! Isolated read-only broker recovery; fixed reviewed stream incarnation.
 use crate::producer::ScopedProducer;
-use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason, ReviewDisposition, SaturationResolutionCommand, CommittedSealReceipt, CommittedRotationReceipt, ResolutionStatus, ActivationDisposition, MaintenanceHoldCommand, MaintenanceHoldStatus, MaintenanceDisposition, GapSealCommand, GapRangeSealCommand, MixedGapSlot, MixedGapProgressState, MixedGapProgressSlot, SealDisposition, ReplayIntentStatus, ReviewedRotation, RotationRecoveryStatus, ActivationStatus};
+use crate::repository::{CheckpointResolution, InboxError, InboxRepository, TerminalOutcome, IncidentDisposition, IncidentSnapshot, IncidentReason, ReviewDisposition, SaturationResolutionCommand, CommittedSealReceipt, CommittedRotationReceipt, ResolutionStatus, ActivationDisposition, MaintenanceHoldCommand, MaintenanceHoldStatus, MaintenanceDisposition, GapSealCommand, GapRangeSealCommand, MixedGapSlot, MixedGapProgressState, MixedGapProgressSlot, SealDisposition, ReplayIntentStatus, ReviewedRotation, ReviewedMaintenanceBoundary, RotationRecoveryStatus, ActivationStatus, MaintenanceReceipt};
 use async_nats::{Client, Request};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use r_suite_messaging::{Application, EventEnvelope, EventScope};
@@ -226,6 +226,49 @@ fn validate_gap_range_command(command:GapRangeSealCommand)->Result<(),RecoveryEr
         return Err(RecoveryError::Inbox(InboxError::InvalidTerminalDecision));
     }
     Ok(())
+}
+
+/// A reviewed maintenance request binds the original hold even for
+/// saturation, whose low-level reviewed rotation has no hold reference.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct ReviewedMaintenanceCommand {
+    pub rotation:ReviewedRotation,
+    pub hold:MaintenanceHoldCommand,
+}
+
+impl ReviewedMaintenanceCommand {
+    fn validate(self)->Result<(u64,u64),RecoveryError> {
+        let (generation,cursor)=self.rotation.original_boundary().map_err(RecoveryError::Inbox)?;
+        if self.hold.hold_id==[0;16] || self.hold.generation!=generation
+            || match self.rotation {
+                ReviewedRotation::Gap(c)=>c.hold!=self.hold,
+                ReviewedRotation::GapRange(c)=>c.seal.hold!=self.hold,
+                ReviewedRotation::Saturation(_)=>false,
+            } {
+            return Err(RecoveryError::Inbox(InboxError::InvalidTerminalDecision));
+        }
+        Ok((generation,cursor))
+    }
+}
+
+/// A recommendation only. Completed means this named workflow released
+/// its hold; another incident or hold may still block current admission.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum MaintenanceNextAction {
+    HoldRequired,
+    PendingAdmission,
+    DurableBlocker,
+    BrokerNotDrained,
+    RecordMixedManifest,
+    CleanupRequired,
+    CleanupObservationsPending { remaining:usize },
+    Seal,
+    PrepareFreshTopology,
+    FreshTopologyNotReady,
+    Rotate,
+    Activate,
+    Release,
+    Completed,
 }
 
 /// A new committed seal or a read-only observation of the exact prior commit.
@@ -919,6 +962,166 @@ impl ScopedRecovery {
         }
         repo.inspect_reviewed_rotation(pool,command,self.pin.values(),fresh.pin.values()).await
             .map_err(RecoveryError::Inbox)
+    }
+
+    /// One read-only plan, repeated for consistency. The caller must
+    /// independently maintain its external fence; the result never grants
+    /// authority to mutate, replace topology, release or admit a message.
+    pub async fn inspect_reviewed_maintenance_plan(&self,fresh:Option<&ScopedRecovery>,repo:&InboxRepository,
+        pool:&PgPool,command:ReviewedMaintenanceCommand)->Result<MaintenanceNextAction,RecoveryError>
+    {
+        if repo.consumer()!="identity" { return Err(RecoveryError::InvalidEvidence); }
+        if repo.scope()!=self.scope || fresh.is_some_and(|f|f.scope!=self.scope) {
+            return Err(RecoveryError::Inbox(InboxError::ScopeMismatch));
+        }
+        command.validate()?;
+        if fresh.is_some_and(|f|self.pin.values().iter().zip(f.pin.values().iter()).any(|(a,b)|a==b)) {
+            return Err(RecoveryError::IncarnationMismatch);
+        }
+        let first=self.inspect_reviewed_maintenance_once(fresh,repo,pool,command).await?;
+        if self.inspect_reviewed_maintenance_once(fresh,repo,pool,command).await?!=first {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        Ok(first)
+    }
+
+    async fn maintenance_fresh_empty(&self)->Result<bool,RecoveryError> {
+        let drain=self.inspect_drain().await?;
+        let capacity=self.advisory_capacity().await?;
+        Ok(drain.is_drained() && drain.source_high==0 && drain.advisory_high==0
+            && !capacity.saturated() && self.inspect_drain().await?==drain
+            && self.advisory_capacity().await?==capacity)
+    }
+
+    async fn inspect_reviewed_maintenance_once(&self,fresh:Option<&ScopedRecovery>,repo:&InboxRepository,
+        pool:&PgPool,command:ReviewedMaintenanceCommand)->Result<MaintenanceNextAction,RecoveryError>
+    {
+        use MaintenanceNextAction as Next;
+        let (generation,cursor)=command.validate()?;
+        let boundary=repo.inspect_reviewed_maintenance_boundary(pool,command.rotation,self.pin.values(),
+            fresh.map(|f|f.pin.values())).await.map_err(RecoveryError::Inbox)?;
+        if boundary==ReviewedMaintenanceBoundary::Successor {
+            let fresh=fresh.ok_or(RecoveryError::Inbox(InboxError::TerminalConflict))?;
+            let rotation=self.inspect_reviewed_rotation(fresh,repo,pool,command.rotation).await?;
+            let receipt=repo.inspect_maintenance_receipt(pool,command.hold.hold_id,fresh.pin.values())
+                .await.map_err(RecoveryError::Inbox)?;
+            match receipt {
+                MaintenanceReceipt::Released{opened_generation,released_generation}
+                    if opened_generation==generation && released_generation==generation+1
+                        && rotation==RotationRecoveryStatus::Activated=>return Ok(Next::Completed),
+                MaintenanceReceipt::Open{opened_generation,current_generation}
+                    if opened_generation==generation && current_generation==generation+1=>(),
+                _=>return Err(RecoveryError::Inbox(InboxError::TerminalConflict)),
+            }
+            if rotation==RotationRecoveryStatus::RotatedHeld {
+                return Ok(if fresh.maintenance_fresh_empty().await? {Next::Activate} else {Next::FreshTopologyNotReady});
+            }
+            if rotation!=RotationRecoveryStatus::Activated {
+                return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+            }
+            let blockers=repo.inspect_admission_blockers(pool,fresh.pin.values()).await.map_err(RecoveryError::Inbox)?;
+            if blockers.generation!=generation+1 || !blockers.maintenance_held {
+                return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+            }
+            if blockers.pending_reservation { return Ok(Next::PendingAdmission); }
+            if blockers.sealed || blockers.incident_latched || blockers.activation_pending {
+                return Ok(Next::DurableBlocker);
+            }
+            let drain=fresh.inspect_drain().await?;
+            let capacity=fresh.advisory_capacity().await?;
+            if !drain.is_drained() || drain.advisory_high!=blockers.cursor || capacity.saturated()
+                || fresh.inspect_drain().await?!=drain || fresh.advisory_capacity().await?!=capacity {
+                return Ok(Next::BrokerNotDrained);
+            }
+            if repo.inspect_admission_blockers(pool,fresh.pin.values()).await.map_err(RecoveryError::Inbox)?!=blockers {
+                return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+            }
+            return Ok(Next::Release);
+        }
+        let blockers=repo.inspect_admission_blockers(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?;
+        if blockers.generation!=generation || blockers.cursor!=cursor {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        let receipt=repo.inspect_maintenance_receipt(pool,command.hold.hold_id,self.pin.values())
+            .await.map_err(RecoveryError::Inbox)?;
+        match receipt {
+            MaintenanceReceipt::Absent if !blockers.maintenance_held && !blockers.sealed=>return Ok(Next::HoldRequired),
+            MaintenanceReceipt::Open{opened_generation,current_generation}
+                if opened_generation==generation && current_generation==generation && blockers.maintenance_held=>(),
+            _=>return Err(RecoveryError::Inbox(InboxError::TerminalConflict)),
+        }
+        if blockers.pending_reservation { return Ok(Next::PendingAdmission); }
+        if blockers.activation_pending { return Ok(Next::DurableBlocker); }
+        if blockers.sealed {
+            if let Some(fresh)=fresh {
+                if self.inspect_reviewed_rotation(fresh,repo,pool,command.rotation).await?!=RotationRecoveryStatus::Sealed {
+                    return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+                }
+                return Ok(if fresh.maintenance_fresh_empty().await? {Next::Rotate} else {Next::FreshTopologyNotReady});
+            }
+            // No fresh pin yet: check only the exact old immutable seal.
+            match command.rotation {
+                ReviewedRotation::Saturation(c)=>{
+                    match repo.inspect_resolution(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)? {
+                        ResolutionStatus::Resolved{generation:g,cursor:k,review_id,fence_id,..}
+                            if g==generation && k==cursor=>{
+                            if review_id!=command_uuid(&c.review_id) || fence_id!=command_uuid(&c.fence_id) {
+                                return Err(RecoveryError::Inbox(InboxError::Collision));
+                            }
+                        }
+                        _=>return Err(RecoveryError::Inbox(InboxError::TerminalConflict)),
+                    }
+                }
+                ReviewedRotation::Gap(_) | ReviewedRotation::GapRange(_)=>{
+                    let (seal,high)=match command.rotation {
+                        ReviewedRotation::Gap(c)=>(c,cursor+1),
+                        ReviewedRotation::GapRange(c)=>(c.seal,c.missing_advisory_high),
+                        _=>unreachable!(),
+                    };
+                    let r=repo.inspect_gap_resolution(pool,self.pin.values()).await.map_err(RecoveryError::Inbox)?
+                        .ok_or(RecoveryError::Inbox(InboxError::TerminalConflict))?;
+                    if !r.matches_command(seal) || r.missing_advisory_high!=high {
+                        return Err(RecoveryError::Inbox(InboxError::Collision));
+                    }
+                }
+            }
+            return Ok(Next::PrepareFreshTopology);
+        }
+        if !blockers.incident_latched { return Ok(Next::DurableBlocker); }
+        match command.rotation {
+            ReviewedRotation::Saturation(c)=>{
+                let drain=self.inspect_drain().await?;
+                if !drain.is_drained() || drain.advisory_high!=cursor { return Ok(Next::BrokerNotDrained); }
+                let review=self.revalidate_saturation_review(repo,pool,c.review_id).await?;
+                if review!=(SaturationReview::EvidenceComplete{generation,cursor,source_high:drain.source_high})
+                    || self.inspect_drain().await?!=drain {
+                    return Err(RecoveryError::InvalidEvidence);
+                }
+                Ok(Next::Seal)
+            }
+            ReviewedRotation::Gap(c)=>match self.inspect_gap_retirement(repo,pool,GapRetirementCommand{
+                hold:c.hold,review_id:c.review_id}).await? {
+                GapRetirementReadiness::HoldRequired=>Ok(Next::HoldRequired),
+                GapRetirementReadiness::DurableBlocker=>Ok(Next::DurableBlocker),
+                GapRetirementReadiness::BrokerNotDrained=>Ok(Next::BrokerNotDrained),
+                GapRetirementReadiness::EvidenceReady{generation:g,cursor:k,..} if g==generation && k==cursor=>Ok(Next::Seal),
+                _=>Err(RecoveryError::InvalidEvidence),
+            },
+            ReviewedRotation::GapRange(c)=>match self.inspect_gap_range_retirement(repo,pool,c).await? {
+                GapRangeRetirementReadiness::HoldRequired=>Ok(Next::HoldRequired),
+                GapRangeRetirementReadiness::DurableBlocker=>Ok(Next::DurableBlocker),
+                GapRangeRetirementReadiness::BrokerNotDrained=>Ok(Next::BrokerNotDrained),
+                GapRangeRetirementReadiness::CleanupObservationsPending{remaining}=>Ok(Next::CleanupObservationsPending{remaining}),
+                GapRangeRetirementReadiness::RetainedAdvisories=>{
+                    let progress=repo.inspect_mixed_gap_progress(pool,c,self.pin.values(),false)
+                        .await.map_err(RecoveryError::Inbox)?;
+                    Ok(if progress.is_some(){Next::CleanupRequired}else{Next::RecordMixedManifest})
+                }
+                GapRangeRetirementReadiness::EvidenceReady{generation:g,cursor:k,missing_advisory_high,..}
+                    if g==generation && k==cursor && missing_advisory_high==c.missing_advisory_high=>Ok(Next::Seal),
+                _=>Err(RecoveryError::InvalidEvidence),
+            },
+        }
     }
 
     /// Explicit restart-safe orchestration. Existing committed evidence
