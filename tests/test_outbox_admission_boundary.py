@@ -267,3 +267,19 @@ class OutboxAdmissionBoundary(unittest.TestCase):
         self.assertIn("RelayRecoveryReview",body)
         self.assertIn("blockers.pending_reservation",body)
         self.assertNotRegex(body,r"\b(PgPool|Client|ScopedProducer|await|relay_tick|reconcile_pending|publish_expected|cancel_fenced_pending)\b")
+
+    def test_reviewed_confirmation_locks_before_policy_and_confirmation(self):
+        source = (ROOT / "probes/postgres-inbox/repository.rs").read_text(encoding="utf-8")
+        body = source.split("pub async fn confirm_reviewed_admission(",1)[1].split("\n    }",1)[0]
+        self.assertLess(body.index("FOR UPDATE"),body.index("NOT c.sealed"))
+        self.assertLess(body.index("NOT c.sealed"),body.index("identity.confirm_recovery_admission("))
+        for guard in ("c.generation=$3","c.last_advisory=$4","c.maintenance_hold_id IS NULL",
+                      "identity.recovery_activation_pending","identity.mixed_gap_manifest_present",
+                      "identity.recovery_incident","identity.replay_intents_consistent"):
+            self.assertIn(guard,body)
+        self.assertLess(body.index("identity.confirm_recovery_admission("),body.index("tx.commit()"))
+        recovery = (ROOT / "probes/inbox-ack/recovery.rs").read_text(encoding="utf-8")
+        method = recovery.split("pub async fn reconcile_reviewed_relay_publication(",1)[1].split("\n    }",1)[0]
+        self.assertLess(method.index("inspect_relay_post_session_evidence("),method.index("repo.confirm_reviewed_admission("))
+        self.assertLess(method.index("self.retained("),method.index("repo.confirm_reviewed_admission("))
+        self.assertNotRegex(method,r"\b(publish_expected|recover_next_confirmed|relay_tick|cancel_fenced_pending)\b")

@@ -2486,8 +2486,35 @@ async fn real_outbox_admission_completion_recovery() {
             assert_eq!(confirmed_claim.envelope().encode(),confirmed.encode());
             let seq=recovery.reserve_outbox_publication(&inbox,&owner,&confirmed_claim).await.unwrap();
             assert_eq!(seq,4);
+            use recovery::{RelayConfirmationReference,RelayPostSessionError as ConfirmationError};
+            let reference=RelayConfirmationReference{generation:2,cursor:0,sequence:4};
+            let mut reviewed=recovery::RelaySupervisor::new(a,recovery_pin("a"),
+                recovery::RelayRunConfig::new(30,10,20,1).unwrap()).unwrap();
+            assert_eq!(recovery.reconcile_reviewed_relay_publication(&outbox,&inbox,&owner,&reviewed,&confirmed,reference).await.unwrap_err(),
+                ConfirmationError::NotStarted);
+            let (stop,receiver)=recovery::relay_shutdown_channel();
+            stop.request_stop();
+            recovery.run_supervised_relay(&outbox,&inbox,&owner,&mut producer,&mut reviewed,receiver).await.unwrap();
+            assert_eq!(recovery.reconcile_reviewed_relay_publication(&outbox,&inbox,&owner,&reviewed,&confirmed,reference).await.unwrap_err(),
+                ConfirmationError::ReviewMismatch);
             producer.publish_expected(confirmed_claim.envelope(),seq).await.unwrap();
-            recovery.reconcile_publication(&inbox,&owner,confirmed_claim.envelope()).await.unwrap();
+            for stale in [RelayConfirmationReference{generation:1,..reference},
+                RelayConfirmationReference{cursor:1,..reference},RelayConfirmationReference{sequence:5,..reference}] {
+                assert_eq!(recovery.reconcile_reviewed_relay_publication(&outbox,&inbox,&owner,&reviewed,&confirmed,stale).await.unwrap_err(),
+                    ConfirmationError::ReviewMismatch);
+            }
+            let changed=EventEnvelope::new(confirmed.id(),a,confirmed.kind().clone(),confirmed.version(),101,b"changed").unwrap();
+            assert!(recovery.reconcile_reviewed_relay_publication(&outbox,&inbox,&owner,&reviewed,&changed,reference).await.is_err());
+            // Recheck checkpoint under lock, not just in the earlier broker review.
+            for (g,c) in [(1,0),(2,1)] {
+                assert_eq!(inbox.confirm_reviewed_admission(&owner,&confirmed,g,c,4,pin).await.unwrap_err(),InboxError::TerminalConflict);
+            }
+            // Admission confirmation does not complete the outbox lease.
+            assert_eq!(inspect_admission_evidence(&owner,&confirmed).await.unwrap(),AdmissionEvidence::Pending);
+            assert!(outbox.inspect_publication(&owner,&confirmed).await.unwrap().is_none());
+            assert_eq!(recovery.reconcile_reviewed_relay_publication(&outbox,&inbox,&owner,&reviewed,&confirmed,reference).await.unwrap(),4);
+            assert!(matches!(inspect_admission_evidence(&owner,&confirmed).await.unwrap(),AdmissionEvidence::Current(_)));
+            assert!(outbox.inspect_publication(&owner,&confirmed).await.unwrap().is_none());
             assert!(recover_next_confirmed(&outbox,&owner,30).await.unwrap().is_none());
             sqlx::query("UPDATE identity.event_outbox SET lease_until=clock_timestamp()-interval '1 second' WHERE state='leased'")
                 .execute(&owner).await.unwrap();
