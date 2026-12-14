@@ -794,7 +794,9 @@ def gap_range_contract(f):
     assert f.sql(a,f"SELECT final_cursor,missing_advisory,missing_advisory_high,source_high FROM identity.recovery_gap_resolution WHERE consumer='{consumer}';")=="1|2|4|2"
     assert f.sql(a,f"SELECT identity.rotate_recovery_checkpoint({key},1,{old},{new});")=="rotated"
     assert f.sql(a,f"SELECT identity.recovery_activation_pending({key},2);")=="t"
-    assert f.sql(a,f"SELECT identity.activate_gap_generation({key},'{review}','{fence}','{hold}',1,1,{new});")=="activated"
+    f.sql(a,f"SELECT identity.activate_gap_generation({key},'{review}','{fence}','{hold}',1,1,{new});",fail="23505")
+    f.sql(a,f"SELECT identity.activate_gap_generation({key},'{review}','{fence}','{hold}',1,1,{new},3);",fail="23505")
+    assert f.sql(a,f"SELECT identity.activate_gap_generation({key},'{review}','{fence}','{hold}',1,1,{new},4);")=="activated"
     assert f.sql(a,f"SELECT identity.release_maintenance_hold({key},'{hold}',2,{new});")=="released"
     assert f.sql(a,f"SELECT identity.recovery_activation_pending({key},2);")=="f"
     assert f.sql(a,f"SELECT missing_advisory,missing_advisory_high FROM identity.recovery_gap_resolution WHERE consumer='{consumer}';")=="2|4"

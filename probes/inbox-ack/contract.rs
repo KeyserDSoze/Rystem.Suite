@@ -1506,7 +1506,7 @@ async fn real_gap_suffix_observation() {
     let review_id=[250;16];
     let seal=GapSealCommand{hold,review_id,fence_id:[251;16],cursor:0};
     let command=GapRangeSealCommand{seal,missing_advisory_high:2};
-    let reviewed=ReviewedRotation::Gap(seal);
+    let reviewed=ReviewedRotation::GapRange(command);
     if phase=="terminal" {
         for (number,payload) in [(247,b"suffix-first".as_slice()),(248,b"suffix-second".as_slice()),(252,b"suffix-drain".as_slice())] {
             let frame=EventEnvelope::new(EventId::new([number;16]).unwrap(),b,
@@ -1531,11 +1531,12 @@ async fn real_gap_suffix_observation() {
         let receipt=repo.inspect_retired_gap_resolution(&owner,1,old_pin).await.unwrap().unwrap();
         assert_eq!((receipt.cursor,receipt.missing_advisory,receipt.missing_advisory_high,receipt.source_high),(0,1,2,3));
         assert!(repo.inspect_admission_blockers(&owner,pin).await.unwrap().activation_pending);
-        assert_eq!(fresh.activate_gap_generation(&repo,&owner,seal).await.unwrap(),ActivationDisposition::Activated);
+        assert_eq!(fresh.activate_gap_generation(&repo,&owner,seal).await.unwrap_err(),RecoveryError::Inbox(InboxError::Collision));
+        assert_eq!(fresh.activate_gap_range_generation(&repo,&owner,command).await.unwrap(),ActivationDisposition::Activated);
         assert_eq!(fresh.release_maintenance_hold(&repo,&owner,MaintenanceHoldCommand{generation:2,..hold}).await.unwrap(),MaintenanceDisposition::Released);
         let mut producer=ScopedProducer::new(connect(nats,"producer-b").await,b);
         assert_eq!(fresh.publish_admitted(&repo,&owner,&mut producer,&event(b,253)).await.unwrap(),1);
-        assert_eq!(fresh.activate_gap_generation(&repo,&owner,seal).await.unwrap(),ActivationDisposition::Duplicate);
+        assert_eq!(fresh.activate_gap_range_generation(&repo,&owner,command).await.unwrap(),ActivationDisposition::Duplicate);
         assert_eq!(recovery.inspect_reviewed_rotation(&fresh,&repo,&owner,reviewed).await.unwrap(),RotationRecoveryStatus::Activated);
         assert_eq!(state(&owner).await,(3,3));
         return;

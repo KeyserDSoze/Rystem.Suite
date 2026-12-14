@@ -691,10 +691,34 @@ async fn real_gap_range_resolution_and_retirement() {
     assert_eq!(repo.resolve_gap_range_and_seal(&owner,GapRangeSealCommand {missing_advisory_high:5,..command},old).await.unwrap_err(),InboxError::Collision);
     let receipt=repo.inspect_gap_resolution(&owner,old).await.unwrap().unwrap();
     assert_eq!((receipt.cursor,receipt.missing_advisory,receipt.missing_advisory_high,receipt.source_high),(1,2,4,1));
-    assert_eq!(repo.rotate_gap_generation(&owner,seal,old,fresh).await.unwrap().generation(),2);
+    use repository::{ReviewedRotation,RotationRecoveryStatus,HistoricalRotationReceipt};
+    let reviewed=ReviewedRotation::GapRange(command);
+    let wrong=GapRangeSealCommand { missing_advisory_high:3,..command };
+    assert_eq!(repo.inspect_reviewed_rotation(&owner,ReviewedRotation::Gap(seal),old,fresh).await.unwrap_err(),InboxError::Collision);
+    assert_eq!(repo.inspect_reviewed_rotation(&owner,ReviewedRotation::GapRange(wrong),old,fresh).await.unwrap_err(),InboxError::Collision);
+    assert_eq!(repo.inspect_reviewed_rotation(&owner,reviewed,old,fresh).await.unwrap(),RotationRecoveryStatus::Sealed);
+    assert_eq!(repo.rotate_gap_generation(&owner,seal,old,fresh).await.unwrap_err(),InboxError::Collision);
+    assert_eq!(repo.rotate_gap_range_generation(&owner,wrong,old,fresh).await.unwrap_err(),InboxError::Collision);
+    assert_eq!(repo.rotate_gap_range_generation(&owner,command,old,fresh).await.unwrap().generation(),2);
     assert_eq!(repo.inspect_retired_gap_resolution(&owner,1,old).await.unwrap(),Some(receipt));
+    assert_eq!(repo.inspect_reviewed_rotation(&owner,reviewed,old,fresh).await.unwrap(),RotationRecoveryStatus::RotatedHeld);
     assert!(repo.activation_pending(&owner,fresh).await.unwrap());
-    assert_eq!(repo.activate_gap_generation(&owner,seal,fresh).await.unwrap(),ActivationDisposition::Activated);
+    assert_eq!(repo.inspect_gap_activation(&owner,fresh).await.unwrap().unwrap().missing_advisory_high,4);
+    assert_eq!(repo.activate_gap_generation(&owner,seal,fresh).await.unwrap_err(),InboxError::Collision);
+    assert_eq!(repo.activate_gap_range_generation(&owner,wrong,fresh).await.unwrap_err(),InboxError::Collision);
+    assert_eq!(repo.activate_gap_range_generation(&owner,command,fresh).await.unwrap(),ActivationDisposition::Activated);
     assert!(!repo.activation_pending(&owner,fresh).await.unwrap());
     repo.release_maintenance_hold(&owner,MaintenanceHoldCommand { generation:2,..hold },fresh).await.unwrap();
+    assert_eq!(repo.activate_gap_range_generation(&owner,command,fresh).await.unwrap(),ActivationDisposition::Duplicate);
+    assert_eq!(repo.inspect_reviewed_rotation(&owner,reviewed,old,fresh).await.unwrap(),RotationRecoveryStatus::Activated);
+    let third=["2026-11-06T00:00:00Z","2026-11-06T00:00:01Z","2026-11-06T00:00:02Z"];
+    sqlx::query("SELECT identity.seal_recovery_checkpoint(organization_id,'rust-gap-range',0,$1,$2,$3)
+        FROM r_suite.organization_identity").bind(fresh[0]).bind(fresh[1]).bind(fresh[2]).execute(&owner).await.unwrap();
+    sqlx::query("SELECT identity.rotate_recovery_checkpoint(organization_id,'rust-gap-range',0,$1,$2,$3,$4,$5,$6)
+        FROM r_suite.organization_identity").bind(fresh[0]).bind(fresh[1]).bind(fresh[2])
+        .bind(third[0]).bind(third[1]).bind(third[2]).execute(&owner).await.unwrap();
+    assert_eq!(repo.inspect_retired_reviewed_rotation(&owner,reviewed,old,fresh).await.unwrap(),
+        HistoricalRotationReceipt{previous_generation:1,generation:2,previous_cursor:1});
+    assert_eq!(repo.inspect_retired_reviewed_rotation(&owner,ReviewedRotation::Gap(seal),old,fresh).await.unwrap_err(),InboxError::Collision);
+    assert_eq!(repo.inspect_retired_reviewed_rotation(&owner,ReviewedRotation::GapRange(wrong),old,fresh).await.unwrap_err(),InboxError::Collision);
 }
