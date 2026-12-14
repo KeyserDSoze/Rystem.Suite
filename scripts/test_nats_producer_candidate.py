@@ -16,6 +16,8 @@ import tomllib
 from nats_events_contract import (ORG_A, ORG_B, Client, check_state, connection, create_stream,
                                   create_consumer, publish, pull, confirm_ack, raw_request, route, PULL)
 from nats_exhaustion_contract import setup as setup_exhaustion, expect_invalid
+from nats_recovery_maintenance import (inspect_mixed_cleanup_plan, observe_mixed_gap_absence,
+    inspect_mixed_manifest_progress)
 from nats_recovery_maintenance import cleanup_mixed_gap_advisory, cleanup_committed, inspect_next, capacity_snapshot, observe_incident, admission_status, admission_blockers
 from nats_exhaustion import ADVISORY, validate_advisory
 from probe_nats import MANIFEST
@@ -793,8 +795,37 @@ def gap_suffix_contract(port, fixture, pg_port, workspace, command):
             expect_invalid(cleanup_mixed_gap_advisory, maintenance, isolated, ORG_B, pin, 1, **refs)
             expect_invalid(cleanup_mixed_gap_advisory, maintenance, isolated, ORG_B, pin, 2,
                            **{**refs,"fence":"fe"*16})
-            assert cleanup_mixed_gap_advisory(maintenance, isolated, ORG_B, pin, 2, **refs)=="deleted"
-            assert cleanup_mixed_gap_advisory(maintenance, isolated, ORG_B, pin, 2, **refs)=="already_absent"
+            boundary={"generation":1,"cursor":0,"high":2,**refs}
+            plan=inspect_mixed_cleanup_plan(maintenance,isolated,ORG_B,pin,**boundary)
+            assert plan.slots==((1,"originally_missing"),(2,"retained"))
+            assert plan.next_action=="cleanup" and plan.next_sequence==2
+            # Test-only failure injection: broker deletion succeeds but
+            # the process loses its response before persisting absence.
+            # The normal maintenance helper must reconcile this on restart.
+            class LostResponse:
+                def request(self, subject, body):
+                    result=maintenance.request(subject,body)
+                    if subject=="$JS.API.STREAM.MSG.DELETE.EXHAUSTION":
+                        assert result["success"] is True
+                        raise ConnectionError("fixture lost deletion response")
+                    return result
+            try:
+                cleanup_mixed_gap_advisory(LostResponse(),isolated,ORG_B,pin,2,**refs)
+            except ConnectionError:
+                pass
+            else:
+                raise AssertionError("expected lost deletion response")
+            plan=inspect_mixed_cleanup_plan(maintenance,isolated,ORG_B,pin,**boundary)
+            assert plan.slots==((1,"originally_missing"),(2,"absence_unrecorded"))
+            assert plan.next_action=="observe_absence" and plan.next_sequence==2
+            # New connection and no local receipt carried across the restart.
+        with connection(port, "maintenance-b", "fixture-maintenance-b") as restarted:
+            assert observe_mixed_gap_absence(restarted,isolated,ORG_B,pin,2,**refs)=="recorded"
+            assert observe_mixed_gap_absence(restarted,isolated,ORG_B,pin,2,**refs)=="duplicate"
+            assert cleanup_mixed_gap_advisory(restarted,isolated,ORG_B,pin,2,**refs)=="already_absent"
+            plan=inspect_mixed_cleanup_plan(restarted,isolated,ORG_B,pin,**boundary)
+            assert plan.slots==((1,"originally_missing"),(2,"absence_recorded"))
+            assert plan.next_action=="ready_for_seal_check" and plan.next_sequence is None
         phase("missing")
     with connection(port, "admin-b", "fixture-admin-b") as admin:
         config = admin.request("$JS.API.STREAM.INFO.EXHAUSTION", b"")["config"]
@@ -808,9 +839,12 @@ def gap_suffix_contract(port, fixture, pg_port, workspace, command):
                  admin.request("$JS.API.CONSUMER.INFO.EVENTS.IDENTITY", b"")["created"]]
         assert all(a != b for a,b in zip(pin, fresh))
     phase("rotate", fresh)
+    historical=inspect_mixed_manifest_progress(isolated,ORG_B,pin,retired=True,**boundary)
+    assert historical["state"]=="retired" and historical["observed_absent"]==[False,True]
     phase("activate", fresh)
     with connection(port, "admin-b", "fixture-admin-b") as admin:
         assert admin.api("STREAM.INFO")["state"]["last_seq"] == 1
+    assert inspect_mixed_manifest_progress(isolated,ORG_B,pin,retired=True,**boundary)==historical
     print("Bounded gap suffix distinguishes retained advisory identities and multiple missing positions.", flush=True)
 
 

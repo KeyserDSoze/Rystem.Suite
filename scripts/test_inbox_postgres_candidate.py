@@ -891,10 +891,50 @@ def mixed_gap_manifest_contract(f):
     assert f.sql(a,source_review(event_id(220)))=="recorded"
     f.sql(a,seal(review_id=event_id(220)),fail="23505")
     f.sql(a,seal(ref=event_id(219)),fail="23505")
+    # Absence receipt is a separate explicit owner attestation, not a
+    # claim that the owner performed a deletion. Seal requires every
+    # originally retained slot to have its exact receipt.
+    def observe(sequence=3,ref=fence,pin=PIN):
+        pins=",".join(f"'{v}'" for v in pin)
+        return f"SELECT identity.record_mixed_gap_absence({key},'{review}','{ref}','{hold}',{sequence},{pins});"
+    def progress(retired=False,ref=fence,pin=PIN):
+        pins=",".join(f"'{v}'" for v in pin)
+        return f"SELECT identity.inspect_mixed_gap_progress({key},'{review}','{ref}','{hold}',1,1,4,{pins},{str(retired).lower()});"
+    f.sql(a,seal(),fail="55000")
+    initial=json.loads(f.sql(a,progress()))
+    assert initial["state"]=="held" and initial["observed_absent"]==[False,False,False]
+    assert initial["source_sequences"]==[0,2,0]
+    f.sql(a,progress(retired=True),fail="55000")
+    f.sql(a,progress(ref=event_id(219)),fail="23505")
+    f.sql(a,progress(pin=NEW_PIN),fail="55000")
+    for pos in (2,4,5):
+        f.sql(a,observe(pos),fail="55000")
+    f.sql(a,observe(ref=event_id(219)),fail="55000")
+    for role in ("outbox_a_writer","outbox_a_relay"):
+        f.sql(a,observe(),role=role,fail="42501")
+        f.sql(a,progress(),role=role,fail="42501")
+    assert f.sql(a,"BEGIN; "+observe()+" ROLLBACK;")=="recorded"
+    assert json.loads(f.sql(a,progress()))==initial
+    assert f.sql(a,observe())=="recorded"
+    assert f.sql(a,observe())=="duplicate"
+    ready=json.loads(f.sql(a,progress()))
+    assert ready["state"]=="held" and ready["observed_absent"]==[False,True,False]
+    for op in ("UPDATE identity.recovery_mixed_gap_absence SET source_sequence=source_sequence",
+               "DELETE FROM identity.recovery_mixed_gap_absence","TRUNCATE identity.recovery_mixed_gap_absence"):
+        f.sql(a,op+";",fail="55000")
+    # Fault injection as schema owner only, with rollback.
+    tamper="ALTER TABLE identity.recovery_mixed_gap_absence DISABLE TRIGGER recovery_mixed_gap_absence_append_only; "
+    f.sql(a,"BEGIN; "+tamper+f"UPDATE identity.recovery_mixed_gap_absence SET source_sequence=1 WHERE consumer='{consumer}'; "+seal(),fail="55000")
+    f.sql(a,"BEGIN; "+tamper+f"DELETE FROM identity.recovery_mixed_gap_absence WHERE consumer='{consumer}'; "+seal(),fail="55000")
     assert f.sql(a,seal())=="sealed"
+    assert json.loads(f.sql(a,progress()))["state"]=="sealed"
     assert f.sql(a,seal())=="duplicate"
     assert f.sql(a,f"SELECT mixed_suffix,missing_advisory_high FROM identity.recovery_gap_resolution WHERE consumer='{consumer}';")=="t|4"
     assert f.sql(a,f"SELECT identity.rotate_recovery_checkpoint({key},1,{old},{new});")=="rotated"
+    f.sql(a,progress(),fail="55000")
+    historical=json.loads(f.sql(a,progress(retired=True)))
+    assert historical["state"]=="retired" and historical["observed_absent"]==[False,True,False]
+    f.sql(a,"BEGIN; "+tamper+f"DELETE FROM identity.recovery_mixed_gap_absence WHERE consumer='{consumer}'; "+progress(retired=True),fail="55000")
     assert f.sql(a,f"SELECT identity.activate_gap_generation({key},'{review}','{fence}','{hold}',1,1,{new},4);")=="activated"
     assert f.sql(a,f"SELECT identity.recovery_activation_pending({key},2);")=="f"
     assert f.sql(a,f"SELECT array_to_string(source_sequences,',') FROM identity.recovery_mixed_gap_manifest WHERE consumer='{consumer}';")=="0,2,0"
