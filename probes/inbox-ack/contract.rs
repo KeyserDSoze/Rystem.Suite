@@ -2114,7 +2114,8 @@ fn reviewed_maintenance_reference_validation() {
 async fn real_outbox_admission_completion_recovery() {
     use outbox_repository::{OutboxRepository,RepositoryError};
     use outbox_completion::{complete_confirmed_admission,complete_retired_confirmed_admission,
-        inspect_admission_completion,inspect_admission_evidence,AdmissionEvidence,AdmissionCompletionError};
+        inspect_admission_completion,inspect_admission_evidence,complete_discovered_admission,
+        AdmissionEvidence,AdmissionCompletionError};
     let phase=std::env::var("RSUITE_OUTBOX_ADMISSION_PHASE").unwrap();
     let pg=std::env::var("RSUITE_INBOX_FIXTURE_PORT").unwrap().parse().unwrap();
     let a=scope(2);
@@ -2133,6 +2134,7 @@ async fn real_outbox_admission_completion_recovery() {
             let claim=outbox.claim(&owner,300).await.unwrap().unwrap();
             assert_eq!(claim.generation(),1);
             assert_eq!(inspect_admission_evidence(&owner,claim.envelope()).await.unwrap(),AdmissionEvidence::Unproven);
+            assert_eq!(complete_discovered_admission(&owner,&claim,&AdmissionEvidence::Unproven).await.unwrap_err(),AdmissionCompletionError::NotConfirmed);
             assert_eq!(complete_confirmed_admission(&owner,&claim,1,1,pin).await.unwrap_err(),AdmissionCompletionError::EvidenceConflict);
             let nats=std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
             let recovery=recovery::ScopedRecovery::new(connect(nats,"recovery-a").await,a,recovery_pin("a")).unwrap();
@@ -2140,6 +2142,7 @@ async fn real_outbox_admission_completion_recovery() {
             let sequence=recovery.reserve_publication(&inbox,&owner,claim.envelope()).await.unwrap();
             assert_eq!(sequence,1);
             assert_eq!(inspect_admission_evidence(&owner,claim.envelope()).await.unwrap(),AdmissionEvidence::Pending);
+            assert_eq!(complete_discovered_admission(&owner,&claim,&AdmissionEvidence::Pending).await.unwrap_err(),AdmissionCompletionError::NotConfirmed);
             producer.publish_expected(claim.envelope(),sequence).await.unwrap();
             assert_eq!(recovery.reconcile_publication(&inbox,&owner,claim.envelope()).await.unwrap(),1);
             assert!(outbox.inspect_publication(&owner,&original).await.unwrap().is_none());
@@ -2150,7 +2153,7 @@ async fn real_outbox_admission_completion_recovery() {
             let claim=outbox.claim(&owner,300).await.unwrap().unwrap();
             assert_eq!(claim.generation(),2);
             let evidence=inspect_admission_evidence(&owner,claim.envelope()).await.unwrap();
-            let AdmissionEvidence::Current(reference)=evidence else {panic!("expected current confirmation")};
+            let AdmissionEvidence::Current(ref reference)=evidence else {panic!("expected current confirmation")};
             assert_eq!((reference.generation(),reference.sequence()),(1,1));
             assert_eq!(reference.pin(),pin);
             let altered=EventEnvelope::new(original.id(),a,original.kind().clone(),original.version(),101,b"changed").unwrap();
@@ -2161,7 +2164,7 @@ async fn real_outbox_admission_completion_recovery() {
             }
             assert!(outbox.inspect_publication(&owner,&original).await.unwrap().is_none());
             assert_eq!(complete_retired_confirmed_admission(&owner,&claim,1,1,pin).await.unwrap_err(),AdmissionCompletionError::EvidenceConflict);
-            complete_confirmed_admission(&owner,&claim,1,1,pin).await.unwrap();
+            complete_discovered_admission(&owner,&claim,&evidence).await.unwrap();
             assert_eq!(complete_confirmed_admission(&owner,&claim,1,1,pin).await.unwrap_err(),AdmissionCompletionError::LeaseLost);
             let receipt=outbox.inspect_publication(&owner,&original).await.unwrap().unwrap();
             assert_eq!((receipt.generation(),receipt.sequence()),(2,1));
@@ -2221,7 +2224,8 @@ async fn real_outbox_admission_completion_recovery() {
                 assert_eq!(complete_retired_confirmed_admission(&owner,&claim,g,seq,p).await.unwrap_err(),AdmissionCompletionError::EvidenceConflict);
             }
             assert!(outbox.inspect_publication(&owner,&second).await.unwrap().is_none());
-            complete_retired_confirmed_admission(&owner,&claim,1,2,pin).await.unwrap();
+            assert_eq!(complete_discovered_admission(&owner,&claim,&AdmissionEvidence::Current(reference.clone())).await.unwrap_err(),AdmissionCompletionError::EvidenceConflict);
+            complete_discovered_admission(&owner,&claim,&AdmissionEvidence::Retired(reference)).await.unwrap();
             assert_eq!(complete_retired_confirmed_admission(&owner,&claim,1,2,pin).await.unwrap_err(),AdmissionCompletionError::LeaseLost);
             let receipt=outbox.inspect_publication(&owner,&second).await.unwrap().unwrap();
             assert_eq!((receipt.generation(),receipt.sequence()),(2,2));
@@ -2254,6 +2258,27 @@ async fn real_outbox_admission_completion_recovery() {
             outbox.complete(&owner,&claim,&ack).await.unwrap();
             assert!(outbox.inspect_publication(&owner,&third).await.unwrap().is_some());
             assert!(inspect_admission_completion(&owner,&third).await.unwrap().is_none());
+        }
+        "cancelled"=>{
+            let cancelled=event(a,232);
+            let occupant=event(a,231);
+            let mut tx=owner.begin().await.unwrap();
+            outbox.enqueue(&mut tx,&cancelled).await.unwrap();
+            tx.commit().await.unwrap();
+            let claim=outbox.claim(&owner,300).await.unwrap().unwrap();
+            let nats=std::env::var("RSUITE_NATS_FIXTURE_PORT").unwrap().parse().unwrap();
+            let recovery=recovery::ScopedRecovery::new(connect(nats,"recovery-a").await,a,recovery_pin("a")).unwrap();
+            let mut producer=ScopedProducer::new(connect(nats,"producer-a").await,a);
+            let seq=recovery.reserve_publication(&inbox,&owner,claim.envelope()).await.unwrap();
+            assert_eq!(seq,2);
+            // Deliberate competing publisher outside trusted admission.
+            producer.publish_expected(&occupant,seq).await.unwrap();
+            assert_eq!(recovery.cancel_fenced_pending(&inbox,&owner).await.unwrap(),seq);
+            let observed=inspect_admission_evidence(&owner,claim.envelope()).await.unwrap();
+            assert_eq!(observed,AdmissionEvidence::Cancelled);
+            assert_eq!(complete_discovered_admission(&owner,&claim,&observed).await.unwrap_err(),AdmissionCompletionError::NotConfirmed);
+            assert_eq!(complete_confirmed_admission(&owner,&claim,2,seq,pin).await.unwrap_err(),AdmissionCompletionError::EvidenceConflict);
+            assert!(outbox.inspect_publication(&owner,&cancelled).await.unwrap().is_none());
         }
         _=>panic!("unknown outbox admission phase"),
     }

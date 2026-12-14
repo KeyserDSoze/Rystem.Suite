@@ -710,8 +710,8 @@ def outbox_admission_contract(port, fixture, pg_port, workspace, command):
     phase("send")
     # Fault injection is transaction-local. Two confirmations for one event
     # are not a choice between valid references, even if both frames match.
-    inspect = ("SELECT status FROM identity.inspect_outbox_admission_evidence("
-               "o.organization_id,o.event_id,o.frame) FROM identity.event_outbox o")
+    inspect = ("SELECT e.status FROM identity.event_outbox o CROSS JOIN LATERAL "
+               "identity.inspect_outbox_admission_evidence(o.organization_id,o.event_id,o.frame) e")
     assert fixture.sql(database, inspect + ";") == "current"
     fixture.sql(database, "BEGIN; INSERT INTO identity.admission_confirmation("
                 "organization_id,consumer,generation,source_sequence,event_id,frame,events_created,exhaustion_created,consumer_created) "
@@ -721,6 +721,11 @@ def outbox_admission_contract(port, fixture, pg_port, workspace, command):
     rollback = ("BEGIN; SELECT identity.complete_outbox_from_confirmed_admission("
                 "o.organization_id,o.event_id,o.frame,o.generation,1,1," + args +
                 ") FROM identity.event_outbox o; ROLLBACK;")
+    duplicate = ("INSERT INTO identity.admission_confirmation("
+                 "organization_id,consumer,generation,source_sequence,event_id,frame,events_created,exhaustion_created,consumer_created) "
+                 "SELECT organization_id,consumer,generation,source_sequence+1,event_id,frame,events_created,exhaustion_created,consumer_created "
+                 "FROM identity.admission_confirmation; ")
+    fixture.sql(database, "BEGIN; " + duplicate + rollback.removeprefix("BEGIN; "), fail="55000")
     assert fixture.sql(database, rollback) == "t"
     assert fixture.sql(database, "SELECT count(*) FROM identity.outbox_admission_completion;") == "0"
     assert fixture.sql(database, "SELECT state,generation FROM identity.event_outbox;") == "leased|1"
@@ -745,7 +750,11 @@ def outbox_admission_contract(port, fixture, pg_port, workspace, command):
         assert admin.api("STREAM.INFO")["state"]["last_seq"] == 0
         assert admin.api("STREAM.INFO")["state"]["messages"] == 0
     phase("ordinary", fresh)
+    phase("cancelled", fresh)
     assert fixture.sql(database, "SELECT count(*) FROM identity.outbox_admission_completion;") == "2"
+    assert fixture.sql(database, "SELECT count(*) FROM identity.event_outbox WHERE state='leased';") == "1"
+    with connection(port, "admin-a", "fixture-admin-a") as admin:
+        assert admin.api("STREAM.INFO")["state"]["last_seq"] == 2
 
 
 def check_held_attribution_diagnostic(fixture, database, pin):
