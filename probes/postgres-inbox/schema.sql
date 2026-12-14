@@ -344,6 +344,7 @@ CREATE TABLE identity.recovery_retired (
     consumer_created text COLLATE "C" NOT NULL,
     last_advisory bigint NOT NULL CHECK (last_advisory >= 0),
     pruned_through bigint NOT NULL CHECK (pruned_through=last_advisory),
+    admission_floor bigint NOT NULL CHECK (admission_floor>=0),
     retired_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (organization_id,consumer,generation),
     FOREIGN KEY (organization_id,consumer)
@@ -1010,8 +1011,8 @@ BEGIN
         RAISE EXCEPTION 'reused recovery incarnation' USING ERRCODE='55000';
     END IF;
     INSERT INTO identity.recovery_retired(
-        organization_id,consumer,generation,events_created,exhaustion_created,consumer_created,last_advisory,pruned_through)
-        VALUES(p_org,p_consumer,c.generation,c.events_created,c.exhaustion_created,c.consumer_created,c.last_advisory,c.last_advisory);
+        organization_id,consumer,generation,events_created,exhaustion_created,consumer_created,last_advisory,pruned_through,admission_floor)
+        VALUES(p_org,p_consumer,c.generation,c.events_created,c.exhaustion_created,c.consumer_created,c.last_advisory,c.last_advisory,c.admission_floor);
     DELETE FROM identity.recovery_journal j
         WHERE j.organization_id=p_org AND j.consumer=p_consumer AND j.generation=c.generation;
     UPDATE identity.recovery_checkpoint SET generation=c.generation+1,

@@ -211,6 +211,14 @@ impl AdmissionCancellationReceipt {
     pub fn occupant(&self)->&EventEnvelope { &self.occupant }
 }
 
+/// Historical admission evidence for the exact retired generation and frame.
+#[derive(Debug)]
+pub enum RetiredAdmission {
+    NoReceipt,
+    Confirmed,
+    Cancelled(AdmissionCancellationReceipt),
+}
+
 pub type EffectFuture<'a> = Pin<Box<dyn Future<Output = Result<(), InboxError>> + Send + 'a>>;
 
 /// A trusted caller supplies a DB-local handler and authenticated pool.
@@ -1181,6 +1189,62 @@ impl InboxRepository {
             return Err(InboxError::Collision);
         }
         Ok(sequence)
+    }
+
+    /// Inspect historical finalization without consulting a replacement broker.
+    /// NoReceipt never establishes that publication did not occur.
+    pub async fn inspect_retired_admission(&self,pool:&PgPool,envelope:&EventEnvelope,
+        generation:u64,sequence:u64,pin:[&str;3])->Result<RetiredAdmission,InboxError>
+    {
+        let g=i64::try_from(generation).ok().filter(|n|*n>0).ok_or(InboxError::InvalidTerminalDecision)?;
+        let seq=i64::try_from(sequence).ok().filter(|n|*n>0).ok_or(InboxError::InvalidTerminalDecision)?;
+        let frame=envelope.encode();
+        self.validate_frame(&envelope.subject(),&frame)?;
+        let mut tx=pool.begin().await.map_err(|_|InboxError::Storage)?;
+        self.verify_marker(&mut tx).await?;
+        let row:Option<(i64,Option<String>,Option<Vec<u8>>,Option<String>,Option<Vec<u8>>,
+            Option<String>,Option<Vec<u8>>,bool,bool)>=sqlx::query_as(
+            "SELECT r.admission_floor,a.event_id::text,a.frame,k.pending_event::text,k.pending_frame,
+                    k.occupied_event::text,k.occupied_frame,
+                    CASE WHEN a.event_id IS NULL THEN true ELSE
+                      a.events_created=r.events_created AND a.exhaustion_created=r.exhaustion_created
+                      AND a.consumer_created=r.consumer_created END,
+                    CASE WHEN k.pending_event IS NULL THEN true ELSE
+                      k.events_created=r.events_created AND k.exhaustion_created=r.exhaustion_created
+                      AND k.consumer_created=r.consumer_created END
+             FROM identity.recovery_retired r JOIN identity.recovery_checkpoint c
+               ON c.organization_id=r.organization_id AND c.consumer=r.consumer AND c.generation>r.generation
+             LEFT JOIN identity.admission_confirmation a ON a.organization_id=r.organization_id
+               AND a.consumer=r.consumer AND a.generation=r.generation AND a.source_sequence=$4
+             LEFT JOIN identity.admission_cancellation k ON k.organization_id=r.organization_id
+               AND k.consumer=r.consumer AND k.generation=r.generation AND k.source_sequence=$4
+             WHERE r.organization_id=$1::uuid AND r.consumer=$2 AND r.generation=$3
+               AND r.events_created=$5 AND r.exhaustion_created=$6 AND r.consumer_created=$7
+               AND r.pruned_through=r.last_advisory",
+        ).bind(&self.organization).bind(self.consumer.as_str()).bind(g).bind(seq)
+            .bind(pin[0]).bind(pin[1]).bind(pin[2]).fetch_optional(&mut *tx).await.map_err(|_|InboxError::Storage)?;
+        let (floor,confirmed,confirmed_frame,cancelled,cancelled_frame,occupant_id,occupant_frame,a_valid,k_valid)
+            =row.ok_or(InboxError::TerminalConflict)?;
+        if floor<0 || !a_valid || !k_valid { return Err(InboxError::TerminalConflict); }
+        let receipt=match (confirmed,confirmed_frame,cancelled,cancelled_frame,occupant_id,occupant_frame) {
+            (None,None,None,None,None,None)=>RetiredAdmission::NoReceipt,
+            (Some(id),Some(stored),None,None,None,None) if seq<=floor=>{
+                if id!=uuid(envelope.id().as_bytes()) || stored!=frame { return Err(InboxError::Collision); }
+                RetiredAdmission::Confirmed
+            }
+            (None,None,Some(id),Some(stored),Some(occupant_id),Some(occupant_frame)) if seq<=floor=>{
+                if id!=uuid(envelope.id().as_bytes()) || stored!=frame { return Err(InboxError::Collision); }
+                let occupant=EventEnvelope::decode(&occupant_frame).map_err(|_|InboxError::InvalidEnvelope)?;
+                self.validate_frame(&occupant.subject(),&occupant_frame)?;
+                if occupant_id!=uuid(occupant.id().as_bytes()) || occupant.id()==envelope.id() {
+                    return Err(InboxError::Collision);
+                }
+                RetiredAdmission::Cancelled(AdmissionCancellationReceipt{generation,sequence,occupant})
+            }
+            _=>return Err(InboxError::TerminalConflict),
+        };
+        tx.commit().await.map_err(|_|InboxError::Storage)?;
+        Ok(receipt)
     }
 
     /// Recover exact current-generation confirmation after an uncertain
