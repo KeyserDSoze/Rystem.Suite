@@ -34,6 +34,17 @@ pub enum PendingAdmissionObservation {
     DistinctRetainedOccupant { sequence: u64 },
 }
 
+/// A bounded diagnostic against the current pinned source high watermark.
+/// Neither absence classification is proof that a late send cannot occur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingSequenceStatus {
+    Idle,
+    Unallocated { sequence: u64, source_high: u64 },
+    AllocatedMissing { sequence: u64, source_high: u64 },
+    ExactRetainedPublication { sequence: u64, source_high: u64 },
+    DistinctRetainedOccupant { sequence: u64, source_high: u64 },
+}
+
 /// A terminal-state snapshot for one retained source sequence.
 /// No receipt does not imply exhaustion or confer authority to mutate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -926,6 +937,46 @@ impl ScopedRecovery {
             return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
         }
         Ok(observation)
+    }
+
+    /// Distinguish an allocated hole from a not-yet-allocated reservation.
+    /// No cancellation, publication or durable mutation is performed.
+    pub async fn inspect_pending_sequence(&self, repo: &InboxRepository, pool: &PgPool)
+        -> Result<PendingSequenceStatus, RecoveryError>
+    {
+        if repo.consumer() != "identity" { return Err(RecoveryError::InvalidEvidence); }
+        if repo.scope() != self.scope { return Err(RecoveryError::Inbox(InboxError::ScopeMismatch)); }
+        self.verify_incarnation().await?;
+        let before = repo.load_pending_admission(pool, self.pin.values())
+            .await.map_err(RecoveryError::Inbox)?;
+        let high = self.source_high_watermark().await?;
+        let observation = self.inspect_pending(repo, pool).await?;
+        if self.source_high_watermark().await? != high {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        let after = repo.load_pending_admission(pool, self.pin.values())
+            .await.map_err(RecoveryError::Inbox)?;
+        let sequence = match (&before, &after) {
+            (None, None) if observation == PendingAdmissionObservation::Idle =>
+                return Ok(PendingSequenceStatus::Idle),
+            (Some((a, first)), Some((b, last))) if first == last && a.encode() == b.encode() => *first,
+            _ => return Err(RecoveryError::Inbox(InboxError::TerminalConflict)),
+        };
+        match observation {
+            PendingAdmissionObservation::MissingRetainedEvidence { sequence: observed }
+                if observed == sequence && sequence <= high =>
+                Ok(PendingSequenceStatus::AllocatedMissing { sequence, source_high: high }),
+            PendingAdmissionObservation::MissingRetainedEvidence { sequence: observed }
+                if observed == sequence && high.checked_add(1) == Some(sequence) =>
+                Ok(PendingSequenceStatus::Unallocated { sequence, source_high: high }),
+            PendingAdmissionObservation::ExactRetainedPublication { sequence: observed }
+                if observed == sequence && sequence <= high =>
+                Ok(PendingSequenceStatus::ExactRetainedPublication { sequence, source_high: high }),
+            PendingAdmissionObservation::DistinctRetainedOccupant { sequence: observed }
+                if observed == sequence && sequence <= high =>
+                Ok(PendingSequenceStatus::DistinctRetainedOccupant { sequence, source_high: high }),
+            _ => Err(RecoveryError::InvalidEvidence),
+        }
     }
 
     // Confirm only the observed reservation, never a later one found by a
