@@ -749,7 +749,22 @@ async fn real_held_confirmation_requires_exact_current_hold() {
     assert_eq!(repo.confirm_held_admission(&owner,&frame,MaintenanceHoldCommand{generation:2,..hold},1,pin)
         .await.unwrap_err(),InboxError::TerminalConflict);
     assert_eq!(repo.confirm_held_admission(&owner,&event(a,252,b"wrong"),hold,1,pin).await.unwrap_err(),InboxError::Collision);
+    assert!(!repo.inspect_held_admission_confirmation(&owner,&frame,hold,1,pin).await.unwrap());
     repo.confirm_held_admission(&owner,&frame,hold,1,pin).await.unwrap();
+    assert!(repo.inspect_held_admission_confirmation(&owner,&frame,hold,1,pin).await.unwrap());
+    assert_eq!(repo.inspect_held_admission_confirmation(&other,&frame,hold,1,pin).await.unwrap_err(),InboxError::ScopeMismatch);
+    assert_eq!(repo.inspect_held_admission_confirmation(&owner,&frame,MaintenanceHoldCommand{hold_id:[249;16],..hold},1,pin)
+        .await.unwrap_err(),InboxError::Collision);
+    assert_eq!(repo.inspect_held_admission_confirmation(&owner,&frame,MaintenanceHoldCommand{generation:2,..hold},1,pin)
+        .await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.inspect_held_admission_confirmation(&owner,&frame,hold,1,[pin[0],pin[1],pin[0]])
+        .await.unwrap_err(),InboxError::TerminalConflict);
+    assert_eq!(repo.inspect_held_admission_confirmation(&owner,&event(a,251,b"wrong"),hold,1,pin)
+        .await.unwrap_err(),InboxError::Collision);
+    for operation in ["UPDATE identity.held_admission_confirmation SET hold_id=hold_id",
+        "DELETE FROM identity.held_admission_confirmation","TRUNCATE identity.held_admission_confirmation"] {
+        assert!(sqlx::query(operation).execute(&owner).await.is_err());
+    }
     assert_eq!(repo.confirm_held_admission(&owner,&frame,hold,1,pin).await.unwrap_err(),InboxError::TerminalConflict);
     assert!(matches!(repo.inspect_admission_finalization(&owner,&frame,1,1,pin).await.unwrap(),repository::AdmissionFinalization::Confirmed));
     assert!(repo.inspect_admission_blockers(&owner,pin).await.unwrap().maintenance_held);
