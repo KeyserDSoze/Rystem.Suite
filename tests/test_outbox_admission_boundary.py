@@ -197,3 +197,10 @@ class OutboxAdmissionBoundary(unittest.TestCase):
                 body = source.split("pub async fn " + method + "(", 1)[1]
                 body = body.split("\n    }", 1)[0]
                 self.assertLess(body.index("producer.scope()"), body.index(operation))
+
+    def test_supervisor_validates_pin_before_started(self):
+        source = (ROOT / "probes/inbox-ack/recovery.rs").read_text(encoding="utf-8")
+        body = source.split("impl RelaySupervisor {",1)[1].split("\n}",1)[0]
+        self.assertLess(body.index("pin!=&self.pin"),body.index("self.state=RelaySupervisorState::Started"))
+        call = source.split("pub async fn run_supervised_relay(",1)[1].split("\n    }",1)[0]
+        self.assertIn("supervisor.run(self.scope,&self.pin,stop",call)
