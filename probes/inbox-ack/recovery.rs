@@ -202,6 +202,36 @@ pub enum HeldPendingAction {
     FinalizedWithoutIntent,
 }
 
+/// Historical evidence only; none of these states authorizes an action.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum RetiredHeldOutcome {
+    NoReceipt,
+    UnattributedConfirmation,
+    UnattributedCancellation,
+    Confirmed,
+    Cancelled,
+}
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub(crate) enum RetiredAdmissionKind { NoReceipt, Confirmed, Cancelled }
+
+pub(crate) fn classify_retired_held(kind:RetiredAdmissionKind,intent:ReplayIntentStatus,attributed:bool)
+    ->Result<RetiredHeldOutcome,RecoveryError>
+{
+    use RetiredAdmissionKind as Kind;
+    use RetiredHeldOutcome as Outcome;
+    match (kind,intent,attributed) {
+        (Kind::NoReceipt,ReplayIntentStatus::Absent,false)=>Ok(Outcome::NoReceipt),
+        (Kind::Confirmed,ReplayIntentStatus::Absent,false)=>Ok(Outcome::UnattributedConfirmation),
+        (Kind::Cancelled,ReplayIntentStatus::Absent,false)=>Ok(Outcome::UnattributedCancellation),
+        (Kind::Confirmed,ReplayIntentStatus::Confirmed,_) |
+        (Kind::Confirmed,ReplayIntentStatus::Absent,true)=>Ok(Outcome::Confirmed),
+        (Kind::Cancelled,ReplayIntentStatus::Cancelled,_) |
+        (Kind::Cancelled,ReplayIntentStatus::Absent,true)=>Ok(Outcome::Cancelled),
+        _=>Err(RecoveryError::Inbox(InboxError::TerminalConflict)),
+    }
+}
+
 pub(crate) fn classify_held_pending(intent:ReplayIntentStatus,observation:PendingTerminalObservation)
     ->Result<HeldPendingAction,RecoveryError>
 {
@@ -2108,6 +2138,50 @@ impl ScopedRecovery {
             }
         }
         Ok(action)
+    }
+
+    /// Observe the exact retired admission boundary, never the current
+    /// checkpoint as authority to replay or cancel. No broker request.
+    pub async fn inspect_retired_held_pending(&self,repo:&InboxRepository,pool:&PgPool,
+        event:&EventEnvelope,command:PendingReplayCommand)->Result<RetiredHeldOutcome,RecoveryError>
+    {
+        if repo.consumer()!="identity" || event.scope()!=self.scope { return Err(RecoveryError::InvalidEvidence); }
+        if repo.scope()!=self.scope { return Err(RecoveryError::Inbox(InboxError::ScopeMismatch)); }
+        if event.id().as_bytes()!=&command.event_id { return Err(RecoveryError::Inbox(InboxError::Collision)); }
+        let (receipt,intent,attributed)=self.retired_held_evidence(repo,pool,event,command).await?;
+        let kind=match &receipt {
+            AdmissionFinalization::NoReceipt=>RetiredAdmissionKind::NoReceipt,
+            AdmissionFinalization::Confirmed=>RetiredAdmissionKind::Confirmed,
+            AdmissionFinalization::Cancelled(_)=>RetiredAdmissionKind::Cancelled,
+        };
+        let outcome=classify_retired_held(kind,intent,attributed)?;
+        let (after,after_intent,after_attribution)=self.retired_held_evidence(repo,pool,event,command).await?;
+        if !after.same_evidence(&receipt) || after_intent!=intent || after_attribution!=attributed {
+            return Err(RecoveryError::Inbox(InboxError::TerminalConflict));
+        }
+        Ok(outcome)
+    }
+
+    async fn retired_held_evidence(&self,repo:&InboxRepository,pool:&PgPool,
+        event:&EventEnvelope,command:PendingReplayCommand)
+        ->Result<(AdmissionFinalization,ReplayIntentStatus,bool),RecoveryError>
+    {
+        let pin=self.pin.values();
+        let receipt=repo.inspect_retired_admission(pool,event,command.hold.generation,command.sequence,pin)
+            .await.map_err(RecoveryError::Inbox)?;
+        let intent=repo.inspect_retired_replay_status(pool,event,command.hold,command.sequence,pin)
+            .await.map_err(RecoveryError::Inbox)?;
+        let confirmed=repo.inspect_retired_held_admission_confirmation(pool,event,command.hold,command.sequence,pin)
+            .await.map_err(RecoveryError::Inbox)?;
+        let attributed=match &receipt {
+            AdmissionFinalization::Cancelled(evidence)=>{
+                if confirmed { return Err(RecoveryError::Inbox(InboxError::TerminalConflict)); }
+                repo.inspect_retired_held_admission_cancellation(pool,event,command.hold,command.sequence,evidence.occupant(),pin)
+                    .await.map_err(RecoveryError::Inbox)?
+            }
+            _=>confirmed,
+        };
+        Ok((receipt,intent,attributed))
     }
 
     /// Confirmation-only explicit recovery under the named hold. The

@@ -2524,3 +2524,13 @@ refusal, conflicting publisher, exact reviewed cancellation, and recovery
 after replacement of the original stream. Wrong hold and same-ID altered
 occupant are denied; exactly one cancellation and attribution, zero
 confirmations/intents/effects, and the still-active hold are checked.
+
+## Scoped retired held outcome (#339)
+
+The scoped historical observation composes exact retired admission,
+replay-intent and hold-attribution evidence, repeating the bounded read to
+reject changes. Its distinct outcome type has no action variants and
+separates unattributed confirmation/cancellation from exact held results.
+NoReceipt is not evidence that a send did not happen. The old pin is used
+only for database evidence; no NATS request or mutation is made. The pure
+classification contract is included in the combined fixture runner.
