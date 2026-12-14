@@ -2650,3 +2650,104 @@ BEGIN
 END;
 $body$;
 REVOKE ALL ON FUNCTION identity.inspect_retired_reviewed_rotation(uuid,text,bigint,bigint,uuid,uuid,uuid,text,text,text,text,text,text,bigint) FROM PUBLIC;
+
+
+-- Database-only immutable manifest and per-slot progress. The retired
+-- branch names the original boundary, never the active successor.
+CREATE FUNCTION identity.inspect_mixed_gap_progress(
+    p_org uuid,p_consumer text,p_review uuid,p_fence uuid,p_hold uuid,
+    p_generation bigint,p_cursor bigint,p_high bigint,p_events text,p_exhaustion text,p_durable text,
+    p_retired boolean
+) RETURNS json
+LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+DECLARE
+    c identity.recovery_checkpoint%ROWTYPE;
+    t identity.recovery_retired%ROWTYPE;
+    m identity.recovery_mixed_gap_manifest%ROWTYPE;
+    r identity.recovery_gap_review%ROWTYPE;
+    phase text;
+    flags boolean[];
+BEGIN
+    IF p_generation IS NULL OR p_generation<1 OR p_cursor IS NULL OR p_cursor<0
+       OR p_high IS NULL OR p_high<=p_cursor OR p_high-p_cursor NOT BETWEEN 2 AND 32
+       OR p_review IS NULL OR p_fence IS NULL OR p_hold IS NULL OR p_retired IS NULL THEN
+        RAISE EXCEPTION 'invalid mixed progress reference' USING ERRCODE='23514';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM r_suite.organization_identity WHERE singleton AND organization_id=p_org) THEN
+        RAISE EXCEPTION 'foreign recovery scope' USING ERRCODE='23503';
+    END IF;
+    SELECT q.* INTO c FROM identity.recovery_checkpoint q
+        WHERE q.organization_id=p_org AND q.consumer=p_consumer;
+    IF NOT FOUND THEN RAISE EXCEPTION 'mixed progress checkpoint missing' USING ERRCODE='55000'; END IF;
+    IF p_retired THEN
+        SELECT q.* INTO t FROM identity.recovery_retired q
+            WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.generation=p_generation;
+        IF NOT FOUND OR c.generation<=p_generation OR t.last_advisory IS DISTINCT FROM p_cursor
+           OR t.events_created IS DISTINCT FROM p_events OR t.exhaustion_created IS DISTINCT FROM p_exhaustion
+           OR t.consumer_created IS DISTINCT FROM p_durable
+           OR NOT identity.gap_retired_resolution_matches(p_org,p_consumer,p_generation) THEN
+            RAISE EXCEPTION 'retired mixed boundary mismatch' USING ERRCODE='55000';
+        END IF;
+        phase:='retired';
+    ELSE
+        IF c.generation IS DISTINCT FROM p_generation OR c.last_advisory IS DISTINCT FROM p_cursor
+           OR c.events_created IS DISTINCT FROM p_events OR c.exhaustion_created IS DISTINCT FROM p_exhaustion
+           OR c.consumer_created IS DISTINCT FROM p_durable OR c.admission_event IS NOT NULL
+           OR c.maintenance_hold_id IS DISTINCT FROM p_hold
+           OR NOT identity.maintenance_openings_consistent(p_org,p_consumer,c.maintenance_hold_id)
+           OR NOT identity.replay_intents_consistent(p_org,p_consumer,c.generation)
+           OR identity.recovery_activation_pending(p_org,p_consumer,c.generation) THEN
+            RAISE EXCEPTION 'current mixed boundary mismatch' USING ERRCODE='55000';
+        END IF;
+        IF c.sealed THEN
+            IF NOT identity.gap_resolution_matches(p_org,p_consumer,p_generation,p_cursor,c.admission_floor,
+                    p_events,p_exhaustion,p_durable)
+               OR EXISTS (SELECT 1 FROM identity.recovery_incident i WHERE i.organization_id=p_org
+                   AND i.consumer=p_consumer AND i.generation=p_generation) THEN
+                RAISE EXCEPTION 'sealed mixed boundary mismatch' USING ERRCODE='55000';
+            END IF;
+            phase:='sealed';
+        ELSE
+            phase:='held';
+        END IF;
+    END IF;
+    SELECT q.* INTO m FROM identity.recovery_mixed_gap_manifest q
+        WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.generation=p_generation;
+    IF NOT FOUND THEN RAISE EXCEPTION 'mixed manifest missing' USING ERRCODE='55000'; END IF;
+    IF m.review_id IS DISTINCT FROM p_review OR m.fence_id IS DISTINCT FROM p_fence
+       OR m.hold_id IS DISTINCT FROM p_hold OR m.original_cursor IS DISTINCT FROM p_cursor
+       OR m.advisory_high IS DISTINCT FROM p_high THEN
+        RAISE EXCEPTION 'mixed manifest reference collision' USING ERRCODE='23505';
+    END IF;
+    IF NOT identity.mixed_gap_absences_match(p_org,p_consumer,p_generation,phase<>'held') THEN
+        RAISE EXCEPTION 'mixed progress observations mismatch' USING ERRCODE='55000';
+    END IF;
+    SELECT q.* INTO r FROM identity.recovery_gap_review q
+        WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.review_id=p_review;
+    IF NOT FOUND OR r.events_created IS DISTINCT FROM p_events OR r.exhaustion_created IS DISTINCT FROM p_exhaustion
+       OR r.consumer_created IS DISTINCT FROM p_durable THEN
+        RAISE EXCEPTION 'mixed source review pin mismatch' USING ERRCODE='55000';
+    END IF;
+    IF phase='held' AND (r.source_high<c.admission_floor
+       OR NOT EXISTS (SELECT 1 FROM identity.recovery_incident i WHERE i.organization_id=p_org
+           AND i.consumer=p_consumer AND i.generation=p_generation AND i.reason='gap'
+           AND i.observed_cursor=r.observed_cursor AND i.observed_high=r.observed_high
+           AND i.observed_at=r.observed_at)
+       OR EXISTS (SELECT 1 FROM identity.recovery_incident i WHERE i.organization_id=p_org
+           AND i.consumer=p_consumer AND i.generation=p_generation AND i.reason<>'gap')
+       OR EXISTS (SELECT 1 FROM identity.recovery_gap_resolution x WHERE x.organization_id=p_org
+           AND x.consumer=p_consumer AND x.generation=p_generation)
+       OR EXISTS (SELECT 1 FROM identity.recovery_resolution x WHERE x.organization_id=p_org
+           AND x.consumer=p_consumer AND x.generation=p_generation)) THEN
+        RAISE EXCEPTION 'held mixed incident mismatch' USING ERRCODE='55000';
+    END IF;
+    SELECT array_agg(EXISTS (SELECT 1 FROM identity.recovery_mixed_gap_absence a
+        WHERE a.organization_id=p_org AND a.consumer=p_consumer AND a.generation=p_generation
+          AND a.advisory_sequence=p_cursor+slot.n) ORDER BY slot.n)
+        INTO flags FROM generate_subscripts(m.source_sequences,1) AS slot(n);
+    RETURN json_build_object('state',phase,'generation',p_generation,'cursor',p_cursor,'high',p_high,
+        'source_high',r.source_high,'source_sequences',m.source_sequences,'advisory_frames_hex',m.advisory_frames_hex,
+        'source_frames_hex',r.frames_hex,'observed_absent',flags);
+END;
+$body$;
+REVOKE ALL ON FUNCTION identity.inspect_mixed_gap_progress(uuid,text,uuid,uuid,uuid,bigint,bigint,bigint,text,text,text,boolean) FROM PUBLIC;
