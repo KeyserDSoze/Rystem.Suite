@@ -2323,3 +2323,40 @@ activates and publishes once. The SQL rollback fixture independently
 checks immutable evidence, malformed slots, scope, reference collisions,
 lost incident and attempted bypass. This does not deploy a production
 cleanup service, establish external fencing, or modify production ACLs.
+
+
+## Restart-safe mixed cleanup and historical progress (#320–323)
+
+A separate immutable absence observation is required for every originally
+retained mixed-manifest position before the mixed range can be sealed.
+It binds the original advisory sequence, source index and exact reviewed
+advisory/source bytes; an originally missing position cannot receive one.
+The trusted owner records the observation only after independently
+fenced broker verification. It is not a deletion receipt and does not
+identify the actor that removed the message. Exact duplicates are
+idempotent while held; sealed and retired history is read-only.
+The seal, rotation and activation audit requires complete exact
+observations, not just a count.
+
+The database-only progress projection names the original generation,
+pin, cursor, high and exact review/fence/hold. Held, sealed and retired
+boundaries are distinct; a stale active query cannot select history.
+Original positions, bytes and absence flags are preserved after rotation.
+
+The isolated maintenance planner compares current durable progress,
+terminal evidence and the full pinned broker snapshot twice. It suggests
+one next action: observe a previously unrecorded absence, clean one
+retained position, or perform a separate seal readiness check. It never
+executes a deletion or seal. Explicit absence recording does not delete;
+it verifies the original bytes and broker drain and reconciles the
+committed receipt. Existing cleanup remains separate and never claims
+who deleted an already absent message. A previously observed absent
+position becoming retained fails closed.
+
+The real fixture injects loss of the delete response after the broker
+has performed the deletion, restarts using a new maintenance connection,
+records only the exact observed absence, verifies duplicate behavior,
+then seals, rotates and reads historical progress after replacement.
+This models response loss and connection restart, not an actual
+process kill. Cross-system serialization is still an external
+operator responsibility. No production migration or ACL change.

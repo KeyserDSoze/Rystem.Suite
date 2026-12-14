@@ -237,6 +237,137 @@ def mixed_broker_snapshot(client, org, pin, evidence):
     return tuple(present)
 
 
+def _mixed_progress_query(fixture, org, pin, *, generation, cursor, high, review, fence, hold, retired=False):
+    if org not in DB or not isinstance(pin,(list,tuple)) or len(pin)!=3 or type(retired) is not bool:
+        raise ValueError("invalid mixed manifest scope")
+    generation=bounded_int(generation,1)
+    cursor=bounded_int(cursor)
+    high=bounded_int(high)
+    if not 2 <= high-cursor <= 32:
+        raise ValueError("invalid mixed manifest interval")
+    for ref in (review,fence,hold):
+        if not isinstance(ref,str) or not re.fullmatch(r"[0-9a-f]{32}",ref) or ref=="0"*32:
+            raise ValueError("invalid mixed manifest reference")
+    try:
+        raw=fixture.sql(DB[org],"""SELECT identity.inspect_mixed_gap_progress(
+            :'org'::uuid,'identity',:'review'::uuid,:'fence'::uuid,:'hold'::uuid,
+            :'generation'::bigint,:'cursor'::bigint,:'high'::bigint,
+            :'events',:'exhaustion',:'durable',:'retired'::boolean);""",
+            variables={"org":org,"review":review,"fence":fence,"hold":hold,
+                       "generation":str(generation),"cursor":str(cursor),"high":str(high),
+                       "retired":str(retired).lower(),**dict(zip(("events","exhaustion","durable"),pin))})
+        row=json.loads(raw)
+    except (ValueError,AssertionError,subprocess.CalledProcessError) as error:
+        raise ValueError("mixed manifest progress unavailable") from error
+    if (not isinstance(row,dict) or row.get("state") not in (("retired",) if retired else ("held","sealed"))
+            or any(type(row.get(k)) is not int or row[k]!=v
+                   for k,v in (("generation",generation),("cursor",cursor),("high",high)))):
+        raise ValueError("mixed manifest progress boundary mismatch")
+    source_high=bounded_int(row.get("source_high"),1,32)
+    sources,bodies,frames,flags=(row.get(k) for k in ("source_sequences","advisory_frames_hex",
+                                                      "source_frames_hex","observed_absent"))
+    if (not all(isinstance(v,list) for v in (sources,bodies,frames,flags))
+            or len(sources)!=high-cursor or len(bodies)!=len(sources) or len(flags)!=len(sources)
+            or len(frames)!=source_high or sources[0]!=0
+            or any(type(n) is not int or not 0<=n<=source_high for n in sources)
+            or any(type(flag) is not bool for flag in flags)
+            or len(set(n for n in sources if n))!=sum(bool(n) for n in sources)
+            or not any(sources) or any(flag and not n for n,flag in zip(sources,flags))
+            or (row["state"]!="held" and any(n and not flag for n,flag in zip(sources,flags)))):
+        raise ValueError("invalid mixed manifest progress slots")
+    def decode_hex(value,minimum,maximum):
+        if (not isinstance(value,str) or not minimum*2<=len(value)<=maximum*2
+                or len(value)%2 or not re.fullmatch(r"[0-9a-f]*",value)):
+            raise ValueError("invalid mixed manifest progress bytes")
+        return bytes.fromhex(value)
+    decoded_bodies=tuple(decode_hex(body,0 if not n else 1,4096) for n,body in zip(sources,bodies))
+    decoded_frames=tuple(decode_hex(frame,53,65636) for frame in frames)
+    if any(bool(n)!=bool(body) for n,body in zip(sources,decoded_bodies)):
+        raise ValueError("invalid original missing slot")
+    evidence=(generation,cursor,high,source_high,tuple(sources),decoded_bodies,decoded_frames)
+    return row,evidence
+
+
+def inspect_mixed_manifest_progress(fixture,org,pin,**boundary):
+    """Database-only current or explicitly retired receipt; no authority."""
+    return _mixed_progress_query(fixture,org,pin,**boundary)[0]
+
+
+@dataclass(frozen=True)
+class MixedCleanupPlan:
+    slots: tuple
+    next_action: str
+    next_sequence: int | None
+
+
+def inspect_mixed_cleanup_plan(client,fixture,org,pin,*,generation,cursor,high,review,fence,hold):
+    """Read-only bounded next-action recommendation, never an authorization.
+    Revalidate source receipts and all live broker evidence twice.
+    """
+    refs={"review":review,"fence":fence,"hold":hold}
+    boundary={"generation":generation,"cursor":cursor,"high":high,**refs}
+    row,evidence=_mixed_progress_query(fixture,org,pin,**boundary)
+    if row["state"]!="held":
+        raise ValueError("mixed cleanup requires held manifest")
+    sources=evidence[4]
+    first=cursor+1+next(i for i,n in enumerate(sources) if n)
+    if mixed_cleanup_evidence(fixture,org,pin,first,**refs)!=evidence:
+        raise ValueError("mixed cleanup terminal evidence changed")
+    present=mixed_broker_snapshot(client,org,pin,evidence)
+    if (_mixed_progress_query(fixture,org,pin,**boundary)!=(row,evidence)
+            or mixed_cleanup_evidence(fixture,org,pin,first,**refs)!=evidence
+            or mixed_broker_snapshot(client,org,pin,evidence)!=present):
+        raise ValueError("mixed cleanup plan changed")
+    slots=[]
+    for pos,(source,flag) in enumerate(zip(sources,row["observed_absent"]),cursor+1):
+        if flag and pos in present:
+            raise ValueError("recorded absent advisory is retained")
+        state=("originally_missing" if not source else "retained" if pos in present
+               else "absence_recorded" if flag else "absence_unrecorded")
+        slots.append((pos,state))
+    # Finish an interrupted observation before suggesting another delete.
+    for desired,action in (("absence_unrecorded","observe_absence"),("retained","cleanup")):
+        for pos,state in slots:
+            if state==desired:
+                return MixedCleanupPlan(tuple(slots),action,pos)
+    return MixedCleanupPlan(tuple(slots),"ready_for_seal_check",None)
+
+
+def observe_mixed_gap_absence(client,fixture,org,pin,sequence,*,review,fence,hold):
+    """Explicitly attest stable absence; never issue a broker deletion."""
+    refs={"review":review,"fence":fence,"hold":hold}
+    evidence=mixed_cleanup_evidence(fixture,org,pin,sequence,**refs)
+    generation,cursor,high=evidence[:3]
+    boundary={"generation":generation,"cursor":cursor,"high":high,**refs}
+    row,projected=_mixed_progress_query(fixture,org,pin,**boundary)
+    if row["state"]!="held" or projected!=evidence:
+        raise ValueError("mixed absence progress mismatch")
+    present=mixed_broker_snapshot(client,org,pin,evidence)
+    if sequence in present or any(flag and cursor+1+i in present for i,flag in enumerate(row["observed_absent"])):
+        raise ValueError("mixed absence is not observed")
+    if (mixed_cleanup_evidence(fixture,org,pin,sequence,**refs)!=evidence
+            or _mixed_progress_query(fixture,org,pin,**boundary)!=(row,evidence)
+            or mixed_broker_snapshot(client,org,pin,evidence)!=present):
+        raise ValueError("mixed absence evidence changed")
+    try:
+        result=fixture.sql(DB[org],"""SELECT identity.record_mixed_gap_absence(
+            :'org'::uuid,'identity',:'review'::uuid,:'fence'::uuid,:'hold'::uuid,
+            :'sequence'::bigint,:'events',:'exhaustion',:'durable');""",
+            variables={"org":org,**refs,"sequence":str(sequence),
+                       **dict(zip(("events","exhaustion","durable"),pin))})
+    except (ValueError,AssertionError,subprocess.CalledProcessError) as error:
+        raise ValueError("mixed absence recording failed") from error
+    if result not in ("recorded","duplicate"):
+        raise ValueError("mixed absence result unavailable")
+    after,after_evidence=_mixed_progress_query(fixture,org,pin,**boundary)
+    expected_flags=list(row["observed_absent"])
+    expected_flags[sequence-cursor-1]=True
+    if (after_evidence!=evidence or after!={**row,"observed_absent":expected_flags}
+            or mixed_broker_snapshot(client,org,pin,evidence)!=present):
+        raise ValueError("mixed absence receipt not reconciled")
+    return result
+
+
 def cleanup_mixed_gap_advisory(client, fixture, org, pin, sequence, *, review, fence, hold):
     """Delete one originally retained, terminal-reviewed slot. Requires an
     independently serialized maintenance/topology barrier through deletion.
@@ -244,8 +375,16 @@ def cleanup_mixed_gap_advisory(client, fixture, org, pin, sequence, *, review, f
     """
     refs = {"review":review,"fence":fence,"hold":hold}
     evidence = mixed_cleanup_evidence(fixture,org,pin,sequence,**refs)
+    generation,cursor,high=evidence[:3]
+    boundary={"generation":generation,"cursor":cursor,"high":high,**refs}
+    row,projected=_mixed_progress_query(fixture,org,pin,**boundary)
+    if row["state"]!="held" or projected!=evidence:
+        raise ValueError("mixed cleanup progress mismatch")
     present = mixed_broker_snapshot(client,org,pin,evidence)
+    if any(flag and cursor+1+i in present for i,flag in enumerate(row["observed_absent"])):
+        raise ValueError("recorded absent advisory is retained")
     if (mixed_cleanup_evidence(fixture,org,pin,sequence,**refs)!=evidence
+            or _mixed_progress_query(fixture,org,pin,**boundary)!=(row,evidence)
             or mixed_broker_snapshot(client,org,pin,evidence)!=present):
         raise ValueError("mixed cleanup evidence changed")
     if sequence not in present:
@@ -255,6 +394,7 @@ def cleanup_mixed_gap_advisory(client, fixture, org, pin, sequence, *, review, f
         raise ValueError("mixed advisory deletion unconfirmed")
     remaining = tuple(pos for pos in present if pos!=sequence)
     if (mixed_cleanup_evidence(fixture,org,pin,sequence,**refs)!=evidence
+            or _mixed_progress_query(fixture,org,pin,**boundary)!=(row,evidence)
             or mixed_broker_snapshot(client,org,pin,evidence)!=remaining):
         raise ValueError("mixed cleanup outcome not observed")
     return "already_absent" if result is None else "deleted"
