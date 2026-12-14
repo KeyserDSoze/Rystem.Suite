@@ -1712,3 +1712,77 @@ external producer/consumer/topology fence throughout these steps and
 release that fence separately only after reviewing the committed
 activation. The code does not change broker ACLs or establish that
 external fence. No production migration, ACL or dependencies changed.
+
+## Exact activation receipt inspection (#256)
+
+InboxRepository::inspect_activation reads one current pinned generation
+without consulting the broker. Ordinary, Held and Activated are distinct
+states. The audited states bind the previous retired generation, exact
+resolution and review, and current creation pins. A missing or
+inconsistent linked record fails closed rather than authorizing release.
+Unlike the mutating activation command, this read remains useful after
+the new generation has accepted publications. It does not establish,
+release or attest an external maintenance fence.
+
+## Reserved sequence allocation observation (#257)
+
+ScopedRecovery::inspect_pending_sequence augments the existing exact
+pending inspection with a stable pinned source high watermark. A missing
+retained frame at or below the high watermark is AllocatedMissing; a
+reservation exactly one beyond the high is Unallocated. Exact publication
+and distinct retained occupant remain separate observations. Scope,
+canonical evidence and the exact durable pending tuple are rechecked.
+Neither absence classification proves nonpublication or authorizes
+cancellation or resend. A real fault-injection fixture allocates and
+deletes a reserved sequence and confirms that the reservation remains.
+
+## Bounded gap evidence preflight (#258)
+
+ScopedRecovery::review_gap evaluates the original active gap latch
+against the exact next allocated missing advisory. It requires the
+current cursor to equal the first observed gap cursor, no outstanding
+producer admission, and a complete bounded contiguous source range
+of 1–32 positions with exact terminal receipts. Missing source evidence
+and missing terminal receipts remain distinct blockers. Stable source
+and advisory high watermarks, incident and pending state are rechecked.
+TerminalEvidenceComplete does not identify which event emitted the
+missing advisory, advance the cursor, certify drain or authorize repair.
+
+## Isolated credential revocation fence proof (#259)
+
+The combined candidate fixture exercises a separate disposable NATS
+broker using a temporary copy of the reviewed fixture configuration.
+It removes the tenant A producer and consumer principals, reloads the
+broker, requires explicit rejection of fresh old-credential sessions
+and checks that existing old connections are unusable. Tenant B and
+read-only recovery remain functional, and source/consumer creation pins
+are preserved. The fresh configuration uses distinct fixture principals
+and inbox prefixes; old credentials must remain denied. The reviewed
+config transform is scoped to the known test tenant and refuses unexpected
+fixture shapes. No live credentials, production configuration or
+production ACLs are changed.
+
+This is a candidate proof of a credential revocation mechanism, not a
+production fence or evidence that all previously accepted operations
+have finished. Operators must independently control all write-capable
+principals, establish a broker/worker barrier and verify drain before
+any maintenance transition. The test is not wired into the production
+activation or resolution APIs.
+
+## Immutable gap terminal evidence receipt (#260)
+
+ScopedRecovery::record_gap_review gathers exact bounded retained
+canonical frames after a complete gap preflight, repeats the preflight
+and submits the review to the trusted owner-only SQL transaction.
+The separate append-only recovery_gap_review receipt preserves the
+missing advisory position and observed high, original gap observation
+including timestamp, ordered exact source frames and terminal outcomes.
+The checkpoint and event-key locks enforce the exact current pinned
+generation, gap cursor, source range at least as large as the admission
+floor, absence of pending admission and durable terminal receipts.
+Same UUID and exact evidence is idempotent; conflicting evidence
+fails closed. Ordinary UPDATE, DELETE and TRUNCATE are rejected.
+A gap review neither manufactures a missing advisory identity nor
+clears an incident, advances the checkpoint, changes the recovery
+journal or authorizes a seal or publication. All changes remain in the
+isolated candidate; no production migration, ACL or dependency changes.
