@@ -137,3 +137,34 @@ class CombinedNatsTests(unittest.TestCase):
             self.assertEqual(compile_candidate(command, workspace), output)
         call.assert_called_once_with([*command, "--no-run", "--message-format=json"],
                                      cwd=workspace, text=True)
+
+
+    def test_fixture_fence_transforms_only_reviewed_tenant_principals(self):
+        from test_nats_producer_candidate import fixture_fence_config
+        original = (Path(__file__).resolve().parents[1] / "tests/fixtures/nats-events.conf").read_text()
+        fenced = fixture_fence_config(original, "fenced")
+        reopened = fixture_fence_config(original, "fresh")
+        suffix = original.split("  TENANT_B {", 1)[1]
+        for transformed in (fenced, reopened):
+            self.assertEqual(transformed.split("  TENANT_B {", 1)[1], suffix)
+            self.assertIn("user: recovery-a,", transformed)
+            self.assertIn("user: admin-a,", transformed)
+            self.assertIn("user: maintenance-a,", transformed)
+            self.assertNotIn("user: producer-a,", transformed)
+            self.assertNotIn("user: consumer-a,", transformed)
+            self.assertNotIn("password: fixture-producer-a,", transformed)
+            self.assertNotIn("password: fixture-consumer-a,", transformed)
+        self.assertNotIn("user: producer-a-v2,", fenced)
+        self.assertNotIn("user: consumer-a-v2,", fenced)
+        self.assertIn("user: producer-a-v2,", reopened)
+        self.assertIn("user: consumer-a-v2,", reopened)
+        self.assertIn("_INBOX.producer-a-v2.*", reopened)
+        self.assertIn("_INBOX.consumer-a-v2.*", reopened)
+        for malformed in (original.replace("user: producer-a,", "user: unknown-a,"),
+                          original.replace("user: admin-a,", "user: producer-a,"),
+                          original + original,
+                          original.replace("# Isolated integration fixture ONLY.", "# production")):
+            with self.assertRaises(ValueError):
+                fixture_fence_config(malformed, "fenced")
+        with self.assertRaises(ValueError):
+            fixture_fence_config(original, "arbitrary")
