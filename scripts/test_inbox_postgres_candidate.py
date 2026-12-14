@@ -1024,7 +1024,38 @@ def maintenance_hold_contract(f):
     assert f.sql(a,f"SELECT generation,hold_id FROM identity.maintenance_hold WHERE consumer='{consumer}';")=="1|"+hold_id
     for operation in ("UPDATE identity.maintenance_hold SET generation=generation","DELETE FROM identity.maintenance_hold","TRUNCATE identity.maintenance_hold CASCADE"):
         f.sql(a,operation+";",fail="55000")
-    print("Cross-generation maintenance admission hold verified.")
+    def release(id=hold_id,generation=2,pin=NEW_PIN,org=ORG_A):
+        pins=",".join(f"'{v}'" for v in pin)
+        return f"SELECT identity.release_maintenance_hold('{org}','{consumer}','{id}',{generation},{pins});"
+
+    f.sql(a,release(id=event_id(0)),fail="23514")
+    f.sql(a,release(generation=1,pin=PIN),fail="55000")
+    f.sql(a,release(pin=PIN),fail="55000")
+    f.sql(a,release(org=ORG_B),fail="23503")
+    f.sql(a,release(id=event_id(249)),fail="23505")
+    f.sql(a,"BEGIN ISOLATION LEVEL REPEATABLE READ; "+release(),fail="25000")
+    f.sql(a,"BEGIN; "+f"SELECT identity.record_recovery_incident({key},0,0,'saturated',{new}); "+release(),fail="55000")
+    f.sql(a,"BEGIN; "+f"UPDATE identity.recovery_checkpoint SET admission_event='{event_id(248)}',"
+          f"admission_frame=decode('{envelope(ORG_A,248).hex()}','hex'),admission_sequence=1 WHERE consumer='{consumer}'; "+release(),fail="55000")
+    assert f.sql(a,"BEGIN; "+release()+" ROLLBACK;")=="released"
+    assert held()==hold_id
+    f.sql(a,reserve(pin=NEW_PIN),fail="55000")
+    assert f.sql(a,release())=="released"
+    assert f.sql(a,release())=="duplicate"
+    assert held()=="none"
+    assert f.sql(a,"BEGIN; "+reserve(pin=NEW_PIN)+" ROLLBACK;")=="1"
+    assert f.sql(a,f"SELECT generation,hold_id FROM identity.maintenance_release WHERE consumer='{consumer}';")=="2|"+hold_id
+    for role in ("outbox_a_writer","outbox_a_relay"):
+        f.sql(a,release(),role=role,fail="42501")
+        f.sql(a,"SELECT * FROM identity.maintenance_release;",role=role,fail="42501")
+    for operation in ("UPDATE identity.maintenance_release SET generation=generation","DELETE FROM identity.maintenance_release","TRUNCATE identity.maintenance_release"):
+        f.sql(a,operation+";",fail="55000")
+    f.sql(a,opening(generation=2,pin=NEW_PIN),fail="23505")
+    assert f.sql(a,opening(id=event_id(249),generation=2,pin=NEW_PIN))=="held"
+    f.sql(a,release(),fail="23505")
+    assert held()==event_id(249)
+    assert f.sql(a,release(id=event_id(249)))=="released"
+    print("Cross-generation maintenance hold and explicit audited release verified.")
 
 
 def rust_contract(f):
