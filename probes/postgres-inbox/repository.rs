@@ -1236,8 +1236,9 @@ impl InboxRepository {
         self.verify_marker(&mut tx).await?;
         let row:Option<(i64,i64,bool,bool,bool,bool,bool)>=sqlx::query_as(
             "SELECT c.generation,c.last_advisory,c.sealed,
-                EXISTS (SELECT 1 FROM identity.recovery_incident i
-                    WHERE i.organization_id=c.organization_id AND i.consumer=c.consumer AND i.generation=c.generation),
+                (EXISTS (SELECT 1 FROM identity.recovery_incident i
+                    WHERE i.organization_id=c.organization_id AND i.consumer=c.consumer AND i.generation=c.generation)
+                    OR identity.mixed_gap_manifest_present(c.organization_id,c.consumer,c.generation)),
                 identity.recovery_activation_pending(c.organization_id,c.consumer,c.generation),
                 c.maintenance_hold_id IS NOT NULL,c.admission_event IS NOT NULL
              FROM identity.recovery_checkpoint c

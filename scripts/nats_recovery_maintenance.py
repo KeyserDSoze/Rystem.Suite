@@ -383,9 +383,10 @@ def admission_blockers(fixture, org, pin):
         'activation_pending',identity.recovery_activation_pending(c.organization_id,c.consumer,c.generation),
         'maintenance_held',c.maintenance_hold_id IS NOT NULL,
         'pending_reservation',c.admission_event IS NOT NULL,
-        'incident_latched',EXISTS(SELECT 1 FROM identity.recovery_incident i
+        'incident_latched',(EXISTS(SELECT 1 FROM identity.recovery_incident i
             WHERE i.organization_id=c.organization_id AND i.consumer=c.consumer
-              AND i.generation=c.generation))
+              AND i.generation=c.generation)
+            OR identity.mixed_gap_manifest_present(c.organization_id,c.consumer,c.generation)))
         FROM identity.recovery_checkpoint c
         JOIN r_suite.organization_identity m ON m.singleton AND m.organization_id=c.organization_id
         WHERE c.consumer='identity' AND NOT c.sealed AND c.organization_id=:'org'::uuid

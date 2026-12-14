@@ -2279,3 +2279,47 @@ requires exact original and successor pins plus the original range
 reference. Single-gap and wrong-range references fail in both current
 and historical observations. The real tenant B fixture uses the
 explicit typed range path for its complete lifecycle.
+
+
+## Mixed advisory suffix retirement (#314–319)
+
+A mixed suffix must be captured before removing any retained advisory.
+The immutable mixed manifest binds the exact review, original cursor,
+inclusive high, generation, maintenance hold and fence to up to 32 ordered
+positions. An originally missing slot has no source identity; each
+retained slot carries the original advisory bytes and its exact source
+index into the existing complete terminal source review. Duplicate
+source indices/event identities, invalid advisory fields and changed
+review references are refused. The scoped read-only recovery client
+requires stable repeated full suffix observations, complete exact
+terminal source evidence, a drained source consumer, no other pending
+work and the exact durable hold. It never deletes an advisory.
+
+The isolated maintenance helper performs one explicitly requested
+cleanup of an originally retained slot. It revalidates the manifest
+and terminal review under the checkpoint lock, checks the fixed pin,
+all source frames and all still-present advisory bytes against the
+original evidence, verifies source drain and repeats the observation
+before deletion and after the broker response. Originally missing
+slots, unknown references, changed topology and unreviewed retained
+positions are refused. An already-absent observation does not prove
+which process deleted the message. An independently serialized
+external barrier is required throughout; there is no cross-system
+atomic delete and no automatic retry, seal, ACK or cursor movement.
+
+The original mixed provenance persists in the gap resolution receipt.
+A subsequent range seal still requires all positions absent, actual
+broker drain and the exact original manifest reference; its original
+cursor is unchanged. The manifest itself blocks new advancement,
+admission and hold release, even if an incident row disappears. Generic
+seal/rotation requires the exact matching mixed resolution and hold;
+exact prior journal replay remains available. The next generation
+continues to require explicit activation before release.
+
+The disposable tenant B lifecycle now removes the reviewed retained
+advisory with maintenance credentials after the manifest commit,
+checks duplicate absence and negative references, then seals, rotates,
+activates and publishes once. The SQL rollback fixture independently
+checks immutable evidence, malformed slots, scope, reference collisions,
+lost incident and attempted bypass. This does not deploy a production
+cleanup service, establish external fencing, or modify production ACLs.

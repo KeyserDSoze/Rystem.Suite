@@ -312,6 +312,9 @@ BEGIN
         END IF;
         RETURN 'duplicate';
     END IF;
+    IF identity.mixed_gap_manifest_present(p_org,p_consumer,cursor_row.generation) THEN
+        RAISE EXCEPTION 'mixed gap manifest freezes checkpoint advancement' USING ERRCODE='55000';
+    END IF;
     -- The preceding branch also protects bigint max from overflow.
     IF p_advisory - 1 <> cursor_row.last_advisory THEN
         RAISE EXCEPTION 'recovery advisory gap' USING ERRCODE='55000';
@@ -703,6 +706,10 @@ BEGIN
     IF NOT identity.replay_intents_consistent(p_org,p_consumer,c.generation) THEN
         RAISE EXCEPTION 'inconsistent current replay intent lifecycle' USING ERRCODE='55000';
     END IF;
+    IF NOT identity.mixed_gap_seal_ready(p_org,p_consumer,c.generation,c.last_advisory,c.admission_floor,
+           c.events_created,c.exhaustion_created,c.consumer_created,c.maintenance_hold_id) THEN
+        RAISE EXCEPTION 'mixed gap manifest requires exact audited resolution' USING ERRCODE='55000';
+    END IF;
     IF identity.recovery_activation_pending(p_org,p_consumer,c.generation) THEN
         RAISE EXCEPTION 'rotated generation activation pending' USING ERRCODE='55000';
     END IF;
@@ -1022,6 +1029,10 @@ BEGIN
             RAISE EXCEPTION 'gap rotation evidence mismatch' USING ERRCODE='55000';
         END IF;
     END IF;
+    IF NOT identity.mixed_gap_seal_ready(p_org,p_consumer,c.generation,c.last_advisory,c.admission_floor,
+           c.events_created,c.exhaustion_created,c.consumer_created,c.maintenance_hold_id) THEN
+        RAISE EXCEPTION 'mixed gap manifest requires exact audited resolution' USING ERRCODE='55000';
+    END IF;
     IF identity.recovery_activation_pending(p_org,p_consumer,c.generation) THEN
         RAISE EXCEPTION 'rotated generation activation pending' USING ERRCODE='55000';
     END IF;
@@ -1229,6 +1240,9 @@ BEGIN
     IF NOT identity.replay_intents_consistent(p_org,p_consumer,c.generation) THEN
         RAISE EXCEPTION 'inconsistent current replay intent lifecycle' USING ERRCODE='55000';
     END IF;
+    IF identity.mixed_gap_manifest_present(p_org,p_consumer,c.generation) THEN
+        RAISE EXCEPTION 'mixed gap manifest blocks release' USING ERRCODE='55000';
+    END IF;
     SELECT q.* INTO h FROM identity.maintenance_hold q
         WHERE q.organization_id=p_org AND q.consumer=p_consumer AND q.hold_id=p_hold;
     IF NOT FOUND THEN
@@ -1321,6 +1335,9 @@ BEGIN
     END IF;
     IF NOT identity.replay_intents_consistent(p_org,p_consumer,c.generation) THEN
         RAISE EXCEPTION 'inconsistent current replay intent lifecycle' USING ERRCODE='55000';
+    END IF;
+    IF identity.mixed_gap_manifest_present(p_org,p_consumer,c.generation) THEN
+        RAISE EXCEPTION 'mixed gap manifest blocks admission' USING ERRCODE='55000';
     END IF;
     IF identity.recovery_activation_pending(p_org,p_consumer,c.generation) THEN
         RAISE EXCEPTION 'rotated generation activation pending' USING ERRCODE='55000';
@@ -1624,6 +1641,13 @@ CREATE TRIGGER recovery_mixed_gap_manifest_append_only
     BEFORE UPDATE OR DELETE OR TRUNCATE ON identity.recovery_mixed_gap_manifest
     FOR EACH STATEMENT EXECUTE FUNCTION identity.reject_recovery_review_mutation();
 
+CREATE FUNCTION identity.mixed_gap_manifest_present(p_org uuid,p_consumer text,p_generation bigint)
+RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+    SELECT EXISTS (SELECT 1 FROM identity.recovery_mixed_gap_manifest m
+        WHERE m.organization_id=p_org AND m.consumer=p_consumer AND m.generation=p_generation)
+$body$;
+REVOKE ALL ON FUNCTION identity.mixed_gap_manifest_present(uuid,text,bigint) FROM PUBLIC;
+
 CREATE FUNCTION identity.mixed_gap_entries_valid(
     p_sources bigint[],p_bodies text[],p_ids text[],p_length bigint
 ) RETURNS boolean
@@ -1887,6 +1911,23 @@ CREATE FUNCTION identity.gap_resolution_matches(
               WHERE z.organization_id=x.organization_id AND z.consumer=x.consumer AND z.generation=x.generation))
 $body$;
 REVOKE ALL ON FUNCTION identity.gap_resolution_matches(uuid,text,bigint,bigint,bigint,text,text,text) FROM PUBLIC;
+
+-- An existing manifest cannot be bypassed by losing its incident latch.
+-- During the atomic reviewed seal the immutable resolution already exists.
+CREATE FUNCTION identity.mixed_gap_seal_ready(
+    p_org uuid,p_consumer text,p_generation bigint,p_cursor bigint,p_floor bigint,
+    p_events text,p_exhaustion text,p_durable text,p_hold uuid
+) RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $body$
+    SELECT NOT identity.mixed_gap_manifest_present(p_org,p_consumer,p_generation)
+       OR (EXISTS (SELECT 1 FROM identity.recovery_gap_resolution x
+            WHERE x.organization_id=p_org AND x.consumer=p_consumer AND x.generation=p_generation
+              AND x.mixed_suffix AND x.hold_id=p_hold)
+          AND identity.maintenance_openings_consistent(p_org,p_consumer,p_hold)
+          AND identity.gap_resolution_matches(p_org,p_consumer,p_generation,p_cursor,p_floor,
+              p_events,p_exhaustion,p_durable))
+$body$;
+REVOKE ALL ON FUNCTION identity.mixed_gap_seal_ready(uuid,text,bigint,bigint,bigint,text,text,text,uuid) FROM PUBLIC;
+
 
 -- Trusted operator must maintain independent external fencing and prove the
 -- exact pinned source and consumer drain, with no retained advisory suffix.
