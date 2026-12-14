@@ -104,6 +104,34 @@ pub struct GapSuffixObservation {
     pub entries:Vec<GapSuffixEntry>,
 }
 
+impl GapSuffixObservation {
+    /// Validate bounded ordered evidence, without deriving any missing
+    /// identity. Previously committed advisories may still be retained,
+    /// so the suffix count cannot exceed the total broker message count.
+    pub(crate) fn validate(&self,retained_messages:u64,source_high:u64)->Result<(),RecoveryError> {
+        let length=self.high.checked_sub(self.cursor).ok_or(RecoveryError::InvalidEvidence)?;
+        if self.generation==0 || length==0 || length>MAX_SOURCE_PAGE as u64
+            || self.entries.len() as u64!=length
+            || !matches!(self.entries.first(),Some(GapSuffixEntry::Missing{..})) {
+            return Err(RecoveryError::InvalidEvidence);
+        }
+        let mut sources=std::collections::BTreeSet::new();
+        let mut events=std::collections::BTreeSet::new();
+        for (index,entry) in self.entries.iter().enumerate() {
+            let expected=self.cursor.checked_add(index as u64+1).ok_or(RecoveryError::InvalidEvidence)?;
+            match *entry {
+                GapSuffixEntry::Missing{advisory_sequence} if advisory_sequence==expected=>(),
+                GapSuffixEntry::Retained{advisory_sequence,source_sequence,event_id}
+                    if advisory_sequence==expected && source_sequence>0 && source_sequence<=source_high
+                        && event_id!=[0;16] && sources.insert(source_sequence) && events.insert(event_id)=>(),
+                _=>return Err(RecoveryError::InvalidEvidence),
+            }
+        }
+        if sources.len() as u64>retained_messages { return Err(RecoveryError::InvalidEvidence); }
+        Ok(())
+    }
+}
+
 /// A committed gap latch, or a fresh observation without an allocated gap.
 /// NotObserved does not mean that no earlier incident exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -457,8 +485,10 @@ impl ScopedRecovery {
             || self.next_advisory(repo,pool).await?!=next {
             return Err(RecoveryError::InvalidEvidence);
         }
-        Ok(GapSuffixObservation { generation:incident.generation,cursor:incident.current_cursor,
-            high:capacity.high,entries:first.into_iter().map(|(entry,_,_)|entry).collect() })
+        let observation=GapSuffixObservation { generation:incident.generation,cursor:incident.current_cursor,
+            high:capacity.high,entries:first.into_iter().map(|(entry,_,_)|entry).collect() };
+        observation.validate(capacity.messages,source_high)?;
+        Ok(observation)
     }
 
     async fn gap_suffix_entries(&self,next:u64,high:u64,source_high:u64)

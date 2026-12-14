@@ -2210,3 +2210,20 @@ sealed by the existing single-gap resolution policy.
 The gap review append-only regression separately checks plain TRUNCATE
 foreign-key rejection (0A000) and TRUNCATE CASCADE trigger rejection
 (55000); neither deletion nor mutation is permitted.
+
+
+## Gap suffix consistency and broker-loss activation regression (#306–307)
+
+The diagnostic additionally rejects noncontiguous positions, duplicate
+retained source sequence or event identity, source positions outside the
+observed high watermark and a retained suffix count larger than the total
+broker advisory count. Earlier committed advisories may still be retained,
+so equality with that total is not required. The fixture provides exact
+terminal evidence for both source events but still verifies that a suffix
+containing multiple allocated positions cannot be sealed by the single-gap
+policy, including after both advisory positions become missing.
+
+The saturation lifecycle fixture replaces the actual source stream and
+consumer after activation and publication, without repinning the database.
+Exact activation and rotation duplicates remain database-only observations;
+wrong cursor or fence references still fail, and no new audit is inserted.
